@@ -35,7 +35,7 @@ import { snoozedDetectorIds, useSnoozedBurnChecks } from "../lib/snoozedBurnChec
 import {
   sessionHygieneFor,
   sessionHygieneIdentities,
-  useSessionHygiene,
+  useSessionHygieneResource,
 } from "../lib/useSessionHygiene"
 import { PopoverSession } from "./popover/PopoverSession"
 import { foldActivityHeader } from "./popover/usageChartFold"
@@ -141,9 +141,10 @@ export function PopoverView() {
   const snoozedDetectors = snoozedDetectorIds(snoozes.records)
   const currentEntries =
     state.entries?.filter((entry) => isCurrentOrRecentlyActive(entry, state.now)) ?? []
-  const hygieneBySession = useSessionHygiene(
+  const { snapshot: hygieneBySession, setVisibleSessions } = useSessionHygieneResource(
     state.visible ? sessionHygieneIdentities(state.entries ?? []) : [],
     state.visible,
+    "viewport",
   )
 
   // Focus the activity heading when the popover renderer mounts.
@@ -343,6 +344,7 @@ export function PopoverView() {
               liveUsage={state.liveUsage}
               sessionLimitAllocations={state.sessionLimitAllocations}
               hygieneBySession={hygieneBySession}
+              setVisibleSessions={setVisibleSessions}
             />
           )}
         </div>

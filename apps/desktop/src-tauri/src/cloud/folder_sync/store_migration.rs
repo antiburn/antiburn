@@ -53,15 +53,19 @@ pub(super) fn matches(stable: Option<&str>, legacy: &str, expected: &str) -> boo
 }
 
 /// Only adopt an exact legacy approval. A collision leaves both stores alone.
-pub(super) fn adopt(
+/// Recheck admission after any lock wait and hold it through the commit.
+pub(super) fn adopt<G>(
     store: &Store,
     owner: &PolicyOwner,
     stable: Option<String>,
     legacy: String,
-    current: &dyn Fn() -> bool,
+    admit: &impl Fn() -> Option<G>,
 ) -> Result<String, Error> {
     let owner = serde_json::to_string(owner).map_err(|_| Error::InvalidIdentity)?;
     let mut db = store.lock();
+    if admit().is_none() {
+        return Err(Error::Busy);
+    }
     let tx = db.transaction().map_err(|_| Error::InvalidSource)?;
     let Some(stable) = stable else {
         let approved: bool = tx
@@ -72,22 +76,19 @@ pub(super) fn adopt(
                 |row| row.get(0),
             )
             .map_err(|_| Error::InvalidSource)?;
-        return (approved && current())
-            .then_some(legacy)
-            .ok_or(Error::InvalidSource);
+        let _admission = admit().ok_or(Error::Busy)?;
+        return approved.then_some(legacy).ok_or(Error::InvalidSource);
     };
     let original = adopt_in(&tx, &owner, &stable, &legacy).map_err(|_| Error::InvalidSource)?;
-    if !current() {
-        return Err(Error::InvalidSource);
-    }
-    tx.commit().map_err(|_| Error::InvalidSource)?;
     if let Some(original) = original {
-        ALIASES
-            .write()
-            .map_err(|_| Error::InvalidIdentity)?
-            .insert(stable, original.clone());
+        let mut aliases = ALIASES.write().map_err(|_| Error::InvalidIdentity)?;
+        let _admission = admit().ok_or(Error::Busy)?;
+        tx.commit().map_err(|_| Error::InvalidSource)?;
+        aliases.insert(stable, original.clone());
         return Ok(original);
     }
+    let _admission = admit().ok_or(Error::Busy)?;
+    tx.commit().map_err(|_| Error::InvalidSource)?;
     Ok(stable)
 }
 

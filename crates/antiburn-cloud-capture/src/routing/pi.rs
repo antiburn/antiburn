@@ -146,7 +146,7 @@ pub(super) fn read(source: &HeaderFileSource, limits: &Limits) -> Result<Option<
                 if !state.accepts_entry(&entry) {
                     journal = None;
                 } else {
-                    state.inspect(entry)?;
+                    state.inspect(entry, raw)?;
                 }
             }
             Ok(())
@@ -236,6 +236,55 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// Accounting rows carry no action. Reject extra fields that could hide a message.
+fn accounting_row(raw: &[u8]) -> bool {
+    let Ok(row) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let usage = &row["usage"];
+    matches!(row["kind"].as_str(), Some("subagent" | "cache_warm"))
+        && row["timestamp"]
+            .as_str()
+            .and_then(crate::activity::parse_timestamp)
+            .is_some()
+        && ["model", "provider"]
+            .iter()
+            .all(|key| row[key].as_str().is_some_and(valid_id))
+        && row.get("note").is_none_or(serde_json::Value::is_string)
+        && row.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "id" | "type"
+                        | "parentId"
+                        | "timestamp"
+                        | "kind"
+                        | "model"
+                        | "provider"
+                        | "note"
+                        | "usage"
+                )
+            })
+        })
+        && ["input", "output", "cacheRead", "cacheWrite"]
+            .iter()
+            .all(|key| usage[key].is_u64())
+        && usage.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "input" | "output" | "cacheRead" | "cacheWrite" | "totalTokens" => value.is_u64(),
+                "cost" => value.as_object().is_some_and(|cost| {
+                    cost.iter().all(|(key, amount)| {
+                        matches!(
+                            key.as_str(),
+                            "input" | "output" | "cacheRead" | "cacheWrite" | "total"
+                        ) && amount.as_f64().is_some_and(|v| v >= 0.0)
+                    })
+                }),
+                _ => false,
+            })
+        })
+}
+
 impl Journal {
     fn new(cwd: PathBuf) -> Self {
         Self {
@@ -265,7 +314,7 @@ impl Journal {
             && entry.id.as_deref().is_some_and(valid_id)
     }
 
-    fn inspect(&mut self, entry: Entry<'_>) -> Result<()> {
+    fn inspect(&mut self, entry: Entry<'_>, raw: &[u8]) -> Result<()> {
         let id = entry.id.ok_or(Error::InvalidSource)?;
         self.spend(id.len())?;
         if self.entries.len() == MAX_ENTRIES {
@@ -275,6 +324,9 @@ impl Journal {
             return Err(Error::InvalidSource);
         }
         self.previous = Some(id.clone());
+        if entry.kind == "usage" && accounting_row(raw) {
+            return Ok(());
+        }
         if entry.kind != "message" {
             self.call_batch = None;
             return Ok(());
@@ -550,4 +602,30 @@ fn core_bash_details(details: Option<&RawValue>) -> bool {
     #[serde(deny_unknown_fields)]
     struct Empty {}
     details.is_none_or(|details| parse_object::<Empty>(details.get()).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_known_accounting_rows_preserve_a_write_binding() {
+        for (kind, count) in [("cache_warm", 1), ("subagent", 1), ("unknown", 0)] {
+            let cwd = std::env::temp_dir().join("synthetic-project");
+            let mut state = Journal::new(cwd.clone());
+            let rows = [
+                json!({"type":"message","id":"call","parentId":null,"cwd":cwd,"message":{"role":"assistant","content":[{"type":"toolCall","name":"write","id":"w","arguments":{"path":"a","content":"x"}}]}}),
+                json!({"type":"usage","id":"usage","parentId":"call","kind":kind,"timestamp":"2026-01-01T00:00:01Z","model":"m","provider":"p","usage":{"input":1,"output":2,"cacheWrite":0,"cacheRead":0}}),
+                json!({"type":"message","id":"result","parentId":"usage","message":{"role":"toolResult","toolCallId":"w","toolName":"write","isError":false,"content":[{"type":"text","text":"Successfully wrote 1 bytes to a"}]}}),
+            ];
+            for row in rows {
+                let raw = serde_json::to_vec(&row).unwrap();
+                let entry = json_object::<Entry>(&raw).unwrap();
+                assert!(state.accepts_entry(&entry));
+                state.inspect(entry, &raw).unwrap();
+            }
+            assert_eq!(state.successful_writes.len(), count);
+        }
+    }
 }

@@ -377,6 +377,19 @@ fn native_accounting_survives_rows_replay_and_keeps_priced_output_combined_once(
     let replay =
         metrics_from_rows("opencode", "ses_accounting", &rows, |_| summary.clone()).unwrap();
     assert_eq!(replay.accounting, Some(accounting));
+    assert_eq!(replay.peak_context_tokens, 22);
+    assert_eq!(
+        metrics.metrics().peak_context_tokens,
+        replay.peak_context_tokens
+    );
+    let facts = store.with_connection(|connection| {
+        antiburn_local::analysis::query_turn_facts(connection, &key, &FenceScope::single(1))
+            .unwrap()
+    });
+    assert_eq!(facts.eligibility.assistant_turns, 1);
+    assert_eq!(facts.eligibility.depth_eligible_turns, 1);
+    assert_eq!(facts.max_request_context_tokens, replay.peak_context_tokens);
+    assert_eq!(facts.top_depth_examples.len(), 1);
     assert_eq!(replay.billable_output_tokens, 10);
     assert_eq!(replay.cost, metrics.metrics().cost);
     assert_eq!(replay.model_runs, metrics.metrics().model_runs);
@@ -393,6 +406,37 @@ fn native_accounting_survives_rows_replay_and_keeps_priced_output_combined_once(
             .any(|run| run.native_variant.as_deref() == Some("compact"))
     );
     assert!(runs.iter().all(|run| run.thinking_mode.is_none()));
+}
+
+#[test]
+fn failed_compaction_keeps_usage_without_advancing_request_depth() {
+    let (_directory, path, input) = fixture();
+    insert(&path, "msg_step", "assistant", 0, assistant());
+    insert(
+        &path,
+        "msg_failed",
+        "compaction",
+        1,
+        json!({
+            "time":{"created":2000},"status":"failed","reason":"auto",
+            "model":{"id":"claude-haiku-4-5","providerID":"anthropic"},
+            "tokens":{"input":30,"output":6,"reasoning":5,"cache":{"read":6,"write":6}},
+            "cost":0.06
+        }),
+    );
+    let session = normalize_source(&input).unwrap();
+    assert!(!session.events[1].is_compaction_boundary);
+    let metrics = analyze_session(&session);
+    assert_eq!(metrics.peak_context_tokens, 22);
+    assert_eq!(metrics.billable_output_tokens, 16);
+    assert_eq!(
+        metrics.token_reconciliation,
+        Some(UsageReconciliation::Matched)
+    );
+    assert_eq!(
+        metrics.cost_reconciliation,
+        Some(UsageReconciliation::Matched)
+    );
 }
 
 #[test]

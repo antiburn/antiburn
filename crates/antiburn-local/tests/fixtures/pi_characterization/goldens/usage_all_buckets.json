@@ -138,13 +138,13 @@
       }
     },
     "provenance": {
-      "analyzerRevision": 25,
+      "analyzerRevision": 26,
       "evidenceSchemaRevision": 22,
       "harnessVersion": {
         "state": "unsupported"
       },
       "ordering": "monotonic",
-      "parserRevision": 68,
+      "parserRevision": 70,
       "sourceAcceptance": "unvalidated",
       "sourceKind": "jsonl"
     },

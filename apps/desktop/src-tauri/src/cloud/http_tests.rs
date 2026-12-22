@@ -30,7 +30,7 @@ pub(super) fn server(status: u16, body: &str) -> (Config, JoinHandle<Request>) {
     server_with_reply(Some((status, body)))
 }
 
-fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>) {
+pub(super) fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>) {
     let (config, listener) = server_listener();
     let reply = reply.map(|(status, body)| (status, body.to_owned()));
     let worker = std::thread::spawn(move || serve_one(&listener, reply));
@@ -74,6 +74,19 @@ fn serve_with_headers(
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
+    let request = read_request(&mut stream);
+    if let Some((status, body)) = reply {
+        write!(
+                stream,
+                "HTTP/1.1 {status} Synthetic\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+    }
+    request
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> Request {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         assert!(bytes.len() < 16_384);
@@ -98,19 +111,49 @@ fn serve_with_headers(
     assert!(length < 16_384);
     let mut request_body = vec![0; length];
     stream.read_exact(&mut request_body).unwrap();
-    if let Some((status, body)) = reply {
-        write!(
-                stream,
-                "HTTP/1.1 {status} Synthetic\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-    }
     Request {
         line,
         headers,
         body: request_body,
     }
+}
+
+#[test]
+fn workspace_checks_share_one_connection_and_replace_the_bearer() {
+    let (config, listener) = server_listener();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for (token, status) in [("first", 200), ("second", 200), ("second", 401)] {
+            let request = read_request(&mut stream);
+            request.native_only();
+            assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
+            assert!(request.header("authorization") == Some(format!("Bearer {token}").as_str()));
+            let body = r#"{"workspaces":[]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    HttpTransport.workspaces(&config, "first").unwrap();
+    HttpTransport.workspaces(&config.clone(), "second").unwrap();
+    let mut invalid = config.clone();
+    invalid.workspaces.set_username("invalid").unwrap();
+    assert!(matches!(
+        HttpTransport.workspaces(&invalid, "second"),
+        Err(Failure::Unavailable)
+    ));
+    assert!(matches!(
+        HttpTransport.workspaces(&config, "second"),
+        Err(Failure::ReauthRequired)
+    ));
+    worker.join().unwrap();
 }
 
 #[test]
@@ -133,6 +176,7 @@ fn retry_after_does_not_turn_a_dispatched_exchange_into_a_pre_send_failure() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
             )
             .err();
@@ -409,7 +453,8 @@ fn cloud_http_refresh_sends_only_first_party_json_proof() {
         HttpTransport.exchange(
             &config,
             &TokenRequest::RefreshToken {
-                refresh_token: "synthetic-refresh"
+                refresh_token: "synthetic-refresh",
+                next_refresh_token: "synthetic-next",
             },
         ),
         Err(Failure::Rejected)
@@ -424,6 +469,7 @@ fn cloud_http_refresh_sends_only_first_party_json_proof() {
         serde_json::json!({
             "grant_type": "refresh_token",
             "refresh_token": "synthetic-refresh",
+            "next_refresh_token": "synthetic-next"
         })
     );
 }
@@ -440,7 +486,8 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
         HttpTransport.exchange(
             &config,
             &TokenRequest::RefreshToken {
-                refresh_token: "synthetic-refresh"
+                refresh_token: "synthetic-refresh",
+                next_refresh_token: "synthetic-next",
             },
         ),
         Err(Failure::OfflineBeforeSend)
@@ -451,7 +498,8 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
         HttpTransport.exchange(
             &config,
             &TokenRequest::RefreshToken {
-                refresh_token: "synthetic-refresh"
+                refresh_token: "synthetic-refresh",
+                next_refresh_token: "synthetic-next",
             },
         ),
         Err(Failure::Offline)
@@ -462,7 +510,8 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
         serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
         serde_json::json!({
             "grant_type": "refresh_token",
-            "refresh_token": "synthetic-refresh"
+            "refresh_token": "synthetic-refresh",
+            "next_refresh_token": "synthetic-next"
         })
     );
 }
@@ -779,7 +828,8 @@ fn cloud_http_rejects_unusable_proof_and_old_or_malformed_session_shapes() {
             HttpTransport.exchange(
                 &config,
                 &TokenRequest::RefreshToken {
-                    refresh_token: "synthetic"
+                    refresh_token: "synthetic",
+                    next_refresh_token: "synthetic-next",
                 }
             ),
             Err(Failure::InvalidResponse)
@@ -854,6 +904,7 @@ fn refresh_diagnostics_classify_http_and_body_failures_without_sensitive_data() 
             &config,
             &TokenRequest::RefreshToken {
                 refresh_token: "synthetic-private-refresh",
+                next_refresh_token: "synthetic-next",
             },
             &mut diagnostic,
         );
@@ -887,6 +938,7 @@ fn refresh_diagnostics_keep_connect_failures_safe_to_retry() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )
@@ -908,6 +960,7 @@ fn refresh_diagnostics_keep_lost_responses_uncertain() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )
@@ -954,6 +1007,7 @@ fn refresh_diagnostics_distinguish_response_reads_from_dispatch() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )
@@ -977,6 +1031,7 @@ fn refresh_diagnostics_classify_client_setup_without_sending_proof() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )

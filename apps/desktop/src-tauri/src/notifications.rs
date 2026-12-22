@@ -5,7 +5,7 @@
 //! choose to look at. That makes it the surface where restraint matters most,
 //! so the whole policy is here rather than spread across the callers:
 //!
-//! - This module handles automatic updates, low disk space, usage milestones,
+//! - This module handles automatic updates, usage milestones,
 //!   and previews from Settings.
 //! - **Every kind is gated twice** — once by the master preference and once by
 //!   its own ([`allowed`]). All default on, because a notification surface
@@ -53,8 +53,6 @@ pub(crate) const NOTIFICATION_SETTINGS_ACTION_ID: &str = "notification_settings"
 pub enum Kind {
     /// An automatic update found a newer version and will restart the app.
     UpdateAvailable,
-    /// Free disk space dropped below the reader's threshold.
-    DiskSpaceLow,
     /// A live usage window crossed a milestone the reader asked about.
     UsageMilestone,
     /// The settings pane's "Show test" button.
@@ -66,7 +64,6 @@ impl Kind {
     pub fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             "updateAvailable" => Self::UpdateAvailable,
-            "diskSpaceLow" => Self::DiskSpaceLow,
             "usageMilestone" => Self::UsageMilestone,
             "test" => Self::Test,
             _ => return None,
@@ -89,7 +86,6 @@ pub fn allowed(settings: &AppSettings, kind: Kind) -> bool {
     settings.notifications_enabled
         && match kind {
             Kind::UpdateAvailable => settings.notify_update_available,
-            Kind::DiskSpaceLow => settings.notify_disk_space_low,
             // Milestones have no single switch: the two per-window rows are
             // the preference, and an empty selection is "off".
             Kind::UsageMilestone => {
@@ -203,13 +199,12 @@ fn deliver(
         return;
     }
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let (nudge_kind, default_tone) = match kind {
-        Kind::UpdateAvailable => (NudgeKind::UpdateAvailable, NudgeTone::Info),
-        Kind::DiskSpaceLow => (NudgeKind::DiskSpaceLow, NudgeTone::Warning),
-        Kind::UsageMilestone => (NudgeKind::UsageMilestone, NudgeTone::Info),
-        Kind::Test => (NudgeKind::Test, NudgeTone::Info),
+    let nudge_kind = match kind {
+        Kind::UpdateAvailable => NudgeKind::UpdateAvailable,
+        Kind::UsageMilestone => NudgeKind::UsageMilestone,
+        Kind::Test => NudgeKind::Test,
     };
-    let tone = tone_override.unwrap_or(default_tone);
+    let tone = tone_override.unwrap_or(NudgeTone::Info);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let nudge_id = format!("antiburn-{sequence}");
     let mut nudge = Nudge::new(
@@ -252,14 +247,6 @@ fn update_target(expected_version: &str) -> NudgeActionTarget {
     NudgeActionTarget::Update {
         expected_version: expected_version.to_string(),
     }
-}
-
-pub fn disk_space_low_message(free_gb: u64, threshold_gb: u32) -> NotificationCopy {
-    NotificationCopy::new(
-        format!("{free_gb} GB of disk space left"),
-        format!("Free space dropped below your {threshold_gb} GB warning threshold."),
-        "Agents working in multiple worktrees can use up a lot of space, so antiburn monitors that.",
-    )
 }
 
 /// The rounded percentages the milestone copy shows. The tone reads the same
@@ -365,26 +352,6 @@ pub fn note_automatic_update(app: &AppHandle, status: &UpdateStatus) {
     );
 }
 
-/// Report low disk space. Returns whether the episode was consumed: `true`
-/// when delivered — or when Focus/DND suppressed it, because a stale disk
-/// warning must not appear when Focus ends; the trigger re-arms only after
-/// free space recovers. `false` means suppressed by preference, so the
-/// caller's trigger retries on its next tick (see [`crate::disk_monitor`]).
-pub fn note_disk_space_low(app: &AppHandle, free_gb: u64, threshold_gb: u32) -> bool {
-    if !enabled(app, Kind::DiskSpaceLow) {
-        return false;
-    }
-    deliver(
-        app,
-        Kind::DiskSpaceLow,
-        Delivery::Automated,
-        disk_space_low_message(free_gb, threshold_gb),
-        None,
-        None,
-    );
-    true
-}
-
 /// Report crossed milestones. Selection and dedup happen in the engine
 /// ([`crate::provider_usage::live`]); this only applies the preference gate.
 /// A crossing that Focus/DND suppresses stays consumed (`true`): the moment
@@ -438,7 +405,6 @@ pub fn note_sample(app: &AppHandle, kind: Kind) {
             )),
             None,
         ),
-        Kind::DiskSpaceLow => (disk_space_low_message(18, 25), None, None),
         Kind::UsageMilestone => {
             let content = MilestoneContent {
                 provider: "anthropic".to_string(),
@@ -461,9 +427,8 @@ pub fn note_sample(app: &AppHandle, kind: Kind) {
 
 /// Request the macOS Focus-status authorization, at most once per process.
 ///
-/// The request runs only when notifications and the Focus check are enabled.
-/// Repeat calls are
-/// free: the gate keeps a once-flag. The other platforms need no
+/// Wait for setup, notifications and the Focus opt-in. The gate ignores
+/// repeat requests. The other platforms need no
 /// authorization. The gate self-skips for unbundled dev binaries, which
 /// cannot hold the signed entitlement.
 pub fn maybe_initialize_authorization(app: &AppHandle) {
@@ -476,7 +441,7 @@ pub fn maybe_initialize_authorization(app: &AppHandle) {
             .try_state::<Store>()
             .map(|store| store.settings_snapshot())
             .is_some_and(|settings| settings.notifications_enabled && settings.nudges_respect_dnd);
-        if !ready {
+        if !ready || !crate::onboarding_window::is_completed(app) {
             return;
         }
         let init_app = app.clone();
@@ -510,12 +475,12 @@ mod tests {
     fn every_kind_has_a_wire_id_and_unknown_ids_are_rejected() {
         for (id, kind) in [
             ("updateAvailable", Kind::UpdateAvailable),
-            ("diskSpaceLow", Kind::DiskSpaceLow),
             ("usageMilestone", Kind::UsageMilestone),
             ("test", Kind::Test),
         ] {
             assert_eq!(Kind::from_id(id), Some(kind));
         }
+        assert_eq!(Kind::from_id("diskSpaceLow"), None);
         assert_eq!(Kind::from_id("anything-else"), None);
     }
 
@@ -549,7 +514,6 @@ mod tests {
     fn automatic_notifications_are_on_by_default() {
         let settings = settings();
         assert!(allowed(&settings, Kind::UpdateAvailable));
-        assert!(allowed(&settings, Kind::DiskSpaceLow));
         assert!(allowed(&settings, Kind::UsageMilestone));
     }
 
@@ -560,11 +524,9 @@ mod tests {
             // Left on deliberately: turning the master switch back on must
             // restore what the reader chose, not a default.
             notify_update_available: true,
-            notify_disk_space_low: true,
             ..settings()
         };
         assert!(!allowed(&settings, Kind::UpdateAvailable));
-        assert!(!allowed(&settings, Kind::DiskSpaceLow));
     }
 
     #[test]
@@ -574,7 +536,7 @@ mod tests {
             ..settings()
         };
         assert!(!allowed(&settings, Kind::UpdateAvailable));
-        assert!(allowed(&settings, Kind::DiskSpaceLow));
+        assert!(allowed(&settings, Kind::UsageMilestone));
     }
 
     #[test]
@@ -584,11 +546,7 @@ mod tests {
             ..settings()
         };
         assert!(allowed(&settings, Kind::Test));
-        for kind in [
-            Kind::UpdateAvailable,
-            Kind::DiskSpaceLow,
-            Kind::UsageMilestone,
-        ] {
+        for kind in [Kind::UpdateAvailable, Kind::UsageMilestone] {
             assert!(!allowed(&settings, kind));
         }
     }
@@ -683,16 +641,6 @@ mod tests {
             usage_milestone_message(&content).subtitle,
             "Crossed 30%; now 39% used in 16% of the usage window."
         );
-    }
-
-    #[test]
-    fn the_disk_kind_honors_its_own_switch() {
-        let settings = AppSettings {
-            notify_disk_space_low: false,
-            ..settings()
-        };
-        assert!(!allowed(&settings, Kind::DiskSpaceLow));
-        assert!(allowed(&settings, Kind::UpdateAvailable));
     }
 
     #[test]

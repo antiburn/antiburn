@@ -47,21 +47,21 @@ impl Store {
         now_epoch: i64,
         lease_secs: i64,
     ) -> Result<Option<EvidenceClaim>> {
-        self.claim_next_evidence_in_order(agents, now_epoch, lease_secs)
+        self.claim_next_evidence_in_order(agents, now_epoch, lease_secs, false)
     }
 
     /// Claim the next pending or expired-lease evidence row using recent-first
     /// turns with durable fair service.
     ///
-    /// This alias keeps the explicit recency call used by the worker. Both
-    /// methods use the same durable 3:1 selection policy.
+    /// Only the worker can read a V2 family before the strict hash is ready.
+    /// It must check the observed identity before publishing.
     pub fn claim_next_evidence_by_recency(
         &self,
         agents: &[&str],
         now_epoch: i64,
         lease_secs: i64,
     ) -> Result<Option<EvidenceClaim>> {
-        self.claim_next_evidence_in_order(agents, now_epoch, lease_secs)
+        self.claim_next_evidence_in_order(agents, now_epoch, lease_secs, true)
     }
 
     /// Claim a pending or expired-lease row with a due `next_attempt_at_epoch`.
@@ -71,20 +71,41 @@ impl Store {
         agents: &[&str],
         now_epoch: i64,
         lease_secs: i64,
+        allow_snapshot: bool,
     ) -> Result<Option<EvidenceClaim>> {
         if agents.is_empty() {
             return Ok(None);
         }
 
-        let mut connection = self.lock();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent_placeholders = vec!["?"; agents.len()].join(", ");
+        // The SELECT list also references the clock, before the agent filter.
+        let agent_placeholders = (1..=agents.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut values: Vec<rusqlite::types::Value> = agents
             .iter()
             .map(|agent| rusqlite::types::Value::Text((*agent).to_string()))
             .collect();
         values.push(rusqlite::types::Value::Integer(now_epoch));
         let now_parameter = values.len();
+        let active_snapshot = if allow_snapshot {
+            format!(
+                "(session.environment_key = 'native' AND session.agent = 'opencode'
+                  AND session.source_kind = 'providerDb' AND session.wsl_distro IS NULL
+                  AND session.source_format = '\"open_code_v2_sqlite\"'
+                  AND session.updated_at_epoch > ?{now_parameter} - {}
+                  AND session.fingerprint_source_path IS NOT NULL
+                  AND session.admission_revision LIKE 'opencode-admission-v2:%scope-v2:%:%')",
+                antiburn_local::discovery::ACTIVE_SESSION_WINDOW_SECS
+            )
+        } else {
+            "0".to_owned()
+        };
+        let started = std::time::Instant::now();
+        let snapshot_interval = crate::insights_worker::BACKOFF_BASE_SECS;
+        let mut connection = self.lock();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let acquired = std::time::Instant::now();
         let unassigned = transaction.query_row(
             &format!(
                 "SELECT COUNT(*) FROM session_evidence AS evidence
@@ -128,11 +149,11 @@ impl Store {
                 [unassigned],
             )?;
         }
-        let fair_turn = transaction.query_row(
-            "SELECT successful_turns % 4 = 3 FROM work_queue_schedule
+        let (fair_turn, next_ticket) = transaction.query_row(
+            "SELECT successful_turns % 4 = 3, next_ticket FROM work_queue_schedule
               WHERE domain = 'evidence'",
             [],
-            |row| row.get::<_, bool>(0),
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
         )?;
         let order_prefix = if fair_turn {
             "evidence.service_ticket ASC,"
@@ -142,21 +163,26 @@ impl Store {
         let candidate = transaction
             .query_row(
                 &format!(
-                    "SELECT evidence.environment_key, evidence.agent, evidence.session_id
+                    "SELECT evidence.environment_key, evidence.agent, evidence.session_id,
+                            session.source_generation, evidence.retry_count,
+                            COALESCE({active_snapshot}, 0)
                        FROM session_evidence AS evidence
                        JOIN current_session AS session
                          ON session.environment_key = evidence.environment_key
                         AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
                        WHERE evidence.agent IN ({agent_placeholders})
-                         AND session.strict_fingerprint_pending = 0
+                         AND {NOT_PARKED_SQL}
+                         AND (session.strict_fingerprint_pending = 0 OR {active_snapshot})
                          AND (
                             evidence.status = 'pending'
                             OR (evidence.status = 'processing'
                                 AND evidence.lease_expires_at_epoch <= ?{now_parameter})
                         )
                         AND (evidence.next_attempt_at_epoch IS NULL
-                             OR evidence.next_attempt_at_epoch <= ?{now_parameter})
+                             OR evidence.next_attempt_at_epoch <= ?{now_parameter}
+                             OR ({active_snapshot} AND evidence.last_error = 'source-changed'
+                                 AND evidence.next_attempt_at_epoch > ?{now_parameter} + {snapshot_interval}))
                        ORDER BY {order_prefix}
                                 evidence.service_ticket,
                                 evidence.next_attempt_at_epoch,
@@ -166,29 +192,24 @@ impl Store {
                 ),
                 rusqlite::params_from_iter(values.iter()),
                 |row| {
-                    Ok(SessionKey::new(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
+                    Ok((
+                        SessionKey::new(
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ),
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some(key) = candidate else {
+        let Some((key, source_generation, retry_count, snapshot)) = candidate else {
             transaction.commit()?;
             return Ok(None);
         };
 
-        let next_ticket: i64 = transaction.query_row(
-            "SELECT next_ticket FROM work_queue_schedule WHERE domain = 'evidence'",
-            [],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            "UPDATE session_evidence SET service_ticket = ?4
-              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
-            params![key.environment_key, key.agent, key.session_id, next_ticket],
-        )?;
         transaction.execute(
             "UPDATE work_queue_schedule
                 SET next_ticket = next_ticket + 1, successful_turns = successful_turns + 1
@@ -196,10 +217,14 @@ impl Store {
             [],
         )?;
         let claim_fence = next_claim_fence_in(&transaction)?;
+        // Ordinary claims only take due rows. A future deadline on a processing
+        // row reserves the next V2 snapshot. Discovery must keep this lease
+        // until the reader stops, even if it sees a newer message generation.
         transaction.execute(
             "UPDATE session_evidence
-                SET status = 'processing', claim_fence = ?6,
-                    claimed_at_epoch = ?4, lease_expires_at_epoch = ?5
+                SET status = 'processing', claim_fence = ?6, service_ticket = ?7,
+                    claimed_at_epoch = ?4, lease_expires_at_epoch = ?5,
+                    next_attempt_at_epoch = CASE WHEN ?8 THEN ?9 ELSE next_attempt_at_epoch END
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
             params![
                 key.environment_key,
@@ -208,21 +233,18 @@ impl Store {
                 now_epoch,
                 now_epoch + lease_secs,
                 claim_fence,
+                next_ticket,
+                snapshot,
+                now_epoch.saturating_add(snapshot_interval),
             ],
         )?;
-        let (source_generation, retry_count) = transaction.query_row(
-            "SELECT session.source_generation, evidence.retry_count
-               FROM session_evidence AS evidence
-               JOIN session
-                 ON session.environment_key = evidence.environment_key
-                AND session.agent = evidence.agent
-                AND session.session_id = evidence.session_id
-              WHERE evidence.environment_key = ?1
-                AND evidence.agent = ?2 AND evidence.session_id = ?3",
-            params![key.environment_key, key.agent, key.session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
         transaction.commit()?;
+        drop(connection);
+        ::tracing::debug!(
+            event = "evidence_claim",
+            wait_us = acquired.duration_since(started).as_micros(),
+            held_us = acquired.elapsed().as_micros()
+        );
         Ok(Some(EvidenceClaim {
             key,
             source_generation,
@@ -231,7 +253,9 @@ impl Store {
         }))
     }
 
-    /// Extend a claim only while its key stays visible and its fence and generation match.
+    /// A V2 snapshot keeps its original start and follow-up deadline across
+    /// message edits. A different family loses the processing fence at admission.
+    /// Other claims must still match the generation to renew.
     /// Read the clock under the Store lock. The clock must not use the Store.
     pub fn renew_evidence_lease(
         &self,
@@ -243,7 +267,9 @@ impl Store {
         let now_epoch = clock();
         let updated = connection.execute(
             "UPDATE session_evidence AS evidence
-                SET claimed_at_epoch = ?6, lease_expires_at_epoch = ?7
+                SET claimed_at_epoch = CASE WHEN next_attempt_at_epoch > claimed_at_epoch
+                                            THEN claimed_at_epoch ELSE ?6 END,
+                    lease_expires_at_epoch = ?7
               WHERE evidence.environment_key = ?1
                 AND evidence.agent = ?2 AND evidence.session_id = ?3
                 AND evidence.status = 'processing' AND evidence.claim_fence = ?4
@@ -252,7 +278,8 @@ impl Store {
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
-                        AND session.source_generation = ?5
+                        AND (session.source_generation = ?5
+                             OR evidence.next_attempt_at_epoch > evidence.claimed_at_epoch)
                 )",
             params![
                 claim.key.environment_key,
@@ -339,10 +366,38 @@ impl Store {
                 ],
             )?,
         };
+        if updated == 0 {
+            release_superseded_snapshot_in(&transaction, &claim.key, claim.claim_fence)?;
+        }
         discard_evidence_claim_rows_in(&transaction, &claim.key, claim.claim_fence)?;
         transaction.commit()?;
         Ok(updated > 0)
     }
+}
+
+/// A late failure or strict publication loss cannot decide a newer generation.
+/// Release only the old reader's lease and keep the original follow-up deadline.
+pub(super) fn release_superseded_snapshot_in(
+    transaction: &Transaction<'_>,
+    key: &SessionKey,
+    fence: i64,
+) -> Result<()> {
+    transaction.execute(
+        "UPDATE session_evidence
+            SET status = 'pending', last_error = ?5, retry_count = 0,
+                claimed_at_epoch = NULL, lease_expires_at_epoch = NULL
+          WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+            AND claim_fence = ?4 AND status = 'processing'
+            AND next_attempt_at_epoch > claimed_at_epoch",
+        params![
+            key.environment_key,
+            key.agent,
+            key.session_id,
+            fence,
+            crate::insights_worker::EVIDENCE_ERROR_SOURCE_CHANGED
+        ],
+    )?;
+    Ok(())
 }
 
 /// The caller holds a write transaction across the fence check and deletion.
@@ -372,11 +427,15 @@ fn next_claim_fence_in(transaction: &Transaction<'_>) -> Result<i64> {
 }
 
 #[cfg(test)]
+#[path = "tests/evidence_queue_integration_tests.rs"]
+mod evidence_queue_integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::SessionRecord;
 
-    fn retry_fixture(agent: &str) -> SessionRecord {
+    pub(super) fn retry_fixture(agent: &str) -> SessionRecord {
         SessionRecord {
             key: SessionKey::new("native", agent, "retry-fixture"),
             source_kind: "file".into(),

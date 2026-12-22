@@ -128,7 +128,7 @@ describe("FailedSessions", () => {
     expect(container.querySelectorAll("[data-session-vendor-watermark]")).toHaveLength(3)
     expect(container.querySelectorAll("[data-session-row]")).toHaveLength(3)
     expect(container.querySelector("[data-session-row-compact]")).toBeNull()
-    expect(screen.queryByText(/All Burn Checks failed/)).toBeNull()
+    expect(screen.queryByText(/All burn checks failed/)).toBeNull()
   })
 
   it("opens opaque handles with Enter and Space, and blocks repeat navigation while busy", async () => {
@@ -179,7 +179,7 @@ describe("FailedSessions", () => {
         total={1}
       />,
     )
-    expect(screen.getByText("Running Burn Checks…")).toBeVisible()
+    expect(screen.getByText("Waiting for burn checks")).toBeVisible()
     expect(screen.queryByText("1 failed")).toBeNull()
     expect(screen.queryByText("$2.00")).toBeNull()
     expect(screen.getByText("Claude Code")).toBeVisible()

@@ -592,8 +592,54 @@ fn antigravity_history_prefers_conversation_id_over_timestamp() {
     assert_eq!(metadata.title.as_deref(), Some("wanted session"));
 }
 
-/// CLI brain transcripts without a matching history entry leave both
-/// `cwd` and `title` unset — we do NOT sniff random prose for CLI.
+#[tokio::test]
+async fn cli_database_title_uses_only_the_explicit_request_without_history() {
+    let home = TempDir::new().unwrap();
+    let db = home
+        .path()
+        .join(".gemini/antigravity-cli/conversations/demo.db");
+    for request in ["Read\n the files.".to_owned(), "x".repeat(484)] {
+        let body = json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": format!("<USER_REQUEST>{request}</USER_REQUEST>\n<ADDITIONAL_METADATA>PRIVATE <USER_REQUEST>hidden</USER_REQUEST></ADDITIONAL_METADATA>")
+        }).to_string();
+        write_brain_transcript(home.path(), "antigravity-cli", "demo", &body).await;
+        let metadata = db_session_metadata(db.clone(), "demo".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata.title,
+            Some(crate::discovery::scanner::normalize_title(&request))
+        );
+        assert_eq!(metadata.title_source, Some(TitleSource::FirstMessage));
+        assert_eq!(metadata.cwd, None);
+    }
+}
+
+#[test]
+fn cli_title_requires_a_complete_explicit_request() {
+    let plain =
+        json!({"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Plain prompt"}).to_string();
+    assert_eq!(cli_request_title(&plain), None);
+    assert_eq!(
+        brain_cwd_and_title_from_prose(&plain).1.as_deref(),
+        Some("Plain prompt")
+    );
+    for content in [
+        "prefix <ADDITIONAL_METADATA>PRIVATE</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>PRIVATE",
+        "<USER_REQUEST> </USER_REQUEST>PRIVATE",
+        "<USER_REQUEST>PRIVATE<USER_SETTINGS_CHANGE>settings</USER_REQUEST>",
+        "<ADDITIONAL_METADATA><USER_REQUEST>PRIVATE</USER_REQUEST></ADDITIONAL_METADATA>",
+    ] {
+        let step = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","content":content});
+        assert_eq!(cli_request_title(&step.to_string()), None);
+        assert_eq!(brain_cwd_and_title_from_prose(&step.to_string()).1, None);
+    }
+}
+
+/// A CLI step without explicit user provenance cannot replace missing history.
 #[tokio::test]
 async fn test_brain_metadata_cli_no_history_omits_metadata() {
     let home = TempDir::new().unwrap();

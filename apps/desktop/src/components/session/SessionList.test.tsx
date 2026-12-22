@@ -818,7 +818,7 @@ describe("SessionList — rows", () => {
     await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("1 direct fork"))
   })
 
-  it("shows sync independently of price and Burn Checks while omitting local-only pills", () => {
+  it("shows sync independently of price and burn checks while omitting local-only pills", () => {
     const long = entry({
       sessionId: "long",
       title: "Read these guides at https://antiburn.example/guides/desktop-sessions",
@@ -978,7 +978,7 @@ describe("SessionList — rows", () => {
     expect(card).not.toHaveClass("bg-surface-card/50")
     expect(card).not.toHaveClass("gap-y-1")
     expect(titleContainer).not.toHaveClass("type-body-large", "text-label-secondary")
-    expect(screen.getByLabelText(/Burn Checks/)).toHaveClass("text-label-secondary")
+    expect(screen.getByLabelText(/Loading burn checks/)).toHaveClass("text-label-secondary")
     const watermark = screen
       .getByTestId("agent-icon")
       .closest("[data-session-vendor-watermark]")
@@ -1101,10 +1101,10 @@ describe("SessionList — rows", () => {
     expect(within(shortMetadata).getByText("2h ago")).toBeInTheDocument()
   })
 
-  it("shows evidence computation instead of a synthetic hygiene verdict", () => {
+  it("shows loading before the first session read", () => {
     list({ entries: [entry({ sessionId: "session-pending" })] })
-    const verdict = screen.getByLabelText(/Running Burn Checks/)
-    expect(verdict).toHaveTextContent("Running Burn Checks…")
+    const verdict = screen.getByLabelText("Loading burn checks…")
+    expect(verdict).toHaveTextContent("Loading burn checks…")
     expect(screen.queryByLabelText(/6 session burn checks. All passed/)).toBeNull()
   })
 
@@ -1171,7 +1171,7 @@ describe("SessionList — rows", () => {
     ).toBeNull()
   })
 
-  it("keeps stale findings without implying a refresh is running", () => {
+  it("keeps the last completed counts when the session changes", () => {
     const session = entry({ sessionId: "synthetic-hygiene-stale" })
     list({
       entries: [session],
@@ -1180,6 +1180,9 @@ describe("SessionList — rows", () => {
           session,
           {
             evidenceState: "stale",
+            waitReason: "snapshot",
+            checkedAtEpoch: 3600,
+            retryAtEpoch: 7200,
             unusedResources: null,
             badges: [
               { id: "sessionOverdepth", status: "finding", notAssessedReason: null },
@@ -1194,8 +1197,8 @@ describe("SessionList — rows", () => {
       ]),
     })
 
-    expect(screen.getByLabelText(/Evidence incomplete/)).toHaveTextContent(
-      "1 failed · 5 not assessed",
+    expect(screen.getByLabelText(/Last completed burn checks.*5 passed/)).toHaveTextContent(
+      "1/6 failed",
     )
     expect(screen.queryByText(/Refreshing/)).toBeNull()
   })
@@ -1310,6 +1313,32 @@ describe("SessionList — grouping", () => {
 })
 
 describe("SessionList — virtualization", () => {
+  it("reports only visible sessions for rechecks after scrolling, filtering and hiding", async () => {
+    const setVisibleSessions = vi.fn<NonNullable<SessionListProps["setVisibleSessions"]>>()
+    const rows = entries(500)
+    const { container, rerender } = list({ entries: rows, setVisibleSessions })
+    const visible = () => setVisibleSessions.mock.lastCall?.[0].map((row) => row.sessionId)
+    await waitFor(() => expect(visible()).toContain("session-0"))
+    expect(visible()!.length).toBeLessThan(
+      container.querySelectorAll('[data-virtual-kind="row"]').length,
+    )
+    const viewport = container.querySelector<HTMLElement>(".ui-scroll-viewport")!
+    viewport.scrollTop = 20_000
+    fireEvent.scroll(viewport)
+    await waitFor(() => {
+      expect(visible()).not.toContain("session-0")
+      expect(visible()!.length).toBeGreaterThan(0)
+    })
+    viewport.scrollTop = 0
+    fireEvent.scroll(viewport)
+    await waitFor(() => expect(visible()).toContain("session-0"))
+    const filtered = { entries: rows.slice(-1), days: 7, now: NOW, setVisibleSessions }
+    rerender(<SessionList {...filtered} />)
+    expect(visible()).toEqual(["session-499"])
+    rerender(<SessionList {...filtered} active={false} />)
+    expect(visible()).toEqual([])
+  })
+
   it("uses a 12px gap between cards in the same date group", async () => {
     const { container } = list({
       entries: [
@@ -1528,7 +1557,7 @@ describe("SessionList — shared tooltips", () => {
     act(() => vi.advanceTimersByTime(149))
     expect(document.querySelector(".ui-tooltip")).toBeNull()
     act(() => vi.advanceTimersByTime(1))
-    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Burn Checks")
+    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Burn checks")
     expect(status.dataset.state).toBe("delayed-open")
     expect(status.getAttribute("aria-describedby")).toBe(
       document.querySelector(".ui-tooltip")?.id,
@@ -1568,7 +1597,7 @@ describe("SessionList — shared tooltips", () => {
     const { container, unmount } = list({
       entries: [entry({ hasForkParent: true, repo: "avery/widgets", wslDistro: "Ubuntu" })],
     })
-    const status = screen.getByLabelText(/Running Burn Checks/)
+    const status = screen.getByLabelText(/Loading burn checks/)
     const fork = screen.getByLabelText("Forked from another session")
     const repository = screen.getByText("avery/widgets")
     const wsl = screen.getByLabelText("Found in Ubuntu on Windows Subsystem for Linux")
@@ -1591,8 +1620,8 @@ describe("SessionList — shared tooltips", () => {
     expect(repository).not.toHaveAttribute("data-state")
 
     fireEvent.focus(status)
-    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Not assessed · 6")
-    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Session depth")
+    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Loading burn checks…")
+    expect(document.querySelector(".ui-tooltip")?.textContent).not.toContain("Not assessed")
     fireEvent.blur(status)
     expect(document.querySelector(".ui-tooltip")).toBeNull()
 

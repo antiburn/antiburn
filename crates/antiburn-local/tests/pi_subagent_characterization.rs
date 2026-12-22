@@ -2,14 +2,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use antiburn_local::analysis::{
-    CompositeSink, EvidenceSource, EvidenceValue, MemoryTurnRowStore, PiSessionReader, RawSource,
-    SessionEvidence, SessionEvidenceAccumulator, SessionInput, SessionMetricsAccumulator,
-    SessionReader, SourceCapabilities, SourceKind, TurnRowSink, TurnRowStore,
+    CompositeSink, EvidenceSource, EvidenceValue, MemoryTurnRowStore, NormalizedRecord,
+    PiSessionReader, RawSource, RecordSink, SessionEvidence, SessionEvidenceAccumulator,
+    SessionInput, SessionMetricsAccumulator, SessionReader, SessionSummary, SourceCapabilities,
+    SourceFormat, SourceKind, ToolResultCompleteness, TurnRowSink, TurnRowStore,
 };
 use antiburn_local::insights::{
     BadgeId, BadgeStatus, NotAssessedReason, ReportCatalogs, session_badges,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[path = "support/pricing.rs"]
 mod pricing;
@@ -17,13 +18,20 @@ mod pricing;
 const FIXTURE: &str = include_str!("fixtures/pi_characterization/official_subagent.jsonl");
 
 fn analyze(source: RawSource) -> (SessionEvidence, SessionMetricsAccumulator) {
+    analyze_format(source, Default::default())
+}
+
+fn analyze_format(
+    source: RawSource,
+    source_format: SourceFormat,
+) -> (SessionEvidence, SessionMetricsAccumulator) {
     pricing::install();
     let input = SessionInput {
         agent: "pi".to_owned(),
-        session_id: "official-subagent".to_owned(),
+        session_id: "synthetic-subagent".to_owned(),
         source,
         fork_parent_session_id: None,
-        source_format: Default::default(),
+        source_format,
     };
     let metrics = SessionMetricsAccumulator::new("pi", &input.session_id);
     let evidence = SessionEvidenceAccumulator::new(EvidenceSource {
@@ -44,6 +52,141 @@ fn analyze(source: RawSource) -> (SessionEvidence, SessionMetricsAccumulator) {
     let evidence = sink.evidence().unwrap();
     let (metrics, _) = sink.into_parts().unwrap();
     (evidence, metrics)
+}
+
+fn journal(rows: &[Value]) -> String {
+    rows.iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn usage_rows() -> Vec<Value> {
+    let mut rows: Vec<Value> = FIXTURE
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let mut result = rows.pop().unwrap();
+    for (kind, parent) in [("subagent", "dispatch"), ("cache_warm", "subagent")] {
+        rows.push(
+            json!({"type":"usage","id":kind,"parentId":parent,"kind":kind,
+            "timestamp":"2026-01-01T00:00:02Z","model":"claude-opus-4-6","provider":"anthropic",
+            "note":"worker run","usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0}}),
+        );
+    }
+    result["parentId"] = json!("cache_warm");
+    result["message"]["isError"] = json!(false);
+    rows.push(result);
+    rows
+}
+
+#[derive(Default)]
+struct Results(Vec<ToolResultCompleteness>);
+
+impl RecordSink for Results {
+    fn record(&mut self, record: NormalizedRecord) {
+        if let NormalizedRecord::ToolResult(result) = record {
+            self.0.push(result.completeness);
+        }
+    }
+    fn finish(&mut self, _: SessionSummary) {}
+}
+
+fn results(rows: &[Value]) -> Vec<ToolResultCompleteness> {
+    let input = SessionInput {
+        agent: "pi".into(),
+        session_id: "synthetic-subagent".into(),
+        source: RawSource::Jsonl(journal(rows)),
+        fork_parent_session_id: None,
+        source_format: SourceFormat::PiV3Jsonl,
+    };
+    let mut sink = Results::default();
+    PiSessionReader.visit(&input, &mut sink).unwrap();
+    sink.0
+}
+
+#[test]
+fn accounting_preserves_the_v3_call_and_charges_cache_warming_once() {
+    let rows = usage_rows();
+    assert_eq!(results(&rows), [ToolResultCompleteness::Complete]);
+    for format in [SourceFormat::default(), SourceFormat::PiV3Jsonl] {
+        let (evidence, metrics) = analyze_format(RawSource::Jsonl(journal(&rows)), format);
+        assert_eq!(status(&evidence), BadgeStatus::Finding);
+        assert_eq!(metrics.metrics().billable_input_tokens, 16);
+    }
+}
+
+#[test]
+fn accounting_cannot_bridge_an_unknown_row_or_an_unrelated_call() {
+    for (index, pointer, replacement) in [
+        (2, "/parentId", json!("missing")),
+        (3, "/id", json!("dispatch")),
+        (3, "/kind", json!("other")),
+        (2, "/usage/input", json!(-1)),
+        (4, "/message/toolCallId", json!("other")),
+        (4, "/message/toolName", json!("read")),
+    ] {
+        let mut rows = usage_rows();
+        *rows[index].pointer_mut(pointer).unwrap() = replacement;
+        assert!(
+            !results(&rows).contains(&ToolResultCompleteness::Complete),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn repeated_wait_accounting_and_saved_results_do_not_add_worker_usage_to_the_parent() {
+    let mut rows = usage_rows();
+    rows[4]["message"]["details"]["results"][0]["sessionFile"] = json!("/untrusted/session.jsonl");
+    rows[4]["message"]["usage"] = json!({"input":123,"output":10,"cacheRead":0,"cacheWrite":0});
+    let mut repeated = rows[2].clone();
+    repeated["id"] = json!("replay");
+    repeated["parentId"] = json!("result");
+    rows.push(repeated);
+    for end in [2, 5, 6] {
+        let (evidence, metrics) = analyze_format(
+            RawSource::Jsonl(journal(&rows[..end])),
+            SourceFormat::PiV3Jsonl,
+        );
+        assert_eq!(
+            metrics.metrics().billable_input_tokens,
+            if end == 2 { 11 } else { 13 }
+        );
+        assert!(matches!(status(&evidence), BadgeStatus::NotAssessed(_)));
+        assert_eq!(
+            evidence.coverage,
+            antiburn_local::analysis::EvidenceCoverage::Complete
+        );
+        assert!(matches!(evidence.tools, EvidenceValue::Complete(_)));
+        assert!(matches!(evidence.models, EvidenceValue::Partial { .. }));
+        assert!(matches!(
+            evidence.eligibility,
+            EvidenceValue::Partial { .. }
+        ));
+    }
+}
+
+#[test]
+fn reused_call_ids_pair_with_their_own_branch() {
+    let mut rows = usage_rows();
+    rows.insert(1, json!({"type":"model_change","id":"root","parentId":null,"timestamp":1767225600000_i64,"modelId":"parent","provider":"anthropic"}));
+    rows[2]["parentId"] = json!("root");
+    let mut other = rows[2].clone();
+    other["id"] = json!("other");
+    let mut result = rows[5].clone();
+    result["id"] = json!("other-result");
+    result["parentId"] = json!("other");
+    result["message"]["details"]["results"][0]["messages"][1]["model"] = json!("claude-sonnet-4-6");
+    rows.insert(3, other);
+    rows.insert(4, result);
+    let (evidence, metrics) =
+        analyze_format(RawSource::Jsonl(journal(&rows)), SourceFormat::PiV3Jsonl);
+    let EvidenceValue::Partial { observed, .. } = evidence.subagents else {
+        panic!("expected partial branch evidence")
+    };
+    assert_eq!(observed.delegated_models.len(), 2);
+    assert_eq!(metrics.metrics().billable_input_tokens, 30);
 }
 
 fn status(evidence: &SessionEvidence) -> BadgeStatus {

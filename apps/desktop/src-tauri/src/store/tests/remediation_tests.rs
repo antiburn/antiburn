@@ -1709,7 +1709,19 @@ fn prompt_enrollment_rejects_stale_evidence_before_reuse_or_admission() {
     assert!(store.remediation("new").unwrap().is_none());
     let mut valid = prompt_enrollment("new", "new-target");
     valid.1 = vec![guard];
-    for (status, generation) in [("pending", 1), ("failed", 1), ("ready", 2)] {
+    for (status, generation, pending) in [
+        ("ready", 1, true),
+        ("pending", 1, false),
+        ("failed", 1, false),
+        ("ready", 2, false),
+    ] {
+        store
+            .lock()
+            .execute(
+                "UPDATE session SET strict_fingerprint_pending = ?1",
+                [pending],
+            )
+            .unwrap();
         store
             .lock()
             .execute(

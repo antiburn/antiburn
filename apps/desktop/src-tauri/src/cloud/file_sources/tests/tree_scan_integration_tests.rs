@@ -1,5 +1,6 @@
 use super::*;
-use antiburn_cloud_capture::Candidate;
+use crate::cloud::file_sources::{discover_page, provider_test_path};
+use serde_json::json;
 use std::fs;
 
 const SESSION: &str = "12345678-1234-1234-1234-123456789abc";
@@ -13,8 +14,122 @@ fn journal(root: &Path, prefix: &str, id: &str) -> PathBuf {
 }
 
 #[test]
+fn pi_children_use_header_ids_in_both_scans_and_require_unique_parents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = provider_test_path(temp.path());
+    let project = root.join("workspace");
+    fs::create_dir(&project).unwrap();
+    let parent = project.join("time_parent.jsonl");
+    let stem = parent.with_extension("");
+    let fresh = stem.join("run").join("run-0").join("session.jsonl");
+    let fork = stem.join("forks").join("run").join("time_fork.jsonl");
+    let prompt = json!({"type":"message","id":"prompt","parentId":null,
+        "message":{"role":"user","content":"launch"}});
+    let call = json!({"type":"message","id":"launch","parentId":"prompt",
+        "message":{"role":"assistant","content":[{"type":"toolCall","name":"subagent","id":"call","arguments":{}}]}});
+    let result = json!({"type":"message","id":"reply","parentId":"launch",
+        "message":{"role":"toolResult","toolCallId":"call","toolName":"subagent",
+        "details":{"runId":"run","results":[{"sessionFile":fresh,"index":0},{"sessionFile":fork,"index":1}]}}});
+    let header = json!({"type":"session","id":"parent","version":3,"cwd":root});
+    fs::write(&parent, format!("{header}\n{prompt}\n{call}\n{result}\n")).unwrap();
+    for (file, id, inherited) in [(&fresh, "fresh", false), (&fork, "fork", true)] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let header =
+            json!({"type":"session","version":3,"id":id,"cwd":project,"parentSession":parent});
+        let owned = json!({"type":"message","id":"owned","parentId":inherited.then_some("prompt"),
+            "message":{"role":"user","content":"work"}});
+        let prefix = if inherited {
+            format!("{prompt}\n")
+        } else {
+            String::new()
+        };
+        fs::write(file, format!("{header}\n{prefix}{owned}\n")).unwrap();
+    }
+    let ignored = stem.join("run").join("run-other");
+    fs::create_dir_all(&ignored).unwrap();
+    fs::copy(&fresh, ignored.join("session.jsonl")).unwrap();
+    fs::copy(&fork, fresh.with_file_name("extra_fork.jsonl")).unwrap();
+
+    let limits = Limits::default();
+    let kind = SourceKind::PiJsonl;
+    let mut scan = TreeScan::new(kind, &root).unwrap();
+    while !scan
+        .turn_until(1, &limits, None, &|| true)
+        .unwrap()
+        .complete
+    {}
+    for page in [
+        scan.unique_page(None, 3, &limits).unwrap(),
+        discover_page(kind, &root, None, &limits).unwrap(),
+    ] {
+        assert!(!page.partial);
+        assert_eq!(page.visited, 3);
+        assert_eq!(
+            page.candidates
+                .iter()
+                .map(Candidate::native_session_id)
+                .collect::<Vec<_>>(),
+            ["parent", "fresh", "fork"]
+        );
+        assert_eq!(page.candidates[1].source_path(), fresh);
+        assert_eq!(page.candidates[2].source_path(), fork);
+    }
+    // A policy change after inventory must block recursive opens as well.
+    let page = scan
+        .page_with_access(None, 3, &limits, &|path| path != parent)
+        .unwrap();
+    assert!(page.candidates.is_empty());
+    assert_eq!(page.visited, 3);
+    let mut denied = TreeScan::new(kind, &root).unwrap();
+    while !denied
+        .turn_with_access(1, &limits, None, &|| true, &|path| path != fresh)
+        .unwrap()
+        .complete
+    {}
+    let page = denied.unique_page(None, 3, &limits).unwrap();
+    assert!(page.partial);
+    assert_eq!(page.visited, 2);
+    assert!(
+        page.candidates
+            .iter()
+            .all(|item| item.source_path() != fresh)
+    );
+    let tiny = Limits {
+        discovery_entries: 2,
+        ..limits.clone()
+    };
+    assert!(matches!(
+        discover_page(kind, &root, None, &tiny),
+        Err(Error::Limit)
+    ));
+    let duplicate = project.join("time_parent/run/run-1/session.jsonl");
+    fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
+    fs::copy(&fresh, &duplicate).unwrap();
+    let page = discover_page(kind, &root, None, &limits).unwrap();
+    assert!(page.partial);
+    assert_eq!(
+        page.candidates
+            .iter()
+            .map(Candidate::native_session_id)
+            .collect::<Vec<_>>(),
+        ["parent", "fork"]
+    );
+    fs::remove_file(duplicate).unwrap();
+    fs::write(&parent, format!("{header}\n{prompt}\n")).unwrap();
+    let page = scan.unique_page(None, 3, &limits).unwrap();
+    assert!(page.partial);
+    assert_eq!(page.candidates.len(), 1);
+    assert_eq!(page.candidates[0].native_session_id(), "parent");
+    fs::write(&parent, format!("{header}\n{prompt}\n{call}\n{result}\n")).unwrap();
+    fs::copy(&parent, project.join("other_parent.jsonl")).unwrap();
+    let page = discover_page(kind, &root, None, &limits).unwrap();
+    assert!(page.partial && page.candidates.is_empty());
+    assert_eq!(page.visited, 3);
+}
+
+#[test]
 fn inventory_uses_disk_storage_with_a_bounded_page_cache() {
-    let inventory = open_inventory().unwrap();
+    let inventory = open_inventory(SourceKind::PiJsonl).unwrap();
     let (journal_mode, spill_pages, page_size): (String, i64, i64) = inventory
         .query_row(
             "SELECT journal_mode, cache_spill, page_size
@@ -252,12 +367,20 @@ fn session_paths_and_directory_validation_preserve_non_utf8_bytes() {
     fs::create_dir(&child).unwrap();
     let path = journal(&child, "2026-11-01T00-00-00Z", SESSION);
     let limits = Limits::default();
+    // The default policy defers non-UTF-8 paths. Admit only this fixture
+    // to check that the inventory preserves the original bytes.
+    let allowed = |entry: &Path| entry.starts_with(&root);
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     while !scan
-        .turn_until(2, &limits, None, &|| true)
+        .turn_with_access(2, &limits, None, &|| true, &allowed)
         .unwrap()
         .complete
     {}
-    let page = scan.unique_page(None, 1, &limits).unwrap();
+    let page = scan.page_with_access(None, 1, &limits, &allowed).unwrap();
+    assert!(!page.partial);
+    assert_eq!(page.candidates.len(), 1);
     assert_eq!(page.candidates[0].source_path(), path);
+    let denied = scan.unique_page(None, 1, &limits).unwrap();
+    assert_eq!(denied.visited, 1);
+    assert!(denied.candidates.is_empty());
 }

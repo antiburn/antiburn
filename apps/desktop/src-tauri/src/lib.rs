@@ -12,7 +12,6 @@
 //! - [`app_presence`] — applying tray and Dock visibility preferences.
 //! - [`commands`] — the IPC surface exposed to the webview.
 //! - [`diagnostics_export`] — the privacy-scoped support document.
-//! - [`disk_monitor`] — free-space polling, the tray readout, the low edge.
 //! - [`dto`] — the shapes that cross that boundary.
 //! - [`export`] — the derived-only session export document.
 //! - [`global_click`] — dismissing the popover on clicks outside the app.
@@ -27,7 +26,6 @@
 //! - [`storage_health`] — whether the local database still accepts writes.
 //! - [`store`] — the app's local SQLite database.
 //! - [`tray`] — the menu-bar item and its click and menu handling.
-//! - [`tray_title`] — the attributed-string text beside the tray glyph.
 //! - [`updates`] — whether, and when, the release feed may be contacted.
 //! - [`usage_alerts`] — the usage milestone monitor.
 //! - [`window_placement`] — where the app's ordinary windows open.
@@ -56,12 +54,13 @@ mod agents;
 mod analysis;
 mod analytics;
 mod app_presence;
+#[cfg(all(test, target_os = "macos"))]
+mod benchmark_usage;
 pub mod check_store;
 pub mod cli_install;
 mod commands;
 mod consent;
 mod diagnostics_export;
-mod disk_monitor;
 mod dto;
 mod fork_lineage;
 mod global_click;
@@ -124,7 +123,6 @@ mod trace_capture;
 // privacy review reads rows through it or retires it.
 pub use store::Store;
 mod tray;
-mod tray_title;
 mod updates;
 mod usage_alerts;
 mod webview_defaults;
@@ -531,7 +529,6 @@ fn finish_startup(
         installed_checks::start(app);
         schedulers.push(updates::spawn_scheduler(app));
         schedulers.push(usage_alerts::spawn_scheduler(app));
-        schedulers.push(disk_monitor::spawn_disk_monitor(app.clone()));
     }
 
     // A Dock open or second launch during preparation needs only one window.

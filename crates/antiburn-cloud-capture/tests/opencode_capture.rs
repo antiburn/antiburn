@@ -480,6 +480,47 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
     }
 }
 
+const AUTOMATION_COLUMNS: &str = "
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT,
+    directory TEXT NOT NULL, name TEXT NOT NULL, trigger TEXT NOT NULL,
+    tz TEXT NOT NULL, action TEXT NOT NULL, status TEXT DEFAULT 'active' NOT NULL,
+    next_due_at INTEGER, expires_at INTEGER, run_count INTEGER DEFAULT 0 NOT NULL,
+    failures INTEGER DEFAULT 0 NOT NULL, last_run_at INTEGER, last_message_id TEXT,
+    last_outcome TEXT, last_output TEXT, retry_at INTEGER, state TEXT,
+    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL";
+
+#[test]
+fn automation_rejects_incompatible_timeout_layouts() {
+    for extension in [
+        "timeout TEXT",
+        "event_position INTEGER, timeout TEXT",
+        "event_position TEXT, timeout INTEGER",
+        "event_position TEXT, timeout TEXT NOT NULL",
+        "event_position TEXT, timeout TEXT DEFAULT NULL",
+        "event_position TEXT, timeout TEXT DEFAULT 'never'",
+        "event_position TEXT, timeout TEXT UNIQUE",
+        "event_position TEXT UNIQUE, timeout TEXT",
+        "event_position TEXT, timeout TEXT AS (name)",
+        "event_position TEXT, timeout TEXT REFERENCES session_v2(id)",
+        "event_position TEXT, timeout TEXT REFERENCES project(id)",
+        "event_position TEXT, Timeout TEXT",
+    ] {
+        let (_temporary, database, connection) = fixture();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE automation ({AUTOMATION_COLUMNS}, {extension});"
+            ))
+            .unwrap();
+        assert!(
+            matches!(
+                discover_opencode_page(&database, None, &Limits::default()),
+                Err(Error::UnsupportedSource)
+            ),
+            "{extension}"
+        );
+    }
+}
+
 #[test]
 fn automation_scheduler_state_does_not_change_discovery_or_capture_bytes() {
     let (_temporary, database, connection) = fixture();
@@ -512,23 +553,15 @@ fn automation_scheduler_state_does_not_change_discovery_or_capture_bytes() {
     };
     let original = capture("without-automation");
     connection
-        .execute_batch(
-            "CREATE TABLE automation (
-                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT,
-                directory TEXT NOT NULL, name TEXT NOT NULL, trigger TEXT NOT NULL,
-                tz TEXT NOT NULL, action TEXT NOT NULL, status TEXT DEFAULT 'active' NOT NULL,
-                next_due_at INTEGER, expires_at INTEGER, run_count INTEGER DEFAULT 0 NOT NULL,
-                failures INTEGER DEFAULT 0 NOT NULL, last_run_at INTEGER, last_message_id TEXT,
-                last_outcome TEXT, last_output TEXT, retry_at INTEGER, state TEXT,
-                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
-             );
+        .execute_batch(&format!(
+            "CREATE TABLE automation ({AUTOMATION_COLUMNS});
              INSERT INTO automation
                 (id, project_id, session_id, directory, name, trigger, tz, action,
                  last_output, time_created, time_updated)
              VALUES ('synthetic-automation', 'synthetic-project', 'ses_main',
-                     '/not-project-evidence', 'synthetic schedule', '{}', 'UTC',
+                     '/not-project-evidence', 'synthetic schedule', '{{}}', 'UTC',
                      'excluded automation action', 'excluded automation output', 1, 1);",
-        )
+        ))
         .unwrap();
     let page = discover_opencode_page(&database, None, &limits).unwrap();
     assert_eq!(ids(page.candidates), expected_ids);
@@ -542,6 +575,16 @@ fn automation_scheduler_state_does_not_change_discovery_or_capture_bytes() {
         )
         .unwrap();
     assert_eq!(capture("with-event-position"), original);
+    connection
+        .execute_batch(
+            "ALTER TABLE automation ADD COLUMN timeout TEXT;
+             UPDATE automation SET timeout = 'excluded timeout';",
+        )
+        .unwrap();
+    let page = discover_opencode_page(&database, None, &limits).unwrap();
+    assert_eq!(ids(page.candidates), expected_ids);
+    assert!(page.next_cursor.is_none());
+    assert_eq!(capture("with-timeout"), original);
     connection
         .execute("ALTER TABLE automation ADD COLUMN unknown_owner TEXT", [])
         .unwrap();

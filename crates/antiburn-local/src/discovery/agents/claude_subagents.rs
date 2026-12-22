@@ -43,9 +43,6 @@ impl SubagentMeta {
 
 /// Map a parent transcript path to its `subagents` directory:
 /// `<dir>/<stem>/subagents`. `None` if the path has no parent or stem.
-///
-/// `pub(super)` so the recency sweep in `claude.rs` can stat this directory
-/// directly, without listing or reading the sub-agent files inside it.
 pub(super) fn subagents_dir(parent_transcript: &Path) -> Option<PathBuf> {
     let dir = parent_transcript.parent()?;
     let stem = parent_transcript.file_stem()?.to_str()?;
@@ -68,16 +65,114 @@ pub(super) fn list_subagents_blocking(parent_transcript: &Path) -> Vec<PathBuf> 
     let Some(dir) = subagents_dir(parent_transcript) else {
         return Vec::new();
     };
-    let Ok(entries) = crate::discovery::source_fs::read_dir(&dir) else {
+    let Some(entries) = ChildEntries::open(dir) else {
         return Vec::new();
     };
-    let mut out: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| is_subagent_transcript(path))
-        .collect();
+    let mut out: Vec<PathBuf> = entries.flatten().collect();
     out.sort();
     out
+}
+
+type Roster = (crate::discovery::SourceStat, Vec<PathBuf>);
+type RosterCache = std::sync::Mutex<std::collections::HashMap<PathBuf, Roster>>;
+static ROSTERS: std::sync::LazyLock<RosterCache> = std::sync::LazyLock::new(Default::default);
+
+/// Cache names only. Each scan must stat the files because an append leaves the directory unchanged.
+pub(super) enum ChildEntries {
+    Cached(std::vec::IntoIter<PathBuf>),
+    Listing {
+        dir: PathBuf,
+        entries: Box<std::fs::ReadDir>,
+        pending: Option<Roster>,
+    },
+}
+
+fn directory_generation(dir: &Path) -> Option<crate::discovery::SourceStat> {
+    crate::discovery::source_fs::admit(dir).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    let file = options.open(dir).ok()?;
+    let stat = crate::discovery::SourceStat::from_open_std_file(&file)?;
+    stat.identity.as_ref()?;
+    stat.changed_nanos?;
+    stat.modified_nanos?;
+    Some(stat)
+}
+
+impl ChildEntries {
+    pub(super) fn open(dir: PathBuf) -> Option<Self> {
+        let generation = directory_generation(&dir);
+        if let Some(stat) = &generation
+            && let Ok(cache) = ROSTERS.lock()
+            && let Some((previous, paths)) = cache.get(&dir)
+            && previous == stat
+        {
+            return Some(Self::Cached(paths.clone().into_iter()));
+        }
+        Some(Self::Listing {
+            entries: Box::new(crate::discovery::source_fs::read_dir(&dir).ok()?),
+            dir,
+            pending: generation.map(|stat| (stat, Vec::new())),
+        })
+    }
+}
+
+impl Iterator for ChildEntries {
+    // Return one item per directory entry to preserve the page budget.
+    type Item = Option<PathBuf>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (dir, entries, pending) = match self {
+            Self::Cached(paths) => return paths.next().map(Some),
+            Self::Listing {
+                dir,
+                entries,
+                pending,
+            } => (dir, entries, pending),
+        };
+        let Some(entry) = entries.next() else {
+            if let Some((stat, paths)) = pending.take()
+                && directory_generation(dir).as_ref() == Some(&stat)
+                && let Ok(mut cache) = ROSTERS.lock()
+            {
+                // Evict one arbitrary roster to keep the rest available without tracking access order.
+                if cache.len() >= 512
+                    && !cache.contains_key(dir)
+                    && let Some(victim) = cache.keys().next().cloned()
+                {
+                    cache.remove(&victim);
+                }
+                cache.insert(dir.clone(), (stat, paths));
+            }
+            return None;
+        };
+        let Ok(entry) = entry else {
+            *pending = None;
+            return Some(None);
+        };
+        let path = entry.path();
+        if !is_subagent_transcript(&path) {
+            return Some(None);
+        }
+        if let Some((_, paths)) = pending {
+            if paths.len() < 128 {
+                paths.push(path.clone());
+            } else {
+                *pending = None;
+            }
+        }
+        Some(Some(path))
+    }
 }
 
 /// Match Claude's child transcript name. Sidecar files do not carry activity.

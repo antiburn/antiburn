@@ -13,11 +13,23 @@ import type { LocalSessionIdentity } from "./types/session"
 
 /** Why a category could not be assessed. Wording belongs to the reader. */
 export type InsightsNotAssessedReason =
+  | "noAssistantTurns"
+  | "observedDepthWithinLimit"
   | "noSessionsInWindow"
   | "capabilityMissing"
   | "incompleteEvidence"
   | "evidenceContractIncomplete"
   | "signalMissing"
+  | "unsupportedEffort"
+  | "unknownModelRoute"
+  | "unknownSpeedRoute"
+  | "missingSpeed"
+  | "missingToolEvidence"
+  | "missingRequestUsage"
+  | "unallocatedUsage"
+  | "incompleteTail"
+  | "readFailed"
+  | "evidenceLimit"
 
 export interface ChecksCategoryPayload {
   /** Agents with findings, or complete clean results when no finding exists. */
@@ -592,6 +604,9 @@ interface SessionUnusedResources {
 export interface SessionHygienePayload {
   badges: SessionHygieneBadgePayload[]
   evidenceState: SessionHygieneEvidenceState
+  waitReason?: "fingerprint" | "retry" | "snapshot"
+  retryAtEpoch?: number
+  checkedAtEpoch?: number
   unusedResources: SessionUnusedResources | null
 }
 

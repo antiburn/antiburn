@@ -64,7 +64,7 @@ fn parser_50_requeues_legacy_path_only_reads_and_rejects_their_resume_state() {
     }
     let before = store.session_source_state(&record.key).unwrap().unwrap();
     let revisions = projection_revisions();
-    assert_eq!(revisions.parser_revision, 68);
+    assert_eq!(revisions.parser_revision, 70);
     assert_eq!(revisions.evidence_schema_revision, 22);
     assert_eq!(
         store
@@ -107,7 +107,7 @@ fn parser_53_requeues_completed_omp_sessions() {
         )
         .unwrap();
     let revisions = crate::analysis::projection_revisions();
-    assert_eq!(revisions.parser_revision, 68);
+    assert_eq!(revisions.parser_revision, 70);
     store
         .lock()
         .execute(
@@ -160,6 +160,16 @@ fn parser_68_requeues_parser_67_evidence_without_changing_source_progress() {
     prior_parser_evidence_requeues_without_changing_source_progress(67);
 }
 
+#[test]
+fn parser_69_requeues_parser_68_evidence_without_changing_source_progress() {
+    prior_parser_evidence_requeues_without_changing_source_progress(68);
+}
+
+#[test]
+fn parser_70_requeues_parser_69_evidence_without_changing_source_progress() {
+    prior_parser_evidence_requeues_without_changing_source_progress(69);
+}
+
 fn prior_parser_evidence_requeues_without_changing_source_progress(parser_revision: i64) {
     let store = store();
     let record = seed_current_session_evidence(&store, "parser-65-requeue");
@@ -179,7 +189,7 @@ fn prior_parser_evidence_requeues_without_changing_source_progress(parser_revisi
         .unwrap();
     let before = store.session_source_state(&record.key).unwrap().unwrap();
     let revisions = projection_revisions();
-    assert_eq!(revisions.parser_revision, 68);
+    assert_eq!(revisions.parser_revision, 70);
     assert_eq!(
         store
             .reconcile_evidence_revisions(&["claude-code"], revisions)
@@ -198,6 +208,56 @@ fn prior_parser_evidence_requeues_without_changing_source_progress(parser_revisi
             .claim_next_evidence(&["claude-code"], 1000, 60)
             .unwrap()
             .is_some()
+    );
+}
+
+#[test]
+fn pi_accounting_upgrade_invalidates_only_prior_pi_evidence() {
+    let store = store();
+    let other = seed_current_session_evidence(&store, "unchanged");
+    let mut pi = session("pi-accounting-upgrade", 1_000);
+    pi.key.agent = "pi".to_owned();
+    pi.source_fingerprint = Some("sv1:synthetic".to_owned());
+    store
+        .upsert_sessions(std::slice::from_ref(&pi), &["pi"])
+        .unwrap();
+    let before = store.session_source_state(&pi.key).unwrap().unwrap();
+    {
+        let db = store.lock();
+        db.execute(
+            "UPDATE session_evidence SET status='ready', parser_revision=68,
+                analyzed_generation=1, processed_fingerprint='sv1:synthetic'
+             WHERE agent='pi'",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(super::schema::MIGRATIONS[108]).unwrap();
+        let stale: Vec<String> = db
+            .prepare("SELECT agent FROM session_evidence WHERE parser_revision IS NULL")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(stale, ["pi"]);
+    }
+    assert_eq!(
+        store
+            .reconcile_evidence_revisions(&["pi"], projection_revisions())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.session_source_state(&pi.key).unwrap().unwrap(),
+        before
+    );
+    assert_eq!(
+        store.evidence(&pi.key).unwrap().unwrap().status,
+        EvidenceStatus::Pending
+    );
+    assert_eq!(
+        store.evidence(&other.key).unwrap().unwrap().status,
+        EvidenceStatus::Ready
     );
 }
 
@@ -230,7 +290,7 @@ fn reconciling_backfills_existing_pi_sessions_with_current_revisions() {
         crate::analysis::projection_revisions(),
         ProjectionRevisions {
             parser_revision: crate::analysis::projection_revisions().parser_revision,
-            analyzer_revision: 25,
+            analyzer_revision: 26,
             metrics_schema_revision: antiburn_local::analysis::METRICS_SCHEMA_REVISION,
             evidence_schema_revision: 22,
         }

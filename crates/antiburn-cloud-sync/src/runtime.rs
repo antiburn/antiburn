@@ -29,6 +29,7 @@ use tokio::{
 };
 
 const TRANSFER_SLOTS: usize = 2;
+const FIRST_PENDING_RECHECK: Duration = Duration::from_millis(250);
 const QUEUE_RECHECK: Duration = Duration::from_secs(60);
 
 /// Register a provider for each supported source format. An optional
@@ -69,8 +70,9 @@ pub struct CaptureObservations {
 pub trait TransportFactory: Send + Sync + 'static {
     type Adapter: Transport;
 
-    /// Verify source read access and current full-content consent before the
-    /// worker reopens the provider's stored locator.
+    /// Verify source access and full-content consent before the worker reopens
+    /// a locator or resumes a frozen upload. A saved plan can still return a
+    /// receipt when this check fails.
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError>;
 
     /// Recheck the opened candidate when the host binds consent to a store.
@@ -139,6 +141,10 @@ pub enum RetryWait {
     Delivery(Duration),
     /// Defer requests to the same service, account, and destination.
     Destination(Duration),
+    /// The service refused the status request. The capture can still be accepted.
+    StatusRejected,
+    /// The service refused cancellation or could not resolve a cancellation conflict.
+    CancellationRejected,
 }
 
 /// Worker startup or durable state failure. Per-delivery failures keep the
@@ -181,6 +187,8 @@ pub struct Runtime<T> {
 
 struct Worker<T> {
     queue: Queue,
+    // Only the scheduler changes this list. Copy IDs before any queue I/O.
+    transfer_ids: tokio::sync::Mutex<Vec<String>>,
     owner: WorkerOwner,
     limits: Limits,
     providers: Providers,
@@ -241,6 +249,7 @@ impl<T: TransportFactory> Runtime<T> {
             observer: None,
             worker: Arc::new(Worker {
                 queue,
+                transfer_ids: tokio::sync::Mutex::new(Vec::with_capacity(TRANSFER_SLOTS)),
                 owner: WorkerOwner {
                     database: Arc::new(owner),
                     spool: Arc::new(spool),
@@ -265,7 +274,7 @@ impl<T: TransportFactory> Runtime<T> {
         let mut exports = JoinSet::new();
         let mut transfers = JoinSet::new();
         let mut export_id = String::new();
-        let mut transfer_ids = Vec::with_capacity(TRANSFER_SLOTS);
+        let transfer_ids = &self.worker.transfer_ids;
         let mut check_policy = true;
         let mut check_capacity = true;
         let mut full_spool = None;
@@ -310,15 +319,19 @@ impl<T: TransportFactory> Runtime<T> {
                         ..Schedule::default()
                     }
                 } else {
+                    let active = {
+                        let ids = transfer_ids.lock().await;
+                        [
+                            ids.first().cloned().unwrap_or_default(),
+                            ids.get(1).cloned().unwrap_or_default(),
+                            export_id.clone(),
+                        ]
+                    };
                     self.queue
                         .schedule(
                             exports.is_empty(),
                             full_spool.clone(),
-                            [
-                                transfer_ids.first().cloned().unwrap_or_default(),
-                                transfer_ids.get(1).cloned().unwrap_or_default(),
-                                export_id.clone(),
-                            ],
+                            active,
                             expiry_notified_through_ms,
                             self.worker.owner.clone(),
                             self.observer.clone(),
@@ -330,14 +343,17 @@ impl<T: TransportFactory> Runtime<T> {
                 }
                 if let Some(work) = schedule.export {
                     export_id.clone_from(&work.delivery.identity.capture_id);
-                    self.spawn_lane(&mut exports, work)?;
+                    self.spawn_lane(&mut exports, work, stop.clone())?;
                 }
                 for work in schedule.transfers {
                     if stopped(&stop) {
                         break;
                     }
-                    transfer_ids.push(work.delivery.identity.capture_id.clone());
-                    self.spawn_lane(&mut transfers, work)?;
+                    transfer_ids
+                        .lock()
+                        .await
+                        .push(work.delivery.identity.capture_id.clone());
+                    self.spawn_lane(&mut transfers, work, stop.clone())?;
                 }
                 // Keep activity across immediately ready turns of the same delivery.
                 previous_activity.take();
@@ -375,7 +391,7 @@ impl<T: TransportFactory> Runtime<T> {
                     Some(result) = transfers.join_next() => {
                         let (result, activity) = result.map_err(|_| RuntimeError::WorkerStopped)?;
                         let result = result?;
-                        transfer_ids.retain(|id| id != &result.0);
+                        transfer_ids.lock().await.retain(|id| id != &result.0);
                         check_capacity |= matches!(result.1, Outcome::Released);
                         self.checkpoint(result, activity.as_deref()).await?;
                         previous_activity = activity;
@@ -443,7 +459,12 @@ impl<T: TransportFactory> Runtime<T> {
 
     /// Keep filesystem checks and protocol checkpoints off the Tokio pool
     /// used by its streamed file bodies. The caller already owns a lane slot.
-    fn spawn_lane(&self, lane: &mut LaneJobs, mut work: Work) -> Result<(), RuntimeError> {
+    fn spawn_lane(
+        &self,
+        lane: &mut LaneJobs,
+        mut work: Work,
+        stop: watch::Receiver<bool>,
+    ) -> Result<(), RuntimeError> {
         let worker = self.worker.clone();
         let activity = work.activity.take();
         let handle = tokio::runtime::Handle::current();
@@ -452,7 +473,7 @@ impl<T: TransportFactory> Runtime<T> {
             .name("cloud-sync".into())
             .spawn(move || {
                 let _enter = handle.enter();
-                let result = worker.step(work);
+                let result = worker.step(work, &stop);
                 // Release the lane's owner reference before shutdown can finish.
                 drop(worker);
                 let _ = send.send(result);
@@ -481,6 +502,19 @@ impl<T: TransportFactory> Runtime<T> {
                 None
             }
             Some(RetryWait::Delivery(delay)) => Some(delay),
+            Some(reason @ (RetryWait::StatusRejected | RetryWait::CancellationRejected)) => {
+                self.queue
+                    .hold_request(
+                        &id,
+                        matches!(reason, RetryWait::CancellationRejected),
+                        owner.clone(),
+                    )
+                    .await?;
+                if matches!(outcome, Outcome::Retry(_)) {
+                    return Ok(());
+                }
+                None
+            }
             None => None,
         };
         match outcome {
@@ -491,6 +525,12 @@ impl<T: TransportFactory> Runtime<T> {
             } => {
                 let delay = if backoff {
                     retry_delay(failures)
+                } else if entry.state == CaptureState::AwaitingIntegrity
+                    && entry.completion_submitted
+                {
+                    // The first status check still reports pending integrity.
+                    // Give the slot to other work before the next probe.
+                    FIRST_PENDING_RECHECK
                 } else {
                     Duration::ZERO
                 };
@@ -526,8 +566,9 @@ impl<T: TransportFactory> Runtime<T> {
 }
 
 impl<T: TransportFactory> Worker<T> {
-    fn step(&self, work: Work) -> Result<LaneResult, RuntimeError> {
+    fn step(&self, work: Work, stop: &watch::Receiver<bool>) -> Result<LaneResult, RuntimeError> {
         self.owner.check()?;
+        let failures = Cell::new(work.failures);
         let mut wait = None;
         let result = match work.state {
             DeliveryState::Selected => self.capture(
@@ -536,7 +577,7 @@ impl<T: TransportFactory> Worker<T> {
                 work.evidence.is_some(),
                 &mut wait,
             ),
-            DeliveryState::Frozen => self.transfer(&work.delivery, &mut wait),
+            DeliveryState::Frozen => self.transfer(&work.delivery, &mut wait, stop, &failures),
             DeliveryState::Revoked | DeliveryState::RecoveryRequired => {
                 self.reconcile(&work, &mut wait)
             }
@@ -572,7 +613,7 @@ impl<T: TransportFactory> Worker<T> {
         Ok((
             work.delivery.identity.capture_id,
             outcome,
-            work.failures,
+            failures.get(),
             wait,
         ))
     }
@@ -798,9 +839,15 @@ impl<T: TransportFactory> Worker<T> {
         };
         if check_activity {
             guard.check(delivery)?;
+            let mut selected = None;
             self.queue.verify_activity(delivery, &self.owner, || {
-                candidate.activity_evidence(&limits)
+                let (activity, proof) = candidate.activity_with_proof(&limits)?;
+                if delivery.matches_relationship(&proof) {
+                    selected = Some(proof);
+                }
+                Ok(activity)
             })?;
+            claim.require_relationship(selected.ok_or(CaptureError::SourceChanged)?);
         }
         if candidate.capture_version(&limits)? != delivery.source_version {
             return Err(CaptureError::SourceChanged);
@@ -812,6 +859,8 @@ impl<T: TransportFactory> Worker<T> {
         &self,
         delivery: &Delivery,
         wait: &mut Option<RetryWait>,
+        stop: &watch::Receiver<bool>,
+        failures: &Cell<u32>,
     ) -> Result<Outcome, CaptureError> {
         let mut claim = self.owner.spool.claim_saved(delivery.identity.clone())?;
         let saved = claim.entry()?.ok_or(CaptureError::InterruptedCapture)?;
@@ -824,46 +873,72 @@ impl<T: TransportFactory> Worker<T> {
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
         guard.check(delivery)?;
-        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
-            let admission = (|| {
-                self.transport.check_source(delivery)?;
+        let admission = |claim: &SpoolClaim| {
+            self.transport.check_source(delivery)?;
+            if delivery.locator.format == CaptureSourceKind::CodexJsonl {
                 self.providers
                     .get(&delivery.locator.format)
                     .ok_or(CaptureError::UnsupportedSource)?
-                    .check_frozen(&delivery.locator, &claim)
-            })();
-            match admission {
-                Ok(()) => {}
-                Err(
-                    error @ (CaptureError::SourceExcluded
-                    | CaptureError::CorruptSpool
-                    | CaptureError::InterruptedCapture),
-                ) => return Err(error),
-                Err(_) if saved.upload_plan.is_some() => {
-                    // A temporary loss of source proof must not cancel the plan
-                    // or strand a finalization that already reached the service.
-                    let mut transport =
-                        self.transport.connect(delivery, guard.for_saved_status())?;
-                    let entry = claim.reconcile_only(&mut transport);
-                    *wait = self.transport.retry_wait(&transport);
-                    let entry = entry?;
-                    let accepted = entry.state == CaptureState::Accepted;
-                    return Ok(Outcome::Saved {
-                        entry: Box::new(entry),
-                        backoff: !accepted,
-                        observed_acceptance: accepted
-                            && saved.state == CaptureState::AwaitingIntegrity,
-                    });
-                }
-                Err(error) => return Err(error),
+                    .check_frozen(&delivery.locator, claim)?;
             }
+            Ok(())
+        };
+        match admission(&claim) {
+            Ok(()) => {}
+            Err(
+                error @ (CaptureError::SourceExcluded
+                | CaptureError::CorruptSpool
+                | CaptureError::InterruptedCapture),
+            ) => return Err(error),
+            Err(_) if saved.upload_plan.is_some() => {
+                // A temporary loss of source proof must not cancel the plan
+                // or strand a finalization that already reached the service.
+                let mut transport = self.transport.connect(delivery, guard.for_saved_status())?;
+                let entry = claim.reconcile_only(&mut transport);
+                *wait = self.transport.retry_wait(&transport);
+                let entry = entry?;
+                let accepted = entry.state == CaptureState::Accepted;
+                return Ok(Outcome::Saved {
+                    entry: Box::new(entry),
+                    backoff: !accepted,
+                    observed_acceptance: accepted && saved.state == CaptureState::AwaitingIntegrity,
+                });
+            }
+            Err(error) => return Err(error),
         }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         if saved.upload_plan.is_none() && !self.transport.tracks_manifest_dispatch() {
             claim.check_owner()?;
             guard.mark_manifest_dispatch(delivery)?;
         }
-        let mut result = claim.resume_step_without_finalization_replay(&mut transport);
+        let mut result = claim.resume_transfer_turn(&mut transport, |claim, entry| {
+            // Preserve the first receipt in Settings even if the next PUT stalls.
+            // Any failed check ends this turn. The next claim starts with status.
+            let other = self
+                .transfer_ids
+                .blocking_lock()
+                .iter()
+                .find(|id| **id != delivery.identity.capture_id)
+                .cloned();
+            if stopped(stop) || !guard.still_first(delivery, other)? {
+                return Ok(false);
+            }
+            tokio::runtime::Handle::current()
+                .block_on(self.queue.save_entry(
+                    entry.clone(),
+                    Duration::ZERO,
+                    None,
+                    false,
+                    self.owner.clone(),
+                    None,
+                ))
+                .map_err(|_| TransportError::Offline)?;
+            // The committed checkpoint resets the queue's retry count.
+            // A failure on the next part starts a new backoff sequence.
+            failures.set(0);
+            admission(claim)?;
+            Ok(!stopped(stop))
+        });
         let replay = match &result {
             Err(CaptureError::Transport(TransportError::Conflict))
                 if saved.state == CaptureState::AwaitingIntegrity =>
@@ -888,7 +963,11 @@ impl<T: TransportFactory> Worker<T> {
         *wait = self.transport.retry_wait(&transport);
         let step = match result {
             Ok(step) => step,
-            Err(error @ (CaptureError::InterruptedCapture | CaptureError::CorruptSpool)) => {
+            Err(
+                error @ (CaptureError::InterruptedCapture
+                | CaptureError::CorruptSpool
+                | CaptureError::SourceExcluded),
+            ) => {
                 return Err(error);
             }
             Err(_) => {
@@ -949,7 +1028,7 @@ impl<T: TransportFactory> Worker<T> {
                 }
                 entry = claim.replay_reservation(&mut transport)?;
             }
-            if entry.upload_plan.is_some() {
+            if entry.upload_plan.is_some() && !work.status_rejected {
                 match claim.reconcile_only(&mut transport) {
                     Ok(status) if status.state == CaptureState::Accepted => {
                         return Ok(saved_outcome(status, false));
@@ -960,7 +1039,8 @@ impl<T: TransportFactory> Worker<T> {
                     Err(CaptureError::Transport(TransportError::Conflict)) => {}
                     Err(error) => return Err(error),
                 }
-            } else if entry.manifest.is_some()
+            } else if entry.upload_plan.is_none()
+                && entry.manifest.is_some()
                 && !self
                     .queue
                     .manifest_never_dispatched(delivery, &self.owner)
@@ -970,10 +1050,28 @@ impl<T: TransportFactory> Worker<T> {
                 // can create a plan, so a revoked job cannot use it as readback.
                 return Err(CaptureError::InterruptedCapture);
             }
-            transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner())?;
+            let cancellation =
+                transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner());
+            if work.status_rejected
+                && matches!(
+                    cancellation,
+                    Err(CaptureError::Transport(TransportError::Conflict))
+                )
+            {
+                // Acceptance may have won the race. This conflict is new evidence
+                // for one receipt check under the original plan.
+                let status = claim.reconcile_only(&mut transport)?;
+                if status.state == CaptureState::Accepted {
+                    return Ok(saved_outcome(status, false));
+                }
+            }
+            cancellation?;
             Ok(Outcome::ConfirmCancelled)
         })();
         *wait = self.transport.retry_wait(&transport);
+        if work.status_rejected && matches!(wait, Some(RetryWait::StatusRejected)) {
+            *wait = Some(RetryWait::CancellationRejected);
+        }
         result
     }
 

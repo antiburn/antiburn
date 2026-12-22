@@ -62,8 +62,11 @@ enum PreparedSource<'a> {
     },
 }
 
+type TransferCheck<'a> = &'a dyn Fn(&QueueEntry) -> Result<bool>;
+
 struct CaptureCheckpoint<'a, F> {
     file_generation: Option<&'a str>,
+    relationship: Option<RelationshipProof>,
     require_saved_request: bool,
     before_reserve: F,
 }
@@ -203,6 +206,7 @@ impl Spool {
             transport,
             CaptureCheckpoint {
                 file_generation: None,
+                relationship: None,
                 require_saved_request: false,
                 before_reserve: || Ok(()),
             },
@@ -262,6 +266,7 @@ impl Spool {
             transport,
             CaptureCheckpoint {
                 file_generation: None,
+                relationship: None,
                 require_saved_request: false,
                 before_reserve: || Ok(()),
             },
@@ -340,6 +345,9 @@ impl Spool {
         existing: Option<(Directory, QueueEntry)>,
         checkpoint: CaptureCheckpoint<'_, impl FnOnce() -> Result<()>>,
     ) -> Result<QueueEntry> {
+        if sections.contains_key(crate::contract::CLAUDE_LAUNCH_SECTION) {
+            return Err(Error::InvalidMetadata);
+        }
         validate_sections(&sections)?;
         if let Some(section) = sections.get(crate::title::SECTION_KEY)
             && (!crate::title::supports(candidate.source_kind())
@@ -519,12 +527,18 @@ impl Spool {
         let directory = self.reserve_preparation(&mut entry, maximum_expanded, transport)?;
         transport.check_source_authority()?;
 
-        let (mut streams, metadata) = match prepared {
+        let mut claude_proof = None;
+        let (mut streams, mut metadata) = match prepared {
             PreparedSource::Claude {
                 source,
                 files,
                 pinned,
-            } => capture_claude(Some(&directory), candidate, source, files, pinned, sections)?,
+            } => {
+                let (streams, metadata, proof) =
+                    capture_claude(Some(&directory), candidate, source, files, pinned, sections)?;
+                claude_proof = Some(proof);
+                (streams, metadata)
+            }
             PreparedSource::HeaderFile { file, pinned } => capture_header_file(
                 Some(&directory),
                 candidate,
@@ -557,7 +571,17 @@ impl Spool {
                 sections,
             )?,
         };
+        scope_file_parent(candidate, &mut metadata);
         let validate_export = || {
+            // A sibling can change the launch proof while reserve is in flight.
+            // Compare the exact metadata that will supply the manifest.
+            if let Some(expected) = &checkpoint.relationship
+                && !claude_proof
+                    .map_or_else(|| metadata.relationship_proof(), Ok)
+                    .is_ok_and(|actual| &actual == expected)
+            {
+                return Err(Error::SourceChanged);
+            }
             if candidate.sqlite_export.as_ref().is_some_and(|(digest, _)| {
                 streams.first().map(|stream| &stream.expanded_sha256) != Some(digest)
             }) {
@@ -710,7 +734,7 @@ impl Spool {
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
     ) -> Result<ResumeStep> {
-        self.advance_capture(identity, transport, true)
+        self.advance_capture(identity, transport, true, None)
     }
 
     /// Advance a capture whose host owns the finalization replay budget.
@@ -719,20 +743,22 @@ impl Spool {
     /// can call [`Self::replay_finalization`] after the poll. That call saves a
     /// successful submission on the attempt before any further work.
     /// Return after saving and checking a replacement so the host can use its
-    /// retry state on the next turn.
+    /// retry state on the next turn. The last verified part can start the first
+    /// finalization in this turn. The transport must authorize each request.
     pub fn resume_step_without_finalization_replay(
         &mut self,
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
     ) -> Result<ResumeStep> {
-        self.advance_capture(identity, transport, false)
+        self.advance_capture(identity, transport, false, None)
     }
 
     fn advance_capture(
-        &mut self,
+        &self,
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
         replay_finalization: bool,
+        mut continue_transfer: Option<TransferCheck<'_>>,
     ) -> Result<ResumeStep> {
         identity.validate()?;
         let name = &identity.capture_id;
@@ -772,7 +798,7 @@ impl Spool {
             }
         };
         let attempt = entry.upload_attempt.clone();
-        let confirmed = self.reconcile_status(
+        let mut confirmed = self.reconcile_status(
             &directory,
             &mut entry,
             transport,
@@ -794,14 +820,34 @@ impl Spool {
             )?;
             return step_result(entry, None);
         }
-        let missing = plan.chunks.iter().find(|chunk| {
-            chunk.disposition == ChunkDisposition::Upload && !confirmed.contains(&chunk.key)
-        });
-        if let Some(planned) = missing
-            && !entry.attempt_retired
-        {
+        let mut uploaded = None;
+        while !entry.attempt_retired {
+            let Some(planned) = plan.chunks.iter().find(|chunk| {
+                chunk.disposition == ChunkDisposition::Upload && !confirmed.contains(&chunk.key)
+            }) else {
+                break;
+            };
+            if uploaded.is_some() {
+                // Only the immediately preceding confirmation can replace a
+                // preflight. Never carry this permission across a return.
+                let Some(check) = continue_transfer.take() else {
+                    return step_result(entry, uploaded);
+                };
+                if attempt.is_none() || !check(&entry)? {
+                    return step_result(entry, uploaded);
+                }
+                self.check_lock()?;
+                if Self::retire_if_due(&mut entry, SystemTime::now()) {
+                    self.save(&directory, &entry)?;
+                    return step_result(entry, None);
+                }
+            }
             let chunk = manifest.chunk(&planned.key).ok_or(Error::CorruptSpool)?;
             let body = self.checked_part(&directory, &planned.key, chunk)?;
+            if Self::retire_if_due(&mut entry, SystemTime::now()) {
+                self.save(&directory, &entry)?;
+                return step_result(entry, None);
+            }
             self.transfer_call(&directory, &mut entry, transport, |transport| {
                 transport.upload_saved_part(
                     &reservation,
@@ -812,7 +858,7 @@ impl Spool {
                     &|| self.check_lock(),
                 )
             })?;
-            let confirmed = self.reconcile_status(
+            confirmed = self.reconcile_status(
                 &directory,
                 &mut entry,
                 transport,
@@ -826,7 +872,15 @@ impl Spool {
                 }
                 return Err(Error::Transport(crate::TransportError::Offline));
             }
-            return step_result(entry, Some(planned.key.clone()));
+            uploaded = Some(planned.key.clone());
+            // Only the host-managed path can use this fresh status for the
+            // first submission. Keep the one-part boundary for resume_step.
+            if replay_finalization
+                || entry.state != CaptureState::Queued
+                || entry.upload_attempt != attempt
+            {
+                return step_result(entry, uploaded);
+            }
         }
         if !entry.completion_submitted
             && (replay_finalization || entry.state != CaptureState::AwaitingIntegrity)
@@ -843,7 +897,7 @@ impl Spool {
             )?;
             if entry.state != CaptureState::AwaitingIntegrity {
                 // A replacement observed during submission has no confirmed parts yet.
-                return step_result(entry, None);
+                return step_result(entry, uploaded);
             }
             self.reconcile_status(
                 &directory,
@@ -854,7 +908,7 @@ impl Spool {
                 &plan,
             )?;
         }
-        step_result(entry, None)
+        step_result(entry, uploaded)
     }
 
     /// Replay a saved finalization after a status probe. Call only under current
@@ -1500,9 +1554,22 @@ pub struct LookupMeasurement {
     version: String,
     streams: Vec<CapturedStream>,
     metadata: CaptureMetadata,
+    claude_proof: Option<RelationshipProof>,
 }
 
 impl LookupMeasurement {
+    /// Bind a receipt comparison to the same proof as a new export.
+    pub fn relationship_proof(&self) -> Result<RelationshipProof> {
+        self.claude_proof
+            .clone()
+            .map_or_else(|| self.metadata.relationship_proof(), Ok)
+    }
+
+    /// Check this snapshot's edge before restoring an older receipt by content.
+    pub fn relationship(&self) -> &Relationship {
+        &self.metadata.relationship
+    }
+
     /// The measured version can also select a delivery when lookup misses.
     pub fn version(&self) -> &str {
         &self.version
@@ -1510,9 +1577,17 @@ impl LookupMeasurement {
 
     /// Bind the same measured streams to this destination's authorized sections.
     pub fn fingerprint(&self, sections: MetadataSections) -> Result<String> {
-        validate_section_bindings(&sections, &self.streams)?;
+        if sections.contains_key(crate::contract::CLAUDE_LAUNCH_SECTION) {
+            return Err(Error::InvalidMetadata);
+        }
         let mut metadata = self.metadata.clone();
-        metadata.sections = sections;
+        for (name, section) in sections {
+            if metadata.sections.insert(name, section).is_some() {
+                return Err(Error::InvalidMetadata);
+            }
+        }
+        crate::validate_sections(&metadata.sections)?;
+        validate_section_bindings(&metadata.sections, &self.streams)?;
         CaptureManifest::fingerprint(
             CAPTURE_VERSION,
             &metadata.stable_fingerprint()?,
@@ -1587,14 +1662,18 @@ impl Candidate {
         if !sqlite && version.is_none() {
             return Err(Error::InvalidSource);
         }
-        let (streams, metadata) = match &self.source {
+        let mut claude_proof = None;
+        let (streams, mut metadata) = match &self.source {
             CandidateSource::Claude(source) => {
                 let (files, pinned, bytes) = pin_claude(source, limits)?;
                 if bytes >= limits.capture_bytes {
                     return Err(Error::Limit);
                 }
                 verify_file_generation(version, &pinned)?;
-                capture_claude(None, self, source, files, pinned, sections)?
+                let (streams, metadata, proof) =
+                    capture_claude(None, self, source, files, pinned, sections)?;
+                claude_proof = Some(proof);
+                (streams, metadata)
             }
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 let (file, pinned) = source.pin(limits)?;
@@ -1627,6 +1706,7 @@ impl Candidate {
                 )?
             }
         };
+        scope_file_parent(self, &mut metadata);
         if sqlite && version.is_some_and(|expected| streams[0].expanded_sha256 != expected) {
             return Err(Error::SourceChanged);
         }
@@ -1634,7 +1714,22 @@ impl Candidate {
             version: version.unwrap_or(&streams[0].expanded_sha256).to_owned(),
             streams,
             metadata,
+            claude_proof,
         })
+    }
+}
+
+/// Pi and Cursor readers return native parent keys. Bind them to the same
+/// store before either receipt comparison or upload computes the fingerprint.
+pub(crate) fn scope_file_parent(candidate: &Candidate, metadata: &mut CaptureMetadata) {
+    if matches!(
+        candidate.source_kind(),
+        CaptureSourceKind::PiJsonl | CaptureSourceKind::CursorCliAgentJsonl
+    ) && let Relationship::Child {
+        parent_source_id, ..
+    } = &mut metadata.relationship
+    {
+        *parent_source_id = candidate.scoped_key(parent_source_id);
     }
 }
 
@@ -1647,7 +1742,7 @@ fn capture_claude(
     mut files: Vec<File>,
     pinned: Vec<FileGeneration>,
     sections: MetadataSections,
-) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
+) -> Result<(Vec<CapturedStream>, CaptureMetadata, RelationshipProof)> {
     #[cfg(windows)]
     let _read_pins = files
         .iter()
@@ -1696,12 +1791,6 @@ fn capture_claude(
         }
         streams.push(stream.finish(role, schema)?);
     }
-    // Check both files again after streaming either one.
-    for (index, file) in files.iter().enumerate() {
-        if !pinned[index].matches(file)? {
-            return Err(Error::SourceChanged);
-        }
-    }
     scanner.finish();
     if let (Some(scan), Some(selection)) = (project_scanner, &candidate.project_selection) {
         scan.validate_complete(selection)?;
@@ -1709,10 +1798,21 @@ fn capture_claude(
     if scanner.owned_records == 0 && scanner.has_inherited_records {
         return Err(Error::InvalidSource);
     }
-    Ok((
-        streams,
-        claude_metadata(candidate, source, scanner, &companion_bytes, sections),
-    ))
+    let (metadata, proof) =
+        claude_metadata(candidate, source, scanner, &companion_bytes, sections)?;
+    source.verify_companion()?;
+    // Launch lookup can outlast a replacement of the transcript or companion.
+    for (index, name) in std::iter::once(&source.filename)
+        .chain(&source.companion)
+        .enumerate()
+    {
+        if !pinned[index].matches(&files[index])?
+            || !pinned[index].matches(&source.directory.source_file(name)?)?
+        {
+            return Err(Error::SourceChanged);
+        }
+    }
+    Ok((streams, metadata, proof))
 }
 
 /// Recheck the first owned header before measuring or saving the pinned file.
@@ -1742,9 +1842,9 @@ fn capture_header_file(
                 header.metadata(candidate, sections),
             )
         }
-        CandidateSource::Pi(_) => (
+        CandidateSource::Pi(source) => (
             crate::pi::project_evidence(&mut file, id)?,
-            crate::pi::metadata(id, sections),
+            crate::pi::metadata(source, &pinned, sections)?,
         ),
         _ => return Err(Error::InvalidSource),
     };
@@ -1840,7 +1940,32 @@ fn capture_opencode(
         selection.verify_directories()?;
     }
     let stream = stream.finish(role, schema)?;
-    let relationship = if let Some(parent) = exported.fork_session_id {
+    let relationship = opencode_relationship(candidate, source, exported)?;
+    let metadata = CaptureMetadata {
+        version: CAPTURE_VERSION,
+        agent: "opencode".into(),
+        source_format: "OpenCodeSqliteV2".into(),
+        native_session_id: source.native_session_id().into(),
+        native_agent_id: None,
+        source_agent_version: None,
+        version_observations: Vec::new(),
+        version_scan_complete: false,
+        owned_version_complete: false,
+        relationship,
+        history_completeness: "unknown".into(),
+        sections,
+    };
+    Ok((vec![stream], metadata))
+}
+
+/// Use the same scoped edge for activity lookup and the captured snapshot.
+#[cfg(any(unix, windows))]
+pub(crate) fn opencode_relationship(
+    candidate: &Candidate,
+    source: &crate::opencode::OpenCodeSource,
+    exported: crate::opencode::OpenCodeExport,
+) -> Result<Relationship> {
+    Ok(if let Some(parent) = exported.fork_session_id {
         if parent == source.native_session_id() {
             Relationship::Unknown
         } else {
@@ -1860,22 +1985,7 @@ fn capture_opencode(
         }
     } else {
         Relationship::Unknown
-    };
-    let metadata = CaptureMetadata {
-        version: CAPTURE_VERSION,
-        agent: "opencode".into(),
-        source_format: "OpenCodeSqliteV2".into(),
-        native_session_id: source.native_session_id().into(),
-        native_agent_id: None,
-        source_agent_version: None,
-        version_observations: Vec::new(),
-        version_scan_complete: false,
-        owned_version_complete: false,
-        relationship,
-        history_completeness: "unknown".into(),
-        sections,
-    };
-    Ok((vec![stream], metadata))
+    })
 }
 
 #[cfg(any(unix, windows))]
@@ -1913,38 +2023,22 @@ fn capture_cursor(
     ))
 }
 
+#[path = "claude.rs"]
+mod claude;
+
 /// Attribute only owned runtime versions and directly proved native relationships.
-fn claude_metadata(
+pub(crate) fn claude_metadata(
     candidate: &Candidate,
     source: &ClaudeSource,
     scanner: NativeMetadata,
     companion: &[u8],
-    sections: MetadataSections,
-) -> CaptureMetadata {
+    mut sections: MetadataSections,
+) -> Result<(CaptureMetadata, RelationshipProof)> {
     let mut relationship = source.relationship.clone();
     if scanner.fork_conflict {
         relationship = Relationship::Unknown;
     } else if source.native_agent_id.is_some() {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(companion)
-            && value.get("isFork").and_then(|value| value.as_bool()) == Some(true)
-        {
-            relationship = match value.get("parentAgentId").and_then(|value| value.as_str()) {
-                Some(parent)
-                    if safe_id(parent)
-                        && !parent.starts_with("agent-")
-                        && source.native_agent_id.as_deref() != Some(parent) =>
-                {
-                    Relationship::Fork {
-                        parent_source_id: candidate.scoped_key(&format!(
-                            "{}/subagents/agent-{parent}",
-                            source.native_session_id
-                        )),
-                        proof: "claude-native-meta-v1".into(),
-                    }
-                }
-                _ => Relationship::Unknown,
-            };
-        }
+        relationship = claude::child_relationship(candidate, source, companion, &mut sections)?;
     } else if let Some(parent) = scanner.fork_parent {
         relationship = if parent == source.native_session_id {
             Relationship::Unknown
@@ -1962,7 +2056,7 @@ fn claude_metadata(
     } else {
         None
     };
-    CaptureMetadata {
+    let metadata = CaptureMetadata {
         version: CAPTURE_VERSION,
         agent: "claude-code".into(),
         source_format: "ClaudeJsonl".into(),
@@ -1975,7 +2069,9 @@ fn claude_metadata(
         relationship,
         history_completeness: "unknown".into(),
         sections,
-    }
+    };
+    let proof = RelationshipProof::from_claude(&metadata, companion)?;
+    Ok((metadata, proof))
 }
 
 fn step_result(entry: QueueEntry, uploaded_chunk: Option<ChunkKey>) -> Result<ResumeStep> {

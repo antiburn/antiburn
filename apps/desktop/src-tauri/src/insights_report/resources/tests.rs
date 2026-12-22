@@ -130,6 +130,13 @@ fn set_complete_empty_sources(evidence: &mut SessionEvidence) {
 
 fn production_resource_evidence(agent: AgentKind) -> SessionEvidence {
     let (agent_name, source_format, source) = match agent {
+        AgentKind::Codex => (
+            "codex",
+            SourceFormat::CodexRolloutJsonl,
+            include_str!(
+                "../../../../../../crates/antiburn-local/tests/fixtures/codex_characterization/resource_exposure.jsonl"
+            ),
+        ),
         AgentKind::Cursor => (
             "cursor",
             SourceFormat::CursorCliAgentJsonl,
@@ -174,6 +181,250 @@ fn observe_complete_session(
     let mut session = evidence(agent, session_id);
     set_complete_empty_sources(&mut session);
     builder.observe_session("native", agent, session_id, project_root, &session, None);
+}
+
+#[test]
+fn codex_invocation_without_a_listing_blocks_a_finding_but_does_not_identify_a_skill() {
+    let agent = AgentKind::Codex;
+    let evidence = production_resource_evidence(agent);
+    let EvidenceValue::Complete(sources) = &evidence.context_sources else {
+        panic!("expected Codex resource evidence");
+    };
+    assert!(sources.skills["verify"].invoked);
+    assert_eq!(sources.skills["verify"].origin, EvidenceValue::Unsupported);
+
+    for positive_only in [false, true] {
+        let mut builder = ResourceAssessmentBuilder::default();
+        observe_complete_session(&mut builder, agent, "eligible", None);
+        if positive_only {
+            builder.observe_positive_uses("native", agent, "use", None, &evidence, None);
+        } else {
+            builder.observe_session("native", agent, "use", None, &evidence, None);
+        }
+        builder.observe_inventory(
+            inventory(
+                agent,
+                vec![candidate(
+                    agent,
+                    ResourceKind::Skill,
+                    "verify",
+                    ResourceScope::Global,
+                )],
+            ),
+            None,
+        );
+        let assessment = builder.finish(&report());
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.candidate_count, 1);
+        assert_eq!(skills.used_count, 0);
+        assert!(skills.targets.is_empty());
+        assert!(skills.unavailable);
+        assert!(skills.estimated_token_burn_basis_points.is_none());
+    }
+}
+
+#[test]
+fn unresolved_short_skill_name_suppresses_possible_namespaces_without_crediting_use() {
+    let codex = production_resource_evidence(AgentKind::Codex);
+    for agent in [AgentKind::Codex, AgentKind::Claude] {
+        let mut session = evidence(agent, "use");
+        session.context_sources = codex.context_sources.clone();
+        let mut builder = ResourceAssessmentBuilder::default();
+        builder.observe_session("native", agent, "use", None, &session, None);
+        let skills = ["first:verify", "second:verify", "first:review"]
+            .map(|name| candidate(agent, ResourceKind::Skill, name, ResourceScope::Global));
+        builder.observe_inventory(inventory(agent, skills.into()), None);
+
+        let assessment = builder.finish(&report());
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.candidate_count, 3);
+        assert_eq!(skills.used_count, 0);
+        assert_eq!(skills.targets.len(), 1);
+        assert_eq!(skills.targets[0].canonical_name, "first:review");
+    }
+}
+
+#[test]
+fn partial_origins_keep_scoped_findings_but_block_clean_when_all_invoked() {
+    use antiburn_local::analysis::{CoverageReason, LoadedSource};
+
+    let agent = AgentKind::Codex;
+    let root = Path::new("repo");
+    for (origin, expected) in [
+        (
+            SourceOrigin::Project,
+            ResourceAssessmentScope::Project(root.into()),
+        ),
+        (SourceOrigin::User, ResourceAssessmentScope::Global),
+        (SourceOrigin::Bundled, ResourceAssessmentScope::Global),
+    ] {
+        let mut session = evidence(agent, "partial");
+        set_complete_empty_sources(&mut session);
+        let source = LoadedSource {
+            description: None,
+            configured: true,
+            available: true,
+            injected: true,
+            invoked: false,
+            token_count: None,
+            origin: EvidenceValue::Partial {
+                observed: origin,
+                reason: CoverageReason::IncompleteTail,
+            },
+        };
+        session
+            .context_sources
+            .as_complete_mut()
+            .unwrap()
+            .skills
+            .insert("verify".into(), source);
+        let assess = |session: &SessionEvidence| {
+            let mut builder = ResourceAssessmentBuilder::default();
+            builder.observe_inventory(inventory(agent, Vec::new()), None);
+            builder.observe_session("native", agent, "partial", Some(root), session, None);
+            builder.finish(&report())
+        };
+        let assessment = assess(&session);
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.targets.len(), 1);
+        assert_eq!(skills.targets[0].scope, expected);
+        assert!(!skills.unavailable);
+
+        let mut invoked = session.clone();
+        let sources = invoked.context_sources.as_complete_mut().unwrap();
+        sources.skills.get_mut("verify").unwrap().invoked = true;
+        let assessment = assess(&invoked);
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert!(skills.targets.is_empty());
+        assert!(!skills.clean);
+        assert!(skills.unavailable);
+
+        let sources = invoked.context_sources.as_complete_mut().unwrap();
+        sources.skills.get_mut("verify").unwrap().origin = EvidenceValue::Complete(origin);
+        let assessment = assess(&invoked);
+        assert!(assessment.detector(DetectorId::UnusedSkills).unwrap().clean);
+
+        session.tools = EvidenceValue::Partial {
+            observed: ToolEvidence {
+                by_name: BTreeMap::new(),
+            },
+            reason: CoverageReason::IncompleteTail,
+        };
+        let assessment = assess(&session);
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert!(skills.targets.is_empty());
+        assert!(skills.unavailable);
+    }
+}
+
+#[test]
+fn unresolved_use_blocks_global_and_local_duplicates_only_in_possible_scopes() {
+    let agent = AgentKind::Codex;
+    let a = Path::new("repo-a");
+    let b = Path::new("repo-b");
+    for (origin, root, remaining) in [
+        (
+            EvidenceValue::Unsupported,
+            Some(a),
+            vec![ResourceAssessmentScope::Project(b.into())],
+        ),
+        (EvidenceValue::Unsupported, None, vec![]),
+        (
+            EvidenceValue::Complete(SourceOrigin::Project),
+            None,
+            vec![ResourceAssessmentScope::Global],
+        ),
+    ] {
+        let mut builder = ResourceAssessmentBuilder::default();
+        for project in [a, b] {
+            observe_complete_session(
+                &mut builder,
+                agent,
+                project.to_str().unwrap(),
+                Some(project),
+            );
+            builder.observe_inventory(
+                inventory(
+                    agent,
+                    vec![
+                        candidate(agent, ResourceKind::Skill, "verify", ResourceScope::Project),
+                        candidate(agent, ResourceKind::Skill, "verify", ResourceScope::Global),
+                    ],
+                ),
+                Some(project),
+            );
+        }
+        let mut evidence = production_resource_evidence(agent);
+        let sources = evidence.context_sources.as_complete_mut().unwrap();
+        sources.skills.get_mut("verify").unwrap().origin = origin;
+        builder.observe_session("native", agent, "use", root, &evidence, None);
+        let assessment = builder.finish(&report());
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.candidate_count, 3);
+        assert_eq!(skills.used_count, 0);
+        assert_eq!(
+            skills
+                .targets
+                .iter()
+                .map(|t| t.scope.clone())
+                .collect::<Vec<_>>(),
+            remaining
+        );
+    }
+}
+
+#[test]
+fn unknown_current_availability_cannot_establish_a_finding_or_clean_result() {
+    let agent = AgentKind::Pi;
+    let mut server = candidate(
+        agent,
+        ResourceKind::McpServer,
+        "lazy",
+        ResourceScope::Global,
+    );
+    server.enabled = EnabledState::Unknown;
+    let mut builder = ResourceAssessmentBuilder::default();
+    observe_complete_session(&mut builder, agent, "session", None);
+    builder.observe_inventory(inventory(agent, vec![server]), None);
+    let assessment = builder.finish(&report());
+    let servers = assessment.detector(DetectorId::UnusedMcpServers).unwrap();
+    assert_eq!(servers.candidate_count, 0);
+    assert!(servers.targets.is_empty());
+    assert!(servers.unavailable);
+}
+
+#[test]
+fn disabled_current_tool_does_not_erase_a_recorded_codex_definition() {
+    let agent = AgentKind::Codex;
+    let mut tool = candidate(
+        agent,
+        ResourceKind::BuiltInTool,
+        "web_search",
+        ResourceScope::Global,
+    );
+    tool.enabled = EnabledState::Disabled;
+    let mut builder = ResourceAssessmentBuilder::default();
+    let mut session = evidence(agent, "historical");
+    set_complete_empty_sources(&mut session);
+    session
+        .context_sources
+        .as_complete_mut()
+        .unwrap()
+        .tool_definitions = EvidenceValue::Complete(BTreeMap::from([(
+        "web_search".into(),
+        ToolDefinition {
+            tokens: 123,
+            invoked: false,
+            deferred: false,
+        },
+    )]));
+    builder.observe_session("native", agent, "historical", None, &session, None);
+    builder.observe_inventory(inventory(agent, vec![tool]), None);
+    let assessment = builder.finish(&report());
+    let tools = assessment.detector(DetectorId::UnusedBuiltInTools).unwrap();
+    assert_eq!(tools.targets.len(), 1);
+    assert!(tools.targets[0].indexed);
+    assert_eq!(tools.targets[0].observations, 1);
 }
 
 #[test]
@@ -527,6 +778,77 @@ fn provider_mcp_prefixes_suppress_only_the_matching_server() {
         let detector = assessment.detector(DetectorId::UnusedMcpServers).unwrap();
         assert_eq!(detector.used_count, 1, "{agent:?}");
         assert_eq!(detector.targets[0].canonical_name, "other");
+    }
+}
+
+#[test]
+fn missing_calls_block_only_possible_unused_targets() {
+    let agent = AgentKind::Codex;
+    let a = Path::new("/synthetic/a");
+    let b = Path::new("/synthetic/b");
+    for tools in [
+        EvidenceValue::Unsupported,
+        EvidenceValue::Partial {
+            observed: ToolEvidence {
+                by_name: BTreeMap::new(),
+            },
+            reason: antiburn_local::analysis::CoverageReason::CapExceeded,
+        },
+    ] {
+        let mut builder = ResourceAssessmentBuilder::default();
+        let mut session = evidence(agent, "partial");
+        set_complete_empty_sources(&mut session);
+        session.tools = tools;
+        builder.observe_session("native", agent, "partial", Some(a), &session, None);
+        observe_complete_session(&mut builder, agent, "complete", Some(b));
+        builder.observe_inventory(
+            inventory(
+                agent,
+                vec![
+                    candidate(
+                        agent,
+                        ResourceKind::BuiltInTool,
+                        "web_search",
+                        ResourceScope::Global,
+                    ),
+                    candidate(
+                        agent,
+                        ResourceKind::McpServer,
+                        "docs",
+                        ResourceScope::Global,
+                    ),
+                ],
+            ),
+            None,
+        );
+        for root in [a, b] {
+            builder.observe_inventory(
+                inventory(
+                    agent,
+                    vec![candidate(
+                        agent,
+                        ResourceKind::Skill,
+                        "review",
+                        ResourceScope::Project,
+                    )],
+                ),
+                Some(root),
+            );
+        }
+        let assessment = builder.finish(&report_with_tokens(1000));
+        for id in [DetectorId::UnusedBuiltInTools, DetectorId::UnusedMcpServers] {
+            let detector = assessment.detector(id).unwrap();
+            assert_eq!(detector.candidate_count, 1);
+            assert!(detector.unavailable);
+            assert!(detector.targets.is_empty());
+            assert_eq!(detector.estimated_token_burn_basis_points, None);
+        }
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.targets.len(), 1);
+        assert_eq!(
+            skills.targets[0].scope,
+            ResourceAssessmentScope::Project(b.into())
+        );
     }
 }
 
@@ -981,12 +1303,8 @@ fn cursor_and_antigravity_unclassified_calls_match_possible_resources() {
             Some(&project),
         );
         let evidence = production_resource_evidence(agent);
-        let tools = match &evidence.tools {
-            EvidenceValue::Complete(tools)
-            | EvidenceValue::Partial {
-                observed: tools, ..
-            } => tools,
-            EvidenceValue::Unsupported => panic!("production tool evidence must be available"),
+        let EvidenceValue::Complete(tools) = &evidence.tools else {
+            panic!("missing model metadata must not hide recorded {agent:?} tool calls")
         };
         assert!(
             tools
@@ -1058,6 +1376,108 @@ fn unrelated_inventory_limit_keeps_a_known_target() {
 }
 
 #[test]
+fn dropped_skill_use_blocks_only_the_affected_agents_skill_findings_and_estimates() {
+    let agent = AgentKind::Codex;
+    let mut session = evidence(agent, "full");
+    set_complete_empty_sources(&mut session);
+    let tools = &mut session.tools.as_complete_mut().unwrap().by_name;
+    for index in 0..MAX_OBSERVED_USES {
+        tools.insert(
+            format!("skill-{index}"),
+            ToolUse {
+                calls: 1,
+                class: ToolClass::Skill,
+            },
+        );
+    }
+    for include_other_agent in [false, true] {
+        let mut builder = ResourceAssessmentBuilder::default();
+        builder.observe_session("native", agent, "full", None, &session, None);
+        assert_eq!(builder.uses.len(), MAX_OBSERVED_USES);
+        let mut overflow = evidence(agent, "overflow");
+        set_complete_empty_sources(&mut overflow);
+        overflow.tools.as_complete_mut().unwrap().by_name.insert(
+            "verify".into(),
+            ToolUse {
+                calls: 1,
+                class: ToolClass::Skill,
+            },
+        );
+        builder.observe_positive_uses("native", agent, "overflow", None, &overflow, None);
+        let mut skill = candidate(agent, ResourceKind::Skill, "verify", ResourceScope::Global);
+        skill.definition_tokens = Some(90);
+        let server = candidate(
+            agent,
+            ResourceKind::McpServer,
+            "docs",
+            ResourceScope::Global,
+        );
+        builder.observe_inventory(inventory(agent, vec![skill, server]), None);
+        builder.observe_turn(agent, None, 0, 100);
+        if include_other_agent {
+            let other = AgentKind::Claude;
+            observe_complete_session(&mut builder, other, "other", None);
+            let mut skill = candidate(other, ResourceKind::Skill, "verify", ResourceScope::Global);
+            skill.definition_tokens = Some(25);
+            builder.observe_inventory(inventory(other, vec![skill]), None);
+            builder.observe_turn(other, None, 1, 100);
+        }
+
+        let assessment = builder.finish(&report_with_tokens(1_000));
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.used_count, 0);
+        assert_eq!(skills.unavailable, !include_other_agent);
+        assert_eq!(skills.targets.len(), usize::from(include_other_agent));
+        assert!(
+            skills
+                .targets
+                .iter()
+                .all(|target| target.agent == AgentKind::Claude)
+        );
+        assert_eq!(skills.replicated_tokens, include_other_agent.then_some(25));
+        assert_eq!(
+            skills.estimated_token_burn_basis_points,
+            include_other_agent.then_some(250)
+        );
+        assert_eq!(
+            assessment.measured_finding_tokens_by_session(DetectorId::UnusedSkills),
+            include_other_agent.then_some(vec![(1, 25)])
+        );
+        let servers = assessment.detector(DetectorId::UnusedMcpServers).unwrap();
+        assert_eq!(servers.targets.len(), 1);
+        assert_eq!(servers.targets[0].canonical_name, "docs");
+        let id = DetectorId::UnusedSkills;
+        let mut report = report_with_tokens(1_000);
+        report.detectors[id.index()].finding = 1;
+        report.detector_estimated_token_burn_basis_points[id.index()] = Some(900);
+        let payload = crate::dto::ChecksReportPayload::from_reduced_report(
+            &crate::insights_report::ReducedReport {
+                report,
+                resources: assessment,
+                evidence_settled: true,
+                pending_evidence: 0,
+                deferred_evidence: 0,
+                enabled_detectors: antiburn_local::insights::DetectorSelection::all(),
+            },
+        );
+        let category = &payload.categories[id.index()];
+        assert_eq!(category.finding, u64::from(include_other_agent));
+        assert_eq!(category.unavailable, u64::from(!include_other_agent));
+        assert_eq!(
+            category.estimated_token_burn_basis_points,
+            include_other_agent.then_some(250)
+        );
+        if !include_other_agent {
+            assert!(category.agents.is_empty());
+            assert_eq!(
+                payload.estimated_token_burn_basis_points_by_detector_mask[1 << id.index()],
+                None
+            );
+        }
+    }
+}
+
+#[test]
 fn candidate_retention_is_bounded_per_detector() {
     let mut builder = ResourceAssessmentBuilder::default();
     observe_complete_session(&mut builder, AgentKind::OpenCode, "session", None);
@@ -1123,7 +1543,7 @@ fn measured_resource_session_retention_is_bounded() {
 }
 
 #[test]
-fn complete_scan_and_use_permit_a_clean_result() {
+fn unsupported_built_ins_cannot_pass_or_retain_a_historical_estimate() {
     let mut builder = ResourceAssessmentBuilder::default();
     builder.observe_inventory(
         inventory(
@@ -1137,22 +1557,118 @@ fn complete_scan_and_use_permit_a_clean_result() {
         ),
         None,
     );
-    let mut evidence = evidence(AgentKind::Pi, "used");
+    observe_complete_session(&mut builder, AgentKind::Pi, "pi", None);
+
+    let mut prior = evidence(AgentKind::Claude, "prior");
+    set_complete_empty_sources(&mut prior);
+    prior.eligibility.as_complete_mut().unwrap().assistant_turns = 1;
+    prior
+        .context_sources
+        .as_complete_mut()
+        .unwrap()
+        .tool_definitions = EvidenceValue::Complete(BTreeMap::from([(
+        "WebSearch".into(),
+        ToolDefinition {
+            tokens: 100,
+            invoked: false,
+            deferred: false,
+        },
+    )]));
+    let mut accumulator = antiburn_local::insights::EfficiencyReportAccumulator::new();
+    accumulator.observe_session(prior);
+    let report = accumulator.finish(report().context);
+    let index = DetectorId::UnusedBuiltInTools.index();
+    let prior_payload = crate::dto::ChecksReportPayload::from_report(&report, true, 0, 0);
+    assert_eq!(prior_payload.categories[index].finding, 1);
+    assert!(prior_payload.estimated_token_burn_basis_points_by_detector_mask[1 << index].is_some());
+    let assessment = builder.finish(&report);
+    let payload = crate::dto::ChecksReportPayload::from_reduced_report(
+        &crate::insights_report::ReducedReport {
+            report,
+            resources: assessment,
+            evidence_settled: true,
+            pending_evidence: 0,
+            deferred_evidence: 0,
+            enabled_detectors: antiburn_local::insights::DetectorSelection::all(),
+        },
+    );
+    let category = &payload.categories[index];
+    assert_eq!(
+        (category.finding, category.clean, category.unavailable),
+        (0, 0, 1)
+    );
+    assert!(category.agents.is_empty());
+    assert_eq!(category.estimated_token_burn_basis_points, None);
+    assert_eq!(
+        payload.estimated_token_burn_basis_points_by_detector_mask[1 << index],
+        None
+    );
+}
+
+#[test]
+fn complete_scan_and_use_permit_a_clean_result_only_for_applicable_agents() {
+    let mut builder = ResourceAssessmentBuilder::default();
+    builder.observe_inventory(inventory(AgentKind::Pi, vec![]), None);
+    builder.observe_session(
+        "native",
+        AgentKind::Pi,
+        "pi",
+        None,
+        &evidence(AgentKind::Pi, "pi"),
+        None,
+    );
+    builder.observe_inventory(
+        inventory(
+            AgentKind::Claude,
+            vec![candidate(
+                AgentKind::Claude,
+                ResourceKind::BuiltInTool,
+                "WebSearch",
+                ResourceScope::Global,
+            )],
+        ),
+        None,
+    );
+    let mut evidence = evidence(AgentKind::Claude, "used");
     set_complete_empty_sources(&mut evidence);
     evidence.tools.as_complete_mut().unwrap().by_name.insert(
-        "read".into(),
+        "WebSearch".into(),
         ToolUse {
             calls: 1,
             class: ToolClass::Unclassified,
         },
     );
-    builder.observe_session("native", AgentKind::Pi, "used", None, &evidence, None);
-
+    builder.observe_session("native", AgentKind::Claude, "used", None, &evidence, None);
     let assessment = builder.finish(&report());
     let detector = assessment.detector(DetectorId::UnusedBuiltInTools).unwrap();
+    assert_eq!(detector.candidate_count, 1);
+    assert_eq!(detector.used_count, 1);
+    assert_eq!(
+        detector.clean_agents,
+        BTreeSet::from([AgentKind::Claude.slug().to_owned()])
+    );
     assert_eq!(detector.unused_count, 0);
     assert!(detector.clean);
     assert!(!detector.unavailable);
+    let payload = crate::dto::ChecksReportPayload::from_reduced_report(
+        &crate::insights_report::ReducedReport {
+            report: report(),
+            resources: assessment,
+            evidence_settled: true,
+            pending_evidence: 0,
+            deferred_evidence: 0,
+            enabled_detectors: antiburn_local::insights::DetectorSelection::all(),
+        },
+    );
+    let index = DetectorId::UnusedBuiltInTools.index();
+    assert_eq!(
+        payload.categories[index].estimated_token_burn_basis_points,
+        Some(0)
+    );
+    assert_eq!(
+        payload.estimated_token_burn_basis_points_by_detector_mask[1 << index],
+        Some(0)
+    );
 }
 
 #[test]

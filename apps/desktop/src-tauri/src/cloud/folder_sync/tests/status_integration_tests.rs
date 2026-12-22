@@ -192,6 +192,27 @@ async fn counts_each_active_session_once_and_keeps_scheduled_work_in_the_total()
                 [],
             )?;
             assert!(Queue::upload_progress_in(tx, &service, &owner.account_id)?.confirming);
+            tx.execute_batch(
+                "DELETE FROM sync_destination_retries;
+                 DELETE FROM sync_delivery_retries;
+                 UPDATE sync_deliveries SET export_started = 1
+                   WHERE capture_id IN ('send-personal', 'send-team');
+                 INSERT INTO sync_request_holds (capture_id, recovery)
+                   VALUES ('send-personal', 0), ('send-team', 0);
+                 INSERT INTO sync_delivery_retries (capture_id, ready_at_ms)
+                   VALUES ('send-personal', 9223372036854775807);",
+            )?;
+            let held = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
+            assert!(held.has_held_upload);
+            assert!(!held.confirming && !held.waiting_for_cloud);
+            assert_eq!(held.awaiting_confirmation, 0);
+            assert_eq!(held.retrying, 2);
+            assert_eq!(Queue::outstanding_in(tx, &service, &owner.account_id)?.sessions, 3);
+            assert!(!Queue::upload_progress_in(tx, &service, "other")?.has_held_upload);
+            tx.execute("DELETE FROM sync_request_holds WHERE capture_id = 'send-team'", [])?;
+            let mixed = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
+            assert!(mixed.has_held_upload && mixed.confirming);
+            assert_eq!(mixed.awaiting_confirmation, 1);
             Ok::<_, anyhow::Error>(())
         })
         .await

@@ -4,7 +4,61 @@ use std::{
     path::Path,
 };
 
-use super::{LocalSource, MessageView, SessionIdentity, read_local, read_snapshot};
+use super::{
+    LocalSource, MessageView, Projection, RawSource, SessionIdentity, SessionInput, SourceFormat,
+    provider_session_id, read_local, read_snapshot, visit_database,
+};
+
+#[test]
+fn only_decode_complete_desktop_keys_for_the_matching_agent_and_environment() {
+    for (agent, prefix, other) in [
+        ("opencode", "opencode-db", "file-store"),
+        ("pi", "file-store", "opencode-db"),
+        ("codex", "file-store", "opencode-db"),
+    ] {
+        let scope = "aF".repeat(32);
+        let mut identity = SessionIdentity {
+            environment_key: "native".into(),
+            agent: agent.into(),
+            session_id: format!("{prefix}:{scope}:id:with:colons"),
+        };
+        assert_eq!(provider_session_id(&identity), "id:with:colons");
+        identity.environment_key = "wsl:example".into();
+        assert_eq!(provider_session_id(&identity), identity.session_id);
+        identity.environment_key = "native".into();
+        for key in [
+            "legacy".into(),
+            format!("{other}:{scope}:id"),
+            format!("{prefix}:{scope}"),
+            format!("{prefix}:{scope}:"),
+            format!("{prefix}:{}:id", &scope[..63]),
+            format!("{prefix}:{scope}0:id"),
+            format!("{prefix}:{}g:id", &scope[..63]),
+        ] {
+            identity.session_id = key;
+            assert_eq!(provider_session_id(&identity), identity.session_id);
+        }
+    }
+}
+
+#[test]
+fn expired_database_read_reports_timeout_before_opening_the_source() {
+    let input = SessionInput {
+        agent: "opencode".into(),
+        session_id: "plain-id".into(),
+        source: RawSource::Sqlite("missing.db".into()),
+        source_format: SourceFormat::OpenCodeSqliteV2,
+        fork_parent_session_id: None,
+    };
+    let error = visit_database(
+        &input,
+        "sv1:db:1:1",
+        std::time::Instant::now(),
+        &mut Projection::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error, "the local OpenCode V2 read exceeded the time limit");
+}
 
 fn claude(path: &Path) -> LocalSource {
     LocalSource {

@@ -26,6 +26,8 @@ struct Record<'a> {
     session_id: Option<String>,
     agent_id: Option<String>,
     is_sidechain: Option<bool>,
+    #[serde(default, deserialize_with = "has_fork_field")]
+    forked_from: bool,
     #[serde(borrow)]
     parent_session: Option<&'a RawValue>,
     role: Option<String>,
@@ -35,6 +37,13 @@ struct Record<'a> {
     payload: Option<&'a RawValue>,
     #[serde(borrow)]
     metadata: Option<&'a RawValue>,
+}
+
+// A null forkedFrom is conflicting evidence. Pass it to the metadata scanner.
+fn has_fork_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 impl Record<'_> {
@@ -264,10 +273,11 @@ fn payload_bytes(payload: &RawValue, fields: &[&str]) -> Result<Vec<u8>> {
     event_fields(&payload, fields)
 }
 
-pub(super) fn claude(
+pub(crate) fn claude(
     source: &ClaudeSource,
     limits: &Limits,
     deadline: Instant,
+    mut forks: Option<&mut crate::stream::NativeMetadata>,
 ) -> Result<ActivityEvidence> {
     let mut scan = ActivityScan::new("claude");
     scan_file(
@@ -276,6 +286,11 @@ pub(super) fn claude(
         deadline,
         |_, raw| {
             let record = record(raw)?;
+            if record.forked_from
+                && let Some(scanner) = &mut forks
+            {
+                scanner.feed(raw);
+            }
             let role = record.kind.as_deref().unwrap_or_default();
             if !matches!(role, "user" | "assistant")
                 || record.session_id.as_deref() != Some(source.native_session_id.as_str())
@@ -297,11 +312,12 @@ pub(super) fn claude(
     Ok(scan.finish(None))
 }
 
-pub(super) fn codex(
+pub(crate) fn codex(
     source: &HeaderFileSource,
     policy: Option<CodexHeaderPolicy>,
     limits: &Limits,
     deadline: Instant,
+    mut observe_header: impl FnMut(crate::codex::CodexHeader),
 ) -> Result<ActivityEvidence> {
     let mut scan = ActivityScan::new("codex");
     let mut scope = CodexActivityScope::Unproved;
@@ -323,6 +339,7 @@ pub(super) fn codex(
                     header.is_spawn(&source.native_session_id),
                     &source.native_session_id,
                 )?;
+                observe_header(header);
                 return Ok(());
             }
             if !scope.includes(&record, &source.native_session_id)
@@ -420,7 +437,8 @@ pub(super) fn pi(
 ) -> Result<ActivityEvidence> {
     let mut scan = ActivityScan::new("pi");
     let mut fork = false;
-    scan_file(
+    let mut inherited = source.pi_child.as_ref().map_or(0, |proof| proof.inherited);
+    let generation = scan_file(
         || source.pin(limits).map(|(file, _)| file),
         limits,
         deadline,
@@ -434,10 +452,14 @@ pub(super) fn pi(
                 {
                     return Err(Error::InvalidSource);
                 }
-                fork = record.parent_session.is_some();
+                fork = record.parent_session.is_some() && source.pi_child.is_none();
                 return Ok(());
             }
             // Pi can copy branch entries with their original IDs and dates.
+            if inherited > 0 {
+                inherited -= 1;
+                return Ok(());
+            }
             if fork || record.kind.as_deref() != Some("message") {
                 return Ok(());
             }
@@ -454,6 +476,9 @@ pub(super) fn pi(
             Ok(())
         },
     )?;
+    if let Some(proof) = &source.pi_child {
+        proof.verify(source, &generation)?;
+    }
     Ok(scan.finish(None))
 }
 

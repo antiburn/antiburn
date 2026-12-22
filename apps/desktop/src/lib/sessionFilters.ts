@@ -97,7 +97,7 @@ function parseSessionFilterId(id: string): SessionFilter {
   return { kind: "all" }
 }
 
-/** The failed/passed/unassessed hygiene counts backing an entry's row. */
+/** Filters exclude prior passes even when a card displays the last completed result. */
 function hygieneCountsFor(
   hygieneSnapshot: SessionHygieneSnapshot,
   entry: SessionListEntry,
@@ -113,7 +113,6 @@ function hygieneCountsFor(
     : INITIAL_SESSION_HYGIENE
   return sessionBurnCheckCounts(
     visibleSessionHygieneChecks(sessionHygieneChecks(payload), snoozed),
-    payload.evidenceState,
   )
 }
 

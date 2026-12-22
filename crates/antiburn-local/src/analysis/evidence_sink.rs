@@ -158,6 +158,10 @@ pub struct SessionEvidenceAccumulator {
     model_control_observations: Vec<ModelControlObservation>,
     subagent_spawn_count: u64,
     subagent_children: Vec<SubagentChild>,
+    codex_spawn_ends: Vec<(String, String)>,
+    codex_thread_identity: bool,
+    codex_owned_child: bool,
+    codex_join_unavailable: bool,
     subagent_examples: Vec<SubagentExample>,
     subagents_cap_exceeded: bool,
     subagent_linkage_incomplete: bool,
@@ -212,6 +216,10 @@ impl SessionEvidenceAccumulator {
             model_control_observations: Vec::new(),
             subagent_spawn_count: 0,
             subagent_children: Vec::new(),
+            codex_spawn_ends: Vec::new(),
+            codex_thread_identity: false,
+            codex_owned_child: false,
+            codex_join_unavailable: false,
             subagent_examples: Vec::new(),
             subagents_cap_exceeded: false,
             subagent_linkage_incomplete: false,
@@ -306,6 +314,11 @@ impl SessionEvidenceAccumulator {
         let Some(model) = event.model.as_deref() else {
             return;
         };
+        // Codex also emits assistant messages and tool calls without a request charge.
+        // A copied setting on those records cannot prove which model or tier a child used.
+        if self.codex_owned_child && event.usage == crate::analysis::Usage::default() {
+            return;
+        }
         let reviewed_route = if event.thinking_mode.is_none() && event.speed.is_none() {
             let target = model_control_target(
                 &self.identity.agent,
@@ -321,7 +334,12 @@ impl SessionEvidenceAccumulator {
         } else {
             None
         };
-        if event.thinking_mode.is_none() && event.speed.is_none() && reviewed_route.is_none() {
+        if event.thinking_mode.is_none()
+            && event.speed.is_none()
+            && reviewed_route.is_none()
+            && !self.codex_owned_child
+            && self.capabilities.source_format != crate::analysis::SourceFormat::OpenCodeSqliteV2
+        {
             return;
         }
         let truncated_before = self.diagnostics.truncated_strings.len();
@@ -447,6 +465,17 @@ impl SessionEvidenceAccumulator {
             } => {
                 self.observe_child_models(Some(parent_call_id), std::iter::once(model.as_str()));
             }
+            EvidenceObservation::CodexSpawnEnd { call_id, thread_id } => {
+                if self.codex_spawn_ends.len() >= MAX_SUBAGENT_CHILDREN {
+                    self.codex_join_unavailable = true;
+                } else {
+                    self.codex_spawn_ends
+                        .push((call_id.clone(), thread_id.clone()));
+                }
+            }
+            EvidenceObservation::CodexThreadIdentity => self.codex_thread_identity = true,
+            EvidenceObservation::CodexOwnedChild => self.codex_owned_child = true,
+            EvidenceObservation::CodexJoinUnavailable => self.codex_join_unavailable = true,
             // Delegated-turn counting and modeling now come entirely from
             // the row-derived `TurnFacts`; the accumulator does not fold
             // this observation.
@@ -646,7 +675,12 @@ impl SessionEvidenceAccumulator {
                 capped
             });
             if self.subagent_examples.len() == MAX_EVIDENCE_EXAMPLES {
-                self.subagents_cap_exceeded = true;
+                // Pi and OpenCode V2 retain child evidence beyond the display sample.
+                self.subagents_cap_exceeded |= !matches!(
+                    self.capabilities.source_format,
+                    crate::analysis::SourceFormat::OpenCodeSqliteV2
+                        | crate::analysis::SourceFormat::PiV3Jsonl
+                );
                 self.note_collection_cap("subagents.examples");
             } else {
                 self.subagent_examples.push(SubagentExample {
@@ -836,6 +870,45 @@ impl SessionEvidenceAccumulator {
             self.diagnostics.children_unreadable.saturating_add(1);
     }
 
+    /// The launch and its terminal event must agree on a single owned child thread.
+    /// A repeated call or thread ID can refer to more than one launch.
+    fn codex_child_call(&self, child: &Self) -> Option<String> {
+        if !self.codex_thread_identity
+            || !child.codex_thread_identity
+            || self.codex_join_unavailable
+            || child.codex_join_unavailable
+            || !child.codex_owned_child
+            || self.subagents_cap_exceeded
+            || self.record_loss_reason.is_some()
+            || child.record_loss_reason.is_some()
+            || child.model_control_observations.is_empty()
+            || !child.diagnostics.truncated_strings.is_empty()
+        {
+            return None;
+        }
+        let mut links = self
+            .codex_spawn_ends
+            .iter()
+            .filter(|(_, id)| id == &child.identity.session_id);
+        let (call, _) = links.next()?;
+        if links.next().is_some()
+            || self
+                .codex_spawn_ends
+                .iter()
+                .filter(|(id, _)| id == call)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let mut launches = self
+            .subagent_children
+            .iter()
+            .filter(|launch| launch.parent_call_id.as_ref() == Some(call));
+        let launch = launches.next()?;
+        (launches.next().is_none() && launch.observed_child_models.is_empty()).then(|| call.clone())
+    }
+
     /// Folds a child's record loss, diagnostics, ordering, and model controls into the parent.
     /// Counts child model controls as delegated work. Keeps tools and context sources parent-only.
     pub fn observe_child_coverage(&mut self, child: &SessionEvidenceAccumulator) {
@@ -845,7 +918,20 @@ impl SessionEvidenceAccumulator {
             self.set_child_loss_reason(reason);
         }
         self.fold_child_diagnostics(&child.diagnostics);
+        let mut verified_speed = true;
+        if self.capabilities.source_format == crate::analysis::SourceFormat::CodexRolloutJsonl {
+            let call = self.codex_child_call(child);
+            verified_speed = call.is_some();
+            self.observe_child_models(
+                call.as_deref(),
+                child
+                    .model_control_observations
+                    .iter()
+                    .map(|control| control.model.as_str()),
+            );
+        }
         for observation in &child.model_control_observations {
+            let speed = observation.speed.as_ref().filter(|_| verified_speed);
             let delegated = observation
                 .turns
                 .main_loop
@@ -855,7 +941,7 @@ impl SessionEvidenceAccumulator {
                     && existing.api == observation.api
                     && existing.model == observation.model
                     && existing.effort == observation.effort
-                    && existing.speed == observation.speed
+                    && existing.speed.as_ref() == speed
             }) {
                 existing.turns.delegated = existing.turns.delegated.saturating_add(delegated);
                 existing.last_ts_ms = existing.last_ts_ms.max(observation.last_ts_ms);
@@ -864,6 +950,7 @@ impl SessionEvidenceAccumulator {
                 self.note_collection_cap("models.control_observations");
             } else {
                 let mut observation = observation.clone();
+                observation.speed = speed.cloned();
                 observation.turns.main_loop = 0;
                 observation.turns.delegated = delegated;
                 self.model_control_observations.push(observation);
@@ -889,8 +976,7 @@ impl SessionEvidenceAccumulator {
         }
     }
 
-    /// A specific child loss reason replaces a cap reason. The cap is the
-    /// weakest claim — the same rule [`Self::set_record_loss_reason`] uses.
+    /// A specific child loss reason replaces a cap reason.
     fn set_child_loss_reason(&mut self, reason: CoverageReason) {
         if self.child_loss_reason.is_none()
             || (self.child_loss_reason == Some(CoverageReason::CapExceeded)
@@ -904,6 +990,7 @@ impl SessionEvidenceAccumulator {
     /// capping the merged collections the same way the parent caps its
     /// own records.
     fn fold_child_diagnostics(&mut self, child: &ParseDiagnostics) {
+        self.diagnostics.unallocated_usage |= child.unallocated_usage;
         self.diagnostics.records_observed = self
             .diagnostics
             .records_observed
@@ -949,8 +1036,19 @@ impl SessionEvidenceAccumulator {
     /// Folds the end-of-stream facts without taking them.
     pub fn observe_summary(&mut self, summary: &SessionSummary) {
         self.observe_initial_context(summary);
+        self.diagnostics.unallocated_usage |= summary
+            .accounting
+            .is_some_and(|accounting| accounting.has_unallocated_request_usage());
         for reason in &summary.coverage_gaps {
-            self.set_record_loss_reason(CoverageReason::from(*reason));
+            // V2 reports unreadable records through Unusable during the read.
+            // A missing launch link alone affects only checks that need it.
+            if self.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2
+                && *reason == crate::analysis::PartialReason::AttributionIncomplete
+            {
+                self.subagent_linkage_incomplete = true;
+            } else {
+                self.set_record_loss_reason(CoverageReason::from(*reason));
+            }
         }
         self.summary_observed = true;
     }
@@ -1024,6 +1122,10 @@ impl SessionEvidenceAccumulator {
             model_control_observations: self.model_control_observations.clone(),
             subagent_spawn_count: self.subagent_spawn_count,
             subagent_children: self.subagent_children.clone(),
+            codex_spawn_ends: self.codex_spawn_ends.clone(),
+            codex_thread_identity: self.codex_thread_identity,
+            codex_owned_child: self.codex_owned_child,
+            codex_join_unavailable: self.codex_join_unavailable,
             subagent_examples: self.subagent_examples.clone(),
             subagents_cap_exceeded: self.subagents_cap_exceeded,
             subagent_linkage_incomplete: self.subagent_linkage_incomplete,
@@ -1104,6 +1206,10 @@ impl SessionEvidenceAccumulator {
             model_control_observations: record.model_control_observations,
             subagent_spawn_count: record.subagent_spawn_count,
             subagent_children: record.subagent_children,
+            codex_spawn_ends: record.codex_spawn_ends,
+            codex_thread_identity: record.codex_thread_identity,
+            codex_owned_child: record.codex_owned_child,
+            codex_join_unavailable: record.codex_join_unavailable,
             subagent_examples: record.subagent_examples,
             subagents_cap_exceeded: record.subagents_cap_exceeded,
             subagent_linkage_incomplete: record.subagent_linkage_incomplete,
@@ -1159,8 +1265,23 @@ impl SessionEvidenceAccumulator {
         // parent-only, so a child's coverage cannot touch them. Neither
         // changes the session-level `coverage` — the child's own evidence
         // (when it streamed) already reports its own loss.
-        let child_dependent_partial: Option<CoverageReason> = self.child_loss_reason.or({
-            (self.diagnostics.children_unreadable > 0).then_some(CoverageReason::ReadFailed)
+        let child_dependent_partial = self.child_loss_reason.or_else(|| {
+            if self.diagnostics.children_unreadable > 0 {
+                Some(CoverageReason::ReadFailed)
+            } else if self.capabilities.source_format == crate::analysis::SourceFormat::PiV3Jsonl
+                && (self.subagents_cap_exceeded
+                    || self.subagent_linkage_incomplete
+                    || self
+                        .subagent_children
+                        .iter()
+                        .any(|child| child.observed_child_models.is_empty()))
+            {
+                // Discovery may omit a missing, oversized or unverified worker.
+                // A different readable child cannot establish this call's model.
+                Some(CoverageReason::AttributionIncomplete)
+            } else {
+                None
+            }
         });
 
         let mut diagnostics = self.diagnostics.clone();
@@ -1342,7 +1463,10 @@ impl SessionEvidenceAccumulator {
         let coverage_reason = self
             .record_loss_reason
             .or((self.session_cap_exceeded || diagnostic_cap_exceeded)
-                .then_some(CoverageReason::CapExceeded));
+                .then_some(CoverageReason::CapExceeded))
+            .or(diagnostics
+                .unallocated_usage
+                .then_some(CoverageReason::UnallocatedUsage));
         let coverage =
             coverage_reason.map_or(EvidenceCoverage::Complete, EvidenceCoverage::Partial);
 
@@ -1357,7 +1481,9 @@ impl SessionEvidenceAccumulator {
             context: self.supported_value(
                 context,
                 self.capabilities.request_context_tokens,
-                child_dependent_partial,
+                child_dependent_partial.or(facts
+                    .codex_request_depth_missing
+                    .then_some(CoverageReason::AttributionIncomplete)),
                 false,
             ),
             capabilities: self.capabilities,
@@ -1390,12 +1516,21 @@ impl SessionEvidenceAccumulator {
                 false,
             ),
             eligibility: self.supported_value(eligibility, true, child_dependent_partial, false),
-            tools: self.supported_value(
-                ToolEvidence { by_name: tools },
-                self.capabilities.tool_invocations,
-                None,
-                self.tools_cap_exceeded,
-            ),
+            tools: if self.tool_calls_independent_of_attribution()
+                && self.capabilities.tool_invocations
+                && self.record_loss_reason == Some(CoverageReason::AttributionIncomplete)
+                && self.diagnostics.records_unusable == 0
+                && !self.tools_cap_exceeded
+            {
+                EvidenceValue::Complete(ToolEvidence { by_name: tools })
+            } else {
+                self.supported_value(
+                    ToolEvidence { by_name: tools },
+                    self.capabilities.tool_invocations,
+                    None,
+                    self.tools_cap_exceeded,
+                )
+            },
             context_sources: if !(self.capabilities.skill_inventory
                 || self.capabilities.mcp_inventory
                 || self.capabilities.tool_definitions
@@ -1460,6 +1595,12 @@ impl SessionEvidenceAccumulator {
                 }
             } else if !self.capabilities.subagent_relationships
                 || self.subagent_linkage_incomplete
+                || (self.capabilities.source_format
+                    == crate::analysis::SourceFormat::OpenCodeSqliteV2
+                    && subagents
+                        .children
+                        .iter()
+                        .any(|child| child.observed_child_models.is_empty()))
                 || facts.delegated_model_missing
                 || facts.duplicate_turn_identities > 0
             {
@@ -1700,11 +1841,29 @@ impl SessionEvidenceAccumulator {
         }
     }
 
+    /// Brain and Cascade report missing model, time or user attribution
+    /// separately from missing or malformed tool calls.
+    fn tool_calls_independent_of_attribution(&self) -> bool {
+        use crate::analysis::SourceFormat;
+        matches!(
+            self.capabilities.source_format,
+            SourceFormat::AntigravityBrainJsonl | SourceFormat::AntigravityCascadeJson
+        )
+    }
+
     fn set_record_loss_reason(&mut self, reason: CoverageReason) {
-        // A specific loss reason replaces a cap reason. The cap is the weakest claim.
-        if self.record_loss_reason.is_none()
-            || (self.record_loss_reason == Some(CoverageReason::CapExceeded)
-                && reason != CoverageReason::CapExceeded)
+        let priority = |loss| match loss {
+            CoverageReason::AttributionIncomplete
+                if self.tool_calls_independent_of_attribution() =>
+            {
+                0
+            }
+            CoverageReason::CapExceeded => 1,
+            _ => 2,
+        };
+        if self
+            .record_loss_reason
+            .is_none_or(|current| priority(reason) > priority(current))
         {
             self.record_loss_reason = Some(reason);
         }
@@ -1741,6 +1900,13 @@ impl SessionEvidenceAccumulator {
                 &self.subagent_children,
                 self.subagent_children.capacity(),
             ))
+            .saturating_add(self.codex_spawn_ends.capacity() * size_of::<(String, String)>())
+            .saturating_add(
+                self.codex_spawn_ends
+                    .iter()
+                    .map(|(call, thread)| call.capacity() + thread.capacity())
+                    .sum(),
+            )
             .saturating_add(subagent_examples_retained_bytes(
                 &self.subagent_examples,
                 self.subagent_examples.capacity(),

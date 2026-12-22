@@ -30,7 +30,7 @@ fn admission_writer(store: &Store, now: i64) -> IncrementalAdmission<'_> {
             storage_app: None,
         },
         store,
-        previous_records: store.session_records().unwrap(),
+        previous_records: prior_sessions(&store.session_records().unwrap()),
         evidence_agents: agents::evidence_cohort(),
         write_fence: store.capture_destructive_write_epoch(),
         error: None,
@@ -141,7 +141,7 @@ async fn persisted_facts(
         .max()
         .unwrap();
     let mut writer = admission_writer(store, now);
-    writer.previous_records = previous.clone();
+    writer.previous_records = prior_sessions(previous);
     for row in &described.records {
         let guard =
             session_write_guard(store, &admission_log(row), &row.key, writer.write_fence).unwrap();
@@ -377,7 +377,7 @@ async fn admission_uses_the_parsed_file_session_id_without_a_recoverable_filenam
     let home = tempfile::TempDir::new().unwrap();
     let path = write_admission_session(home.path(), "parsed-session");
     let mut source = log(AgentKind::Claude, path, 1_800_000_000);
-    let read = session_log_read(&source).await.unwrap();
+    let read = scan_read(&source).await.unwrap();
     // Inject the cached read with no filename component. Valid UTF-8 file
     // stems always supply a fallback ID, even when no vendor ID is present.
     source.source = SessionSource::File(PathBuf::from(std::path::MAIN_SEPARATOR_STR));

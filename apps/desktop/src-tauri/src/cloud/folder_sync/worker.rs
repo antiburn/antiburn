@@ -7,13 +7,13 @@ use super::{
 use crate::cloud::{Controller, auth::Config, file_sources::check_codex_header};
 use antiburn_cloud_capture::{BuiltinProvider, CaptureSourceKind, Limits};
 use antiburn_cloud_sync::{
-    policy::{Coverage, CoverageGap, PolicyOwner, PolicyStore},
+    policy::{Coverage, CoverageGap, FolderDecision, PolicyOwner, PolicySnapshot, PolicyStore},
     queue::{Queue, Service},
     runtime::{Providers, Runtime},
     transport::HttpTransportFactory,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -46,14 +46,17 @@ async fn wait_for_discovery(host: &Host, idle: Option<&IdleDiscovery>) -> bool {
     let next = Instant::now() + TURN_DELAY;
     let deadline = idle.map_or(next, |last| next.min(last.finished_at + last.delay));
     tokio::select! {
+        // A change and the first retry can become ready on the same tick.
+        // Include active edits in that pass before starting a retry alone.
+        biased;
         _ = host.wake.notified() => true,
-        _ = host.access_changed.notified() => false,
         _ = async {
             if let Some(last) = idle {
                 tokio::time::sleep_until(last.finished_at + TURN_DELAY).await;
             }
             host.sources_changed.notified().await;
         }, if idle.is_some() => true,
+        _ = host.access_changed.notified() => false,
         _ = tokio::time::sleep_until(deadline) => false,
     }
 }
@@ -100,7 +103,7 @@ async fn run(
         issuer: config.issuer.clone(),
         resource: config.resource.clone(),
     };
-    let authority = Arc::new(DesktopAuthority(app.clone()));
+    let authority = Arc::new(DesktopAuthority::new(app.clone()));
     let transport =
         HttpTransportFactory::new(service, authority).map_err(|_| "transport_config")?;
     let spool = host.directory.join("cloud-folder-sync-v1");
@@ -302,10 +305,10 @@ async fn scan(
     let host = &app.state::<Controller>().folder_sync;
     let admitted = queue
         .read(move |tx| {
-            let policy = PolicyStore::load(tx, &owner)?;
-            if Queue::paused_in(tx, &owner)? || policy.approvals.is_empty() {
+            if Queue::paused_in(tx, &owner)? || !PolicyStore::has_approvals(tx, &owner)? {
                 return Ok(None);
             }
+            let policy = PolicyStore::load_choices(tx, &owner)?;
             let controller = handle.state::<Controller>();
             if controller.account_generation.load(Ordering::Acquire) != access.generation {
                 return Ok(None);
@@ -337,7 +340,7 @@ async fn scan(
     if request.is_some() {
         complete.clear();
     }
-    let result = scan_approved(app, queue, account, &policy, &saved, complete).await;
+    let result = scan_approved(app, queue, account, policy, &saved, complete).await;
     let idle = super::status::finish(
         host,
         app,
@@ -355,7 +358,7 @@ async fn scan_approved(
     app: &AppHandle,
     queue: &Queue,
     account: &Access,
-    policy: &antiburn_cloud_sync::policy::PolicySnapshot,
+    mut policy: PolicySnapshot,
     saved: &super::SavedEditor,
     complete: &mut BTreeSet<String>,
 ) -> Result<bool, String> {
@@ -372,10 +375,42 @@ async fn scan_approved(
         source_scan::resume_staged_pages(app, queue, account, policy.revision).await;
     let inventory = source_scan::inventory(app, account, reads).await;
     match inventory {
-        Ok(inventory) => {
-            coverage =
-                source_scan::scan_roots(app, queue, account, saved, policy, &inventory, complete)
-                    .await?;
+        Ok(mut inventory) => {
+            if staged_complete {
+                match attach_projects(app, queue, account, &policy, saved, &mut inventory).await {
+                    Ok(Some(updated)) => {
+                        policy = updated;
+                        queue
+                            .set_inventory_coverage(
+                                &account.owner,
+                                policy.revision,
+                                coverage.clone(),
+                            )
+                            .await
+                            .map_err(|_| "Could not resume Cloud discovery.")?;
+                    }
+                    Ok(None) => {}
+                    Err(gap) => {
+                        inventory.coverage.gaps.insert(gap);
+                    }
+                }
+            }
+            complete.extend(
+                queue
+                    .finished_inventory_roots(&account.owner, policy.revision)
+                    .await
+                    .map_err(|_| "Could not resume Cloud discovery.")?,
+            );
+            coverage = source_scan::scan_roots(
+                app,
+                queue,
+                account,
+                saved,
+                &mut policy,
+                &inventory,
+                complete,
+            )
+            .await?;
         }
         Err(_) => {
             coverage.discovering = false;
@@ -385,12 +420,240 @@ async fn scan_approved(
     if !staged_complete {
         coverage.gaps.insert(CoverageGap::StorageUnavailable);
     }
-    let enumerated = !coverage.discovering && coverage.gaps.is_empty();
+    let enumerated = enumeration_finished(&coverage);
     queue
         .set_inventory_coverage(&account.owner, policy.revision, coverage)
         .await
         .map_err(|_| "Could not save Cloud discovery status.")?;
     Ok(enumerated)
+}
+
+/// Only existing approvals can acquire a newly verified project store.
+pub(super) fn pending_projects(
+    policy: &PolicySnapshot,
+    projects: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeMap<String, super::Workspace>) {
+    let mut scopes = BTreeSet::new();
+    let mut pending = BTreeMap::new();
+    for choice in policy.choices.values() {
+        if let FolderDecision::Approved {
+            workspace,
+            source_scopes,
+            ..
+        } = &choice.decision
+            && !projects.is_subset(source_scopes)
+        {
+            scopes.extend(projects.difference(source_scopes).cloned());
+            pending.insert(choice.id.clone(), workspace.clone());
+        }
+    }
+    (scopes, pending)
+}
+
+/// Keep each home paired with the folders that proved continuity there.
+pub(super) struct ProjectGroup {
+    pub(super) home: String,
+    pub(super) scopes: Vec<String>,
+    pub(super) folders: BTreeSet<String>,
+}
+
+pub(super) fn eligible_projects(
+    policy: &PolicySnapshot,
+    inventory: &mut source_scan::Inventory,
+    scopes: BTreeSet<String>,
+) -> Result<Vec<ProjectGroup>, CoverageGap> {
+    let mut homes = inventory.approved_project_homes(policy)?;
+    let mut groups = Vec::new();
+    for (home, scopes) in inventory.projects_by_home(scopes)? {
+        if let Some(folders) = homes.remove(&home) {
+            groups.push(ProjectGroup {
+                home,
+                scopes,
+                folders,
+            });
+        } else {
+            inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
+        }
+    }
+    Ok(groups)
+}
+
+/// Reuse only reviewed folder rules. Claude creates a store per project.
+/// A new database or provider home still needs explicit approval.
+async fn attach_projects(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    policy: &PolicySnapshot,
+    saved: &super::SavedEditor,
+    inventory: &mut source_scan::Inventory,
+) -> Result<Option<PolicySnapshot>, CoverageGap> {
+    use super::super::folder_catalog::FolderAccess;
+    let (scopes, pending) = pending_projects(policy, &inventory.projects);
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let groups = eligible_projects(policy, inventory, scopes)?;
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let host = &app.state::<Controller>().folder_sync;
+    let roots = host.roots(app).await;
+    let mut folders = BTreeMap::new();
+    for (id, workspace) in pending {
+        let Some(folder) = saved.folders.get(&id) else {
+            return Err(CoverageGap::StorageUnavailable);
+        };
+        let checked = super::inspect_saved_folder(&folder.path, roots).await;
+        if checked.access != FolderAccess::Ready
+            || !antiburn_cloud_sync::policy::route_paths_equal(&checked.path, &folder.path)
+        {
+            inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
+            continue;
+        }
+        folders.insert(id, workspace);
+    }
+    if folders.is_empty() {
+        return Ok(None);
+    }
+    let access = super::access(app, account.grant.clone(), super::AccessCheck::Save)
+        .await
+        .map_err(|_| CoverageGap::WorkspaceAccess)?;
+    if !account.same_grant(&access)
+        || access.availability != Availability::Ready
+        || access.workspaces.is_empty()
+    {
+        return Err(CoverageGap::WorkspaceAccess);
+    }
+    folders.retain(|_, workspace| {
+        let allowed = workspace.owner == access.owner && !access.has_destination_gap([&*workspace]);
+        if !allowed {
+            inventory.coverage.gaps.insert(CoverageGap::WorkspaceAccess);
+        }
+        allowed
+    });
+    if folders.is_empty() {
+        return Ok(None);
+    }
+    let mut revision = policy.revision;
+    let mut updated = None;
+    let mut started = Instant::now();
+    for group in groups {
+        let mut allowed = folders.clone();
+        allowed.retain(|id, _| group.folders.contains(id));
+        if allowed.len() != folders.len() {
+            inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
+        }
+        if allowed.is_empty() {
+            continue;
+        }
+        for page in group.scopes.chunks(super::sources::ROOT_PAGE_SIZE) {
+            source_scan::pace_discovery(&mut started).await;
+            let roots: Vec<_> = page
+                .iter()
+                .map(|scope| inventory.roots[scope].clone())
+                .collect();
+            let owner = account.owner.clone();
+            let expected = group.home.clone();
+            let verified = app
+                .state::<Controller>()
+                .sync_work
+                .run(move || {
+                    let parent = std::path::Path::new(&roots[0].path).parent();
+                    if parent.and_then(|path| source_scan::project_home(&owner, path))
+                        != Some(expected)
+                    {
+                        return Err("The Claude projects directory changed.".into());
+                    }
+                    Ok(roots
+                        .into_iter()
+                        .filter_map(|root| {
+                            let live = source_scan::scope_at(
+                                &owner,
+                                root.source_kind,
+                                std::path::Path::new(&root.path),
+                            )
+                            .ok()?;
+                            (live == root.source_scope_id).then_some(live)
+                        })
+                        .collect::<BTreeSet<_>>())
+                })
+                .await
+                .map_err(|_| CoverageGap::SourceAccess)?;
+            if verified.len() != page.len() {
+                inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
+            }
+            if verified.is_empty() {
+                continue;
+            }
+            let next = attach_page(
+                app,
+                queue,
+                access.clone(),
+                (revision, saved.revision, inventory.local_generation),
+                allowed.clone(),
+                verified,
+            )
+            .await?;
+            revision = next.revision;
+            updated = Some(next);
+        }
+    }
+    Ok(updated)
+}
+
+/// Keep account admission until SQLite commits. No network or filesystem
+/// check runs while the queue writer holds the transaction.
+async fn attach_page(
+    app: &AppHandle,
+    queue: &Queue,
+    access: Access,
+    (revision, editor, local): (i64, i64, u64),
+    folders: BTreeMap<String, super::Workspace>,
+    scopes: BTreeSet<String>,
+) -> Result<PolicySnapshot, CoverageGap> {
+    let app = app.clone();
+    let (updated, _admission) = queue
+        .write(move |tx| {
+            let controller = app.state::<Controller>();
+            let engine = controller
+                .engine
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Account busy"))?;
+            let admission = controller
+                .account_admission
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| anyhow::anyhow!("Account busy"))?;
+            anyhow::ensure!(
+                controller.account_generation.load(Ordering::Acquire) == access.generation
+                    && access.grant.grant_expires_at > super::observe::unix_millis() / 1000
+                    && access.verify_check(&engine, || {}).is_ok()
+                    && controller
+                        .folder_sync
+                        .editor_access()
+                        .cached(&access)
+                        .is_some_and(|current| current.availability == Availability::Ready
+                            && !current.workspaces.is_empty()
+                            && !current.has_destination_gap(folders.values()))
+            );
+            drop(engine);
+            anyhow::ensure!(
+                crate::store::read_repository_policy_generation(tx)? == local
+                    && read_saved(tx, &access.owner)?.revision == editor
+            );
+            let updated =
+                Queue::extend_folder_scopes_in(tx, &access.owner, revision, &folders, &scopes)?;
+            Ok::<_, anyhow::Error>((updated, admission))
+        })
+        .await
+        .map_err(|_| CoverageGap::StorageUnavailable)?;
+    Ok(updated)
+}
+
+/// Finished stores with partial evidence can wait for reconciliation.
+fn enumeration_finished(coverage: &Coverage) -> bool {
+    !coverage.discovering && !coverage.gaps.contains(&CoverageGap::StorageUnavailable)
 }
 
 #[cfg(test)]

@@ -1,5 +1,129 @@
 use super::*;
 
+// Use three statement shapes so single-row retries do not bind a full page.
+fn page_slots(count: usize) -> String {
+    let values = (0..count)
+        .map(|i| format!("({i}, ?, ?, ?)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "WITH slots(position, environment_key, agent, session_id) AS (VALUES {values}),
+              requested AS (SELECT * FROM slots WHERE environment_key IS NOT NULL)"
+    )
+}
+
+fn page_shape(len: usize) -> (usize, &'static str) {
+    use std::sync::LazyLock;
+    const SMALL: usize = 4;
+    const MEDIUM: usize = 64;
+    static FEW: LazyLock<String> = LazyLock::new(|| page_slots(SMALL));
+    static PAGE: LazyLock<String> = LazyLock::new(|| page_slots(MEDIUM));
+    static BATCH: LazyLock<String> = LazyLock::new(|| page_slots(SCAN_HISTORY_KEY_BATCH_SIZE));
+    if len <= SMALL {
+        (SMALL, &FEW)
+    } else if len <= MEDIUM {
+        (MEDIUM, &PAGE)
+    } else {
+        (SCAN_HISTORY_KEY_BATCH_SIZE, &BATCH)
+    }
+}
+
+/// Only the cached fields that the activity list displays.
+pub(crate) struct ActivityDetails {
+    pub(crate) breakdowns: Option<(String, String, String)>,
+    pub(crate) fork_child_count: u32,
+}
+
+impl Store {
+    /// Read one result per requested key, including duplicates and missing rows.
+    /// Each query must return one row per position. Restore order here so SQLite
+    /// does not copy large evidence strings into a temporary sort table.
+    pub(super) fn session_page<T>(
+        &self,
+        keys: &[SessionKey],
+        select: &str,
+        decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (slots, prefix) = page_shape(keys.len());
+        let sql = format!("{prefix} {select}");
+        let mut ordered = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
+        {
+            // Keep one snapshot across chunks. A writer can change a repeated
+            // key between queries if we release the connection earlier.
+            let mut connection = self.lock();
+            let transaction = connection.transaction()?;
+            let mut statement = transaction.prepare_cached(&sql)?;
+            for (chunk, output) in keys.chunks(slots).zip(ordered.chunks_mut(slots)) {
+                let bindings = chunk
+                    .iter()
+                    .flat_map(|key| [&key.environment_key, &key.agent, &key.session_id])
+                    .map(Some)
+                    .chain(std::iter::repeat_n(None, 3 * (slots - chunk.len())));
+                let mut rows = statement.query(rusqlite::params_from_iter(bindings))?;
+                while let Some(row) = rows.next()? {
+                    output[row.get::<_, usize>("position")?] = Some(decode(row)?);
+                }
+            }
+            drop(statement);
+            transaction.commit()?;
+        }
+        ordered
+            .into_iter()
+            .map(|value| value.ok_or_else(|| anyhow::anyhow!("missing session page position")))
+            .collect()
+    }
+
+    /// Count children without loading their IDs or the full analysis.
+    pub(crate) fn activity_details(&self, keys: &[SessionKey]) -> Result<Vec<ActivityDetails>> {
+        self.session_page(keys,
+            "SELECT a.model_breakdown_json, a.pricing_breakdown_json, a.inclusive_models_json,
+                    (SELECT COUNT(*) FROM session_relation r
+                      WHERE r.environment_key = requested.environment_key
+                        AND r.agent = requested.agent AND r.kind = 'forkParent'
+                        AND r.related_id = requested.session_id), requested.position
+               FROM requested LEFT JOIN session_analysis a USING (environment_key, agent, session_id)",
+            |row| Ok(ActivityDetails {
+                breakdowns: match row.get::<_, Option<String>>(0)? {
+                    Some(models) => Some((models, row.get(1)?, row.get(2)?)),
+                    None => None,
+                },
+                fork_child_count: row.get(3)?,
+            }))
+    }
+
+    /// Read evidence and generation in the same snapshot so badges cannot mix revisions.
+    pub(crate) fn hygiene_page(
+        &self,
+        keys: &[SessionKey],
+    ) -> Result<Vec<(Option<EvidenceRow>, Option<i64>)>> {
+        self.session_page(
+            keys,
+            "SELECT e.environment_key, e.agent, e.session_id, e.status,
+                    e.analyzed_generation, e.processed_fingerprint,
+                    e.parser_revision, e.analyzer_revision, e.evidence_schema_revision,
+                    e.evidence_json, e.retry_count, e.claim_fence,
+                    e.claimed_at_epoch, e.lease_expires_at_epoch, e.next_attempt_at_epoch,
+                    e.analyzed_at_epoch, e.last_error, e.published_fence, s.source_generation,
+                    requested.position
+               FROM requested
+               LEFT JOIN session_evidence e USING (environment_key, agent, session_id)
+               LEFT JOIN session s USING (environment_key, agent, session_id)",
+            |row| {
+                let evidence = match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    _ => Some(evidence_from_row(row)?),
+                };
+                Ok((evidence, row.get(18)?))
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod admission_tests {
     use super::*;
@@ -267,6 +391,7 @@ struct UpsertedSession {
     previous_generation: Option<i64>,
     source_generation: i64,
     activity_cursor_changed: bool,
+    same_v2_family: bool,
     /// The row's incarnation after the write: the existing one on an update,
     /// a newly allocated one on an insert.
     incarnation: Incarnation,
@@ -302,9 +427,15 @@ pub(super) fn upsert_sessions_in(
         if evidence_agents.contains(&record.key.agent.as_str())
             && (generation_increased
                 || upserted.activity_cursor_changed
-                || (source_confirmed && evidence_source_missing_in(tx, &record.key)?))
+                || (source_confirmed && evidence_source_failure_in(tx, &record.key, false)?))
         {
-            enroll_evidence_after_source_update_in(tx, &record.key, now, source_confirmed)?;
+            enroll_evidence_after_source_update_in(
+                tx,
+                &record.key,
+                now,
+                source_confirmed,
+                upserted.same_v2_family,
+            )?;
         }
         incarnations.push((record.key.clone(), upserted.incarnation));
     }
@@ -391,31 +522,65 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         .and_then(|binding| binding.database_path.to_str());
     let previous_state = connection
         .query_row(
-            "SELECT source_generation, activity_cursor, incarnation FROM session
+            "SELECT source_generation, activity_cursor, incarnation,
+                    source_kind = 'providerDb' AND source_label = ?4 AND cwd IS ?5
+                    AND wsl_distro IS NULL AND fingerprint_source_path IS ?6
+               FROM session
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
             params![
                 record.key.environment_key,
                 record.key.agent,
-                record.key.session_id
+                record.key.session_id,
+                record.source_label,
+                record.cwd,
+                source_path,
             ],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     Incarnation(row.get::<_, u64>(2)?),
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?;
-    let previous_generation = previous_state
-        .as_ref()
-        .map(|(generation, _, _)| *generation);
+    let previous_generation = previous_state.as_ref().map(|(generation, ..)| *generation);
+    let native_file = record.key.environment_key == "native" && record.source_kind == "file";
+    let unknown_file_activity =
+        native_file && record.activity_source == "unknown" && record.updated_at_epoch.is_none();
+    let clear_file_activity = unknown_file_activity
+        && (record
+            .activity_cursor
+            .starts_with(SessionRecord::ACTIVITY_RETRY_PREFIX)
+            || record
+                .activity_cursor
+                .starts_with(SessionRecord::EMPTY_ACTIVITY_PREFIX));
+    // An incomplete Codex window check cannot disprove a saved event or
+    // associate it with the new file generation.
+    let activity_cursor = if unknown_file_activity && !clear_file_activity {
+        ""
+    } else {
+        record.activity_cursor.as_str()
+    };
     let activity_cursor_changed = previous_state
         .as_ref()
-        .is_some_and(|(_, cursor, _)| cursor != &record.activity_cursor);
+        .is_some_and(|(_, cursor, ..)| cursor != activity_cursor);
+    let same_v2_family = database_binding.is_some()
+        && record.wsl_distro.is_none()
+        && previous_state
+            .as_ref()
+            .is_some_and(|(_, cursor, _, same_source)| {
+                *same_source
+                    && v2_assessment::same_family(
+                        cursor,
+                        activity_cursor,
+                        record.key.provider_session_id(),
+                    )
+            });
     // Conflict updates preserve the incarnation. Only new rows advance the counter.
     let incarnation = match previous_state {
-        Some((_, _, incarnation)) => incarnation,
+        Some((_, _, incarnation, _)) => incarnation,
         None => allocate_incarnation_in(connection)?,
     };
     let now = now_rfc3339();
@@ -466,9 +631,18 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
              project_root = excluded.project_root,
              surface = excluded.surface,
              updated_at_epoch = CASE
+                 WHEN ?23 THEN NULL
                  WHEN session.activity_source = 'event'
                       AND excluded.activity_source <> 'event'
                      THEN session.updated_at_epoch
+                 WHEN ?25 THEN NULL
+                 WHEN excluded.activity_source = 'event'
+                      AND excluded.updated_at_epoch IS NOT NULL
+                       AND ?24
+                      AND excluded.activity_cursor <> ''
+                      AND (excluded.activity_cursor <> session.activity_cursor
+                           OR excluded.source_fingerprint <> session.source_fingerprint)
+                     THEN excluded.updated_at_epoch
                  WHEN excluded.activity_source = 'event'
                       AND session.activity_source = 'event'
                      THEN MAX(COALESCE(excluded.updated_at_epoch, 0),
@@ -480,6 +654,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
              END,
              activity_cursor = excluded.activity_cursor,
              activity_source = CASE
+                 WHEN ?23 THEN excluded.activity_source
                  WHEN excluded.activity_source = 'event'
                      THEN 'event'
                  WHEN session.activity_source = 'event'
@@ -554,7 +729,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             record.cwd,
             record.surface,
             record.updated_at_epoch,
-            record.activity_cursor,
+            activity_cursor,
             record.activity_source,
             record.subagent_count,
             now,
@@ -565,6 +740,9 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             source_format,
             record.recorded_cwd,
             record.project_root,
+            clear_file_activity,
+            native_file,
+            unknown_file_activity,
         ],
     )?;
 
@@ -631,6 +809,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         previous_generation,
         source_generation,
         activity_cursor_changed,
+        same_v2_family,
         incarnation,
     })
 }
@@ -704,21 +883,25 @@ pub(super) fn replace_relations_in(
     Ok(())
 }
 
-pub(super) fn evidence_source_missing_in(
+/// Only a successful full hash proves that a size failure has cleared.
+pub(super) fn evidence_source_failure_in(
     connection: &Connection,
     key: &SessionKey,
+    hashed: bool,
 ) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM session_evidence
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
-                AND status = 'failed' AND last_error = ?4
+                AND status = 'failed' AND (last_error = ?4 OR (?5 AND last_error = ?6))
          )",
         params![
             key.environment_key,
             key.agent,
             key.session_id,
             crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+            hashed,
+            FINGERPRINT_SIZE_LIMIT_ERROR,
         ],
         |row| row.get(0),
     )?)
@@ -729,6 +912,7 @@ pub(super) fn enroll_evidence_after_source_update_in(
     key: &SessionKey,
     now: i64,
     source_confirmed: bool,
+    same_v2_family: bool,
 ) -> Result<()> {
     use crate::insights_worker::{
         BACKOFF_BASE_SECS, EVIDENCE_ERROR_SOURCE_CHANGED, EVIDENCE_ERROR_SOURCE_MISSING,
@@ -746,7 +930,9 @@ pub(super) fn enroll_evidence_after_source_update_in(
              retry_count = CASE WHEN last_error = ?4 THEN retry_count ELSE 0 END,
              claimed_at_epoch = NULL,
              lease_expires_at_epoch = NULL
-         WHERE ?6 OR status <> 'failed' OR last_error IS NOT ?7",
+         WHERE (?6 OR status <> 'failed' OR last_error IS NOT ?7)
+           AND NOT (?8 AND status = 'processing' AND next_attempt_at_epoch IS NOT NULL
+                    AND next_attempt_at_epoch > claimed_at_epoch)",
         params![
             key.environment_key,
             key.agent,
@@ -755,6 +941,7 @@ pub(super) fn enroll_evidence_after_source_update_in(
             now.saturating_add(BACKOFF_BASE_SECS),
             source_confirmed,
             EVIDENCE_ERROR_SOURCE_MISSING,
+            same_v2_family,
         ],
     )?;
     Ok(())
@@ -1132,7 +1319,9 @@ impl TurnRowStore for FencedTurnRowStore {
     fn write_turn_rows(&self, rows: &[TurnRow]) -> Result<(), TurnRowError> {
         // One transaction per batch: one fsync for the batch instead of
         // one for each row, and the lock is held only for the batch.
+        let started = std::time::Instant::now();
         let mut connection = self.store.lock();
+        let acquired = std::time::Instant::now();
         let transaction = connection.transaction()?;
         self.require_active_claim(&transaction)?;
         insert_turn_rows(
@@ -1142,6 +1331,13 @@ impl TurnRowStore for FencedTurnRowStore {
             rows,
         )?;
         transaction.commit()?;
+        drop(connection);
+        ::tracing::debug!(
+            event = "evidence_turn_write",
+            rows = rows.len(),
+            wait_us = acquired.duration_since(started).as_micros(),
+            held_us = acquired.elapsed().as_micros()
+        );
         Ok(())
     }
 

@@ -421,9 +421,9 @@ capture sequence. Unbound removals report coverage gaps; page absence never
 removes evidence. Strict historical replay still does not support whole-message
 deletion.
 
-The source parser is revision 68, analyzer is 25, evidence schema is 22, file
-cursor is 5, resume snapshot is 26, and V1 live journal is 5. Compatible
-cursor/state-5 receipts from parsers 63 through 67 retain committed
+The source parser is revision 70, analyzer is 26, evidence schema is 22, file
+cursor is 5, resume snapshot is 30, and V1 live journal is 5. Compatible
+cursor/state-5 receipts from parsers 63 through 69 retain committed
 progress. Named parser-62/file-V4 and V1 journal-V4 conversions retain
 old result progress, result identities, joins, and result seed semantics. They
 establish a separate future-only public baseline without replaying old results.
@@ -437,7 +437,7 @@ unknown delivery still cannot trigger a resend. Startup selection cannot seed
 old request context merely because its selector cursor is newer.
 Transient read errors do not erase proved request origin or revoke otherwise
 current frozen work. Existing source-evidence and idle-continuity gates still apply.
-Batch resume snapshots require parser 68. Parser numbers alone do not establish
+Batch resume snapshots require parser 70. Parser numbers alone do not establish
 layout compatibility: parser 64 from the producer commit below used file cursor 1
 and V1 live state 2, not the accepted cursor/state-5 layouts. Named converters
 accept only the exact parser/layout pairs from producer commit
@@ -450,7 +450,7 @@ conversion candidates, not ready sources. Readiness requires a committed
 layout-5 page and the existing origin, health, and ownership gates. Conversion
 does not rewind, reseed, reset paid attempts, or rewrite accepted history and
 usage. Malformed and unsupported pairs remain blocked.
-A verified cursor-5 receipt from parser 65, 66, or 67 keeps its request-origin boundary
+A verified cursor-5 receipt from parsers 65 through 69 keeps its request-origin boundary
 and validated context without another reset. Unknown revisions fail closed
 without rewind or automatic resend. See
 [saved-state conversion](session-coverage.md#saved-state-revisions-and-conversion).
@@ -780,6 +780,7 @@ unavailable. These private fields are not additional YAML context inputs.
 | Status      | Meaning                                                                                                                                           |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Assessable  | The current reader can produce the evidence needed for a finding and a clean result. A damaged or incomplete session can still be partial.        |
+| Clean only  | The reader can rule out activity that the check needs, but cannot prove a finding. |
 | Partial     | The source has useful evidence, but its supported claims are limited. It cannot support a clean result.                                           |
 | Unsupported | The reviewed passive sources do not prove a required fact or its policy semantics. This is source-scoped, not a claim about future formats.       |
 | Unknown     | The source or its relevant field semantics are not characterized. Do not infer support from a path, field name, mode name, or generic JSON shape. |
@@ -843,6 +844,29 @@ fences still invalidate stale work through the normal revision contract.
 | C    | Cache churn           |
 
 ## Source Inventory
+
+OpenCode V2 can store assistant content in separate `session_part` rows.
+Only parts owned by the same session and message can supply tool evidence.
+Read and skill evidence must match the message ID, unique part ordinal and
+field path. A delegated worker can launch another worker. The premium model
+check requires a reviewed route for both the launcher and its child.
+Usage in session totals that has no matching request cannot establish a model,
+speed or reasoning effort. A model variant alone cannot prove applied effort.
+
+Codex reasoning updates apply only to subsequent owned requests. A Claude
+command without an assistant reply cannot establish a pass.
+
+Antigravity can support depth and old-model findings. A complete SQLite
+read can also establish a pass when the database identifies every request
+and supplies the measurements for the check. With partial data the card
+can show that the recorded requests stayed within the depth limit. This
+does not count as a pass. A named result consumes
+only the matching call. An unnamed result needs an earlier unused call.
+Conflicting model records cannot establish a model. Settings quoted in a
+message do not establish the session settings.
+
+Pi retains up to eight worker examples for display. Additional workers do
+not make the evidence incomplete unless the reader loses worker data.
 
 The tables list all 36 `SourceFormat` keys. Known source shape and release
 version are separate facts. A version range is not always available; an accepted
@@ -930,7 +954,7 @@ source contracts above.
 | `SourceFormat`                 | D           | T           | S           | M           | B           | K           | O           | F           | C           |
 | ------------------------------ | ----------- | ----------- | ----------- | ----------- | ----------- | ----------- | ----------- | ----------- | ----------- |
 | `ClaudeJsonl`                  | Assessable  | Assessable  | Assessable  | Partial     | Partial     | Partial     | Assessable  | Assessable  | Assessable  |
-| `CodexRolloutJsonl`            | Assessable  | Assessable  | Assessable  | Partial     | Partial     | Partial     | Assessable  | Assessable  | Assessable  |
+| `CodexRolloutJsonl`            | Assessable  | Assessable  | Clean only  | Partial     | Partial     | Partial     | Assessable  | Assessable  | Assessable  |
 | `OpenCodeJsonl`                | Assessable  | Unsupported | Assessable  | Unsupported | Unsupported | Partial     | Assessable  | Unsupported | Assessable  |
 | `OpenCodeSqliteV1`             | Assessable  | Unsupported | Assessable  | Unsupported | Unsupported | Partial     | Assessable  | Unsupported | Assessable  |
 | `PiV3Jsonl`                    | Assessable  | Assessable  | Partial     | Unsupported | Unsupported | Unsupported | Assessable  | Unsupported | Assessable  |
@@ -945,7 +969,7 @@ source contracts above.
 | `AntigravityBrainJsonl`        | Partial     | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Partial     | Unsupported | Unsupported |
 | `AntigravityCascadeJson`       | Partial     | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Partial     | Unsupported | Unsupported |
 | `AntigravityWorkspaceChatJson` | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     |
-| `AntigravitySqlite`            | Partial     | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Partial     | Unsupported | Unsupported |
+| `AntigravitySqlite`            | Assessable  | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Assessable  | Unsupported | Unsupported |
 | `CopilotCliJsonl`              | Unsupported | Unsupported | Assessable  | Unsupported | Unsupported | Unsupported | Assessable  | Unsupported | Unsupported |
 | `CopilotIdeChatJson`           | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Partial     | Unknown     | Unknown     |
 | `ClineSessionJson`             | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     |
@@ -996,7 +1020,7 @@ Auto Fix. The limit stays beside the row it qualifies.
 | Claude Code | C     | Y       | Y      | N        | N            | Y        | No durable cache-policy target exists.                                                                                                                                                    |
 | Codex       | D     | Y       | Y      | Y        | N            | Y        | Auto Fix needs one supported current compaction control.                                                                                                                                  |
 | Codex       | T     | Y       | Y      | Y        | Y            | Y        | Verification needs a later complete lower control on the same route and model.                                                                                                            |
-| Codex       | S     | Y       | Y      | Y        | N            | Y        | Auto Fix needs one exact named agent definition.                                                                                                                                          |
+| Codex       | S     | N       | N      | N        | N            | N        | Desktop cannot bind an observed child model to a specific spawn call. |
 | Codex       | M     | Y       | Y      | C        | N            | Y        | Auto Fix needs indexed provenance and one exact trusted MCP table. Historical subsets cannot verify absence.                                                                              |
 | Codex       | B     | Y       | Y      | N        | N            | Y        | The finding is catalog-backed; no reviewed built-in control binds the target.                                                                                                             |
 | Codex       | K     | Y       | Y      | C        | N            | Y        | Auto Fix needs indexed provenance and one exact trusted skill binding. Historical subsets cannot verify absence.                                                                          |
@@ -1030,21 +1054,46 @@ Auto Fix. The limit stays beside the row it qualifies.
 | Cursor      | O     | FO      | Y      | N        | N            | Y        | Characterized direct timed-model observations reach findings and prompts, but never clean or physical attribution.                                                                        |
 | Cursor      | F     | N       | N      | N        | N            | N        | No complete effective speed contract exists.                                                                                                                                              |
 | Cursor      | C     | N       | N      | N        | N            | N        | No compatible request-accounting contract exists.                                                                                                                                         |
-| Antigravity | D     | FO      | Y      | N        | N            | Y        | Direct depth evidence is positive-only.                                                                                                                                                   |
+| Antigravity | D     | Y       | Y      | N        | N            | Y        | Only complete SQLite request sizes can prove a pass. |
 | Antigravity | T     | N       | N      | N        | N            | N        | No complete effective effort contract exists.                                                                                                                                             |
 | Antigravity | S     | N       | N      | N        | N            | N        | No persisted detector-grade delegation contract exists.                                                                                                                                   |
 | Antigravity | M     | FO      | N      | N        | N            | Y        | Current inventory can produce a target; no Antigravity remediation recommendation exists.                                                                                                 |
 | Antigravity | B     | N       | N      | N        | N            | N        | No optional Antigravity built-in is eligible for a B target.                                                                                                                              |
 | Antigravity | K     | FO      | N      | N        | N            | Y        | Current inventory can produce a target; no Antigravity remediation recommendation exists.                                                                                                 |
-| Antigravity | O     | FO      | Y      | P        | N            | Y        | Direct model evidence reaches a prompt, but no physical model control is attributed.                                                                                                      |
+| Antigravity | O     | Y       | Y      | P        | N            | Y        | A pass requires complete SQLite model and time evidence. No physical model control is attributed. |
 | Antigravity | F     | N       | N      | N        | N            | N        | No complete effective speed contract exists.                                                                                                                                              |
 | Antigravity | C     | N       | N      | N        | N            | N        | No compatible request-accounting contract exists.                                                                                                                                         |
 
 Cursor and Antigravity M/K are current-inventory targets, not historical
-exposure claims. Pi S remains limited to reviewed example-extension evidence.
+exposure claims. Antigravity Brain JSONL can supply complete tool calls even
+when a step lacks model, time, or user attribution, if that is the only loss.
+A pinned prefix or a record cap leaves usage partial. A malformed `tool_calls`
+array or a missing call name also leaves usage partial. Brain and cascade
+readers check inline names only when `tool_calls` supplies no usable name.
+A blank or non-string fallback name or an unmatched result blocks a complete
+call count. Other valid calls still count as use.
+
+OpenCode V2 S counts a new `subagent` launch only once per child. Follow-ups
+with a nonempty input `sessionID` and failed calls do not count. A failed call
+with a child ID can indicate work that started, so it blocks a clean result.
+An unresolved new
+launch blocks a clean S result but preserves proven findings and unrelated
+request evidence. A worker can launch another worker. A model comparison
+requires a completed foreground call, the child's first step within the call
+interval, and reviewed routes for both requests. An unrelated request with
+the same model cannot supply or invalidate either route.
+
+Pi S remains limited to reviewed example-extension evidence.
 M/B/K estimates can use measured replicated tokens when available and otherwise
 the bounded finding-rate fallback. The fallback is not measured token or price
 evidence.
+
+Session details show unused resources and their estimated costs only for
+current historical findings. A missing call can hide use, so incomplete
+invocation evidence cannot support these rows. The aggregate built-in tool
+check can pass only when the report includes an agent with reviewed optional
+tools and the applicable scans and usage evidence are complete. A report
+with only unsupported agents has no built-in tool estimate.
 
 ## Second-Tier Product Coverage
 
@@ -1126,6 +1175,12 @@ unsupported facts, malformed or dynamic applicable inventory, unknown scope,
 ambiguous aliases, failed scans, and repository, context, use, directory, or
 target caps block clean. They do not remove a known finding from an unrelated
 kind, scope, or agent. Disabled current resources do not become candidates.
+
+Incomplete tool calls can hide use of any global resource or any resource in
+the session's repository for the same agent and source group. The report
+withholds unused findings for those candidates. If the repository is unknown,
+this rule covers every repository in that group. A known repository leaves
+findings in other repositories eligible.
 
 Global candidates share use only across the same agent. Project candidates
 share use only inside one canonical accessible repository. A raw call with no
@@ -1255,7 +1310,7 @@ identity is retained without copying private document bodies into evidence.
 | Claude and Codex            | D, O                | Direct request depth and timed model use reach checks independently of token-accounting policy. Clean needs all required session facts and reviewed model state. Unknown models are not automatically current.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Claude and Codex            | T, F                | Request-level model, effort, speed, and route observations are evaluated together. Codex preserves explicit provider/control changes and inherited fork state; child controls retain delegated scope. Missing eligible signals or unreviewed routes deny clean.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Claude                      | S                   | Exact `Task`/`Agent` call IDs join unique sidecar `toolUseId` claims to actual child models and the model on the parent call. Missing, duplicate, malformed, mismatched, or nested-parent claims remain partial. Requested model aliases and directory ancestry are not proof.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Codex                       | S                   | Owned `spawn_agent` records and discovered child rollouts provide delegation and actual models. Incomplete child evidence cannot prove clean.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Codex                       | S                   | A complete session without delegation can pass. Desktop counts delegated turns and models, but cannot link the observed model to a specific `spawn_agent` call. A request alone does not prove which model ran. |
 | Claude                      | M, K                | Observed MCP injection plus exact server calls and full skill-document injection plus invocation identity support scoped findings. Skill listings alone do not. The observed subset is not a historical inventory.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Codex                       | M                   | Accepted completed client `tool_search_output` namespace records expose exact MCP server identities. Complete observed exposure and calls support scoped findings without a full-inventory capability. Ambiguous or incomplete search results do not establish injection.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Claude and Codex            | B                   | The existing harness-version/model catalog path supports scoped definition findings with complete calls. Deferred, situational, and zero-cost definitions are excluded. Catalog resolution does not prove every historical enabled tool or exposure change; it cannot justify a whole-inventory claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -1462,7 +1517,6 @@ publication-time scope and physical target.
 | Codex                            | Model replacement           | Auto Fix                      | `CodexRolloutJsonl` only. The publication must bind the observed main-thread model to an existing effective top-level `model`. Project edits require an explicit `trust_level = "trusted"` entry and a repository-root cwd.                                                                                                                                                                                                                                                                         |
 | Codex                            | Reasoning effort            | Auto Fix                      | `CodexRolloutJsonl` T findings only. The publication must bind the observed level to an existing effective top-level `model_reasoning_effort`. The reviewed replacement is `medium`.                                                                                                                                                                                                                                                                                                                |
 | Codex                            | Fast service tier           | Auto Fix                      | `CodexRolloutJsonl` F findings only. The finding needs explicit fast-tier evidence and the current winning existing `service_tier` must be `fast`; the editor changes it to reviewed `standard`. No publication-time config attribution is required.                                                                                                                                                                                                                                                |
-| Codex                            | Named subagent model        | Auto Fix                      | `CodexRolloutJsonl` S findings only. The current scan must locate exactly one named agent TOML file whose `model` equals the observed worker model.                                                                                                                                                                                                                                                                                                                                                 |
 | Codex                            | MCP enablement              | Auto Fix or prompt only       | Auto Fix requires indexed provenance and one exact active trusted project or global `mcp_servers.<name>` table. Inventory-only, duplicate, or untrusted targets remain prompt-only.                                                                                                                                                                                                                                                                                                                 |
 | Codex                            | Skill enablement            | Auto Fix or prompt only       | Auto Fix requires indexed provenance and one current trusted standard `SKILL.md` winner with one matching `skills.config.<name>.enabled` control. Other targets remain prompt-only.                                                                                                                                                                                                                                                                                                                 |
 | OpenCode                         | Model default               | Auto Fix                      | `OpenCodeJsonl` and `OpenCodeSqliteV1` O findings only. Direct `openai`, `anthropic`, and `google` provider IDs use their reviewed native API when OpenCode omits it. Publication must bind the observed `provider/model` route to the effective merged `model` value. Dynamic, remote, agent, mode, and managed overrides are rejected.                                                                                                                                                            |
@@ -1511,7 +1565,7 @@ ineligible target remains unavailable.
 | Agent and source                                                                                          | D   | T   | S   | M   | B   | K   | O   | F   | C   |
 | --------------------------------------------------------------------------------------------------------- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Claude Code, `ClaudeJsonl`                                                                                | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Codex, `CodexRolloutJsonl`                                                                                | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| Codex, `CodexRolloutJsonl`                                                                                | Yes | Yes | No  | Yes | Yes | Yes | Yes | Yes | Yes |
 | OpenCode, `OpenCodeJsonl` or `OpenCodeSqliteV1`                                                           | Yes | No  | Yes | Yes | Yes | Yes | Yes | No  | Yes |
 | Pi, `PiV3Jsonl`                                                                                           | Yes | Yes | Yes | Yes | No  | Yes | Yes | No  | Yes |
 | Cursor, `CursorCliAgentJsonl`                                                                             | No  | No  | No  | No  | No  | No  | No  | No  | No  |
@@ -1528,7 +1582,7 @@ each operation still needs an exact target binding at runtime.
 | `SourceFormat`                 | Prompt checks     | Model Auto Fix | Reasoning Auto Fix | Other Auto Fix checks | Verification checks |
 | ------------------------------ | ----------------- | -------------- | ------------------ | --------------------- | ------------------- |
 | `ClaudeJsonl`                  | D/T/S/M/B/K/O/F/C | O              | T                  | D/S/M/B/K/F           | T/O/F               |
-| `CodexRolloutJsonl`            | D/T/S/M/B/K/O/F/C | O              | T                  | D/S/M/K/F             | T/O/F               |
+| `CodexRolloutJsonl`            | D/T/M/B/K/O/F/C   | O              | T                  | D/M/K/F               | T/O/F               |
 | `OpenCodeJsonl`                | D/S/M/B/K/O/C     | O              | None               | D/S/M/K               | O                   |
 | `OpenCodeSqliteV1`             | D/S/M/B/K/O/C     | O              | None               | D/S/M/K               | O                   |
 | `PiV3Jsonl`                    | D/T/S/M/K/O/C     | O              | T                  | D                     | T/O                 |

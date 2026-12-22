@@ -315,6 +315,129 @@ fn other_files_or_sibling_directories_keep_an_unpublished_capture_isolated() {
 }
 
 #[test]
+fn changed_claude_launch_during_reservation_cannot_freeze_a_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    let store = base.join("source");
+    let children = store.join("session/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let worker = children.join("agent-worker.jsonl");
+    let launch = serde_json::json!({"sessionId":"session","agentId":"worker","type":"assistant","uuid":"launch",
+        "message":{"content":[{"type":"tool_use","name":"Agent","id":"call"},
+                              {"type":"tool_use","name":"Agent","id":"next"}]}});
+    fs::write(&worker, format!("{launch}\n")).unwrap();
+    let child = serde_json::json!({"sessionId":"session","agentId":"child","type":"user","uuid":"own",
+        "timestamp":"2026-01-01T00:00:10Z","cwd":project,"message":{"content":"synthetic"}});
+    fs::write(children.join("agent-child.jsonl"), format!("{child}\n")).unwrap();
+    fs::write(
+        children.join("agent-child.meta.json"),
+        r#"{"toolUseId":"call"}"#,
+    )
+    .unwrap();
+    let limits = Limits::default();
+    let source = reopen_claude(&store, "session", Some("child"), &limits)
+        .unwrap()
+        .in_source_scope("store")
+        .unwrap();
+    let mut candidate = ProjectSelection::new(vec![project])
+        .unwrap()
+        .admit(&source)
+        .unwrap()
+        .unwrap();
+    let generation = candidate.capture_version(&limits).unwrap();
+    let (_, proof) = candidate.activity_with_proof(&limits).unwrap();
+    assert!(
+        matches!(proof.relationship(), Relationship::Child {parent_source_id, ..} if parent_source_id.ends_with("/agent-worker"))
+    );
+    let path = base.join("spool");
+    let spool = ConcurrentSpool::open(&path, limits.clone()).unwrap();
+    let mut claim = spool
+        .claim_export(CaptureIdentity {
+            capture_id: "capture".into(),
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+            source_id: candidate.source_id().into(),
+        })
+        .unwrap();
+    claim.require_relationship(proof.clone());
+    let mut transport = Reservation {
+        exact_request_record: Some(path.join("capture/record.json")),
+        before_reply: Some(Box::new(move || fs::remove_file(worker).unwrap())),
+        ..Default::default()
+    };
+    assert!(matches!(
+        claim.capture(
+            &candidate,
+            Some(&generation),
+            Default::default(),
+            &mut transport,
+            || Ok(())
+        ),
+        Err(Error::SourceChanged)
+    ));
+    assert_eq!(transport.requests.len(), 1);
+    assert_eq!(candidate.capture_version(&limits).unwrap(), generation);
+    let saved = claim.entry().unwrap().unwrap();
+    assert!(saved.manifest.is_none() && saved.upload_plan.is_none());
+    assert!(claim.is_empty_preparation(&saved).unwrap());
+    assert_eq!(saved.reservation_id.as_deref(), Some("reservation"));
+
+    let worker = children.join("agent-worker.jsonl");
+    fs::write(&worker, format!("{launch}\n")).unwrap();
+    // Supply the new generation so only the selected launch can reject it.
+    let companion = children.join("agent-child.meta.json");
+    fs::write(&companion, r#"{"toolUseId":"next"}"#).unwrap();
+    let generation = candidate.capture_version(&limits).unwrap();
+    let (_, corrected) = candidate.activity_with_proof(&limits).unwrap();
+    assert_eq!(corrected.relationship(), proof.relationship());
+    assert_ne!(corrected.digest(), proof.digest());
+    let measured = candidate
+        .measure_lookup(&limits, Some(&generation))
+        .unwrap();
+    assert_eq!(measured.relationship_proof().unwrap(), corrected);
+    assert!(matches!(
+        claim.capture(
+            &candidate,
+            Some(&generation),
+            Default::default(),
+            &mut transport,
+            || Ok(())
+        ),
+        Err(Error::SourceChanged)
+    ));
+    let saved = claim.entry().unwrap().unwrap();
+    assert!(claim.is_empty_preparation(&saved).unwrap());
+    fs::write(&companion, r#"{"toolUseId":"call"}"#).unwrap();
+    let generation = candidate.capture_version(&limits).unwrap();
+    let frozen = claim
+        .capture(
+            &candidate,
+            Some(&generation),
+            Default::default(),
+            &mut transport,
+            || Ok(()),
+        )
+        .unwrap();
+    assert!(frozen.manifest.is_some());
+    assert_eq!(transport.requests[0], transport.requests[1]);
+    assert_eq!(transport.requests[0], transport.requests[2]);
+    fs::remove_file(worker).unwrap();
+    let retry = claim
+        .capture(
+            &candidate,
+            Some(&generation),
+            Default::default(),
+            &mut transport,
+            || panic!("a frozen retry must not reserve"),
+        )
+        .unwrap();
+    assert_eq!(retry, frozen);
+    assert_eq!(transport.requests.len(), 3);
+}
+
+#[test]
 fn source_authority_refusal_keeps_the_reservation_without_spooling_content() {
     let mut fixture = Fixture::new(None);
     let record = fixture.record();

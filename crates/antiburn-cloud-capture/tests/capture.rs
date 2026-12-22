@@ -2255,6 +2255,94 @@ fn malformed_stream_chunk_layout_blocks_resume_without_releasing_bytes() {
 }
 
 #[test]
+fn claude_launch_section_binds_only_the_child_companion() {
+    let temp = temporary();
+    let project = temp.path().join("project");
+    let children = project.join("main/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let root = project.join("main.jsonl");
+    let companion = children.join("agent-child.meta.json");
+    let claim = br#"{"toolUseId":"call"}"#;
+    let row = serde_json::json!({"sessionId":"main","agentId":"child","type":"user","uuid":"u",
+        "timestamp":"2026-01-01T00:00:10Z","message":{"content":"work"}});
+    fs::write(children.join("agent-child.jsonl"), format!("{row}\n")).unwrap();
+    let limits = Limits::default();
+    let mut queue = spool(&temp);
+    let mut capture = |id: &str, state: Option<&str>| {
+        let source = reopen_claude(&project, "main", Some("child"), &limits).unwrap();
+        let (_, proof) = source.activity_with_proof(&limits).unwrap();
+        let manifest = queue
+            .capture(
+                identity(source.source_id(), id),
+                &source,
+                Default::default(),
+                &mut FakeTransport::default(),
+            )
+            .unwrap()
+            .manifest
+            .unwrap();
+        let bytes = expanded(&temp.path().join("spool").join(id), &manifest);
+        let meta = metadata(&bytes, &manifest);
+        assert_eq!(&meta.relationship, proof.relationship());
+        if let Some(state) = state {
+            assert_eq!(meta.relationship_proof().unwrap(), proof);
+            assert_eq!(manifest.streams.len(), 3);
+            assert_eq!(
+                serde_json::to_value(meta.sections).unwrap(),
+                serde_json::json!({
+                    "claude.launch_conflict": {
+                        "schema": "claude-launch-conflict-v1",
+                        "producer": {"name":"antiburn-cloud-capture","version":env!("CARGO_PKG_VERSION")},
+                        "observation": {"kind":"source_position","stream_id":"native-companion","expanded_offset":0},
+                        "evidence": [{"kind":"native_stream","stream_id":"native-companion","expanded_sha256":sha(claim)}],
+                        "data": {"state":state,"tool_use_id_sha256":sha(b"call")}
+                    }
+                })
+            );
+        } else {
+            assert!(meta.sections.is_empty());
+        }
+        proof
+    };
+    let layout = capture("layout", None);
+    assert_eq!(
+        layout.relationship(),
+        &Relationship::Child {
+            parent_source_id: "main".into(),
+            proof: "claude-subagents-layout-v1".into(),
+        }
+    );
+    fs::write(&companion, r#"{"isFork":false}"#).unwrap();
+    assert_eq!(capture("legacy", None), layout);
+    fs::write(&companion, r#"{"parentAgentId":"worker"}"#).unwrap();
+    let unverified = capture("parent-only", None);
+    assert_eq!(unverified.relationship(), &Relationship::Unknown);
+    assert_eq!(unverified.digest(), None);
+    fs::write(&companion, claim).unwrap();
+    let missing = capture("missing", None);
+    assert_eq!(missing.relationship(), &Relationship::Unknown);
+    fs::write(children.join("agent-sibling.jsonl"), "{}\n").unwrap();
+    let sibling = children.join("agent-sibling.meta.json");
+    fs::write(&sibling, r#"{"toolUseId":"call","extra":"private"}"#).unwrap();
+    let conflict = capture("conflict", Some("conflict"));
+    assert_eq!(conflict.relationship(), &Relationship::Unknown);
+    assert_ne!(conflict.digest(), missing.digest());
+    fs::remove_file(sibling).unwrap();
+    let mut launch = serde_json::json!({"sessionId":"main","type":"assistant",
+        "message":{"content":[{"type":"tool_use","name":"Task","id":"call"}]}});
+    fs::write(&root, format!("{launch}\n")).unwrap();
+    let unique = capture("unique", Some("unique"));
+    assert_eq!(unique.relationship(), layout.relationship());
+    assert_ne!(unique.digest(), layout.digest());
+    launch["agentId"] = "sibling".into();
+    fs::write(children.join("agent-sibling.jsonl"), format!("{launch}\n")).unwrap();
+    assert_eq!(capture("duplicate", None), missing);
+    fs::remove_file(root).unwrap();
+    let nested = capture("nested", Some("unique"));
+    assert_ne!(nested.digest(), unique.digest());
+}
+
+#[test]
 fn an_owned_companion_only_change_changes_the_source_fingerprint() {
     let temp = temporary();
     let project = temp.path().join("project");

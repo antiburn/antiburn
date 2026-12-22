@@ -73,8 +73,12 @@ impl ClaudeRetainedRoot {
         })
     }
 
-    pub(super) fn has_gap(&self) -> bool {
-        self.characterized && self.invalid
+    /// A user slot can establish continuity if human authorship was never
+    /// established. Once this root holds a proof, any break invalidates it.
+    pub(super) fn has_gap(&self, user_slot: &Self, session_id: &str) -> bool {
+        self.characterized
+            && self.invalid
+            && (self.session.is_some() || !user_slot.admits(session_id))
     }
 
     pub(super) fn check_replay(&mut self, record: &Value) {

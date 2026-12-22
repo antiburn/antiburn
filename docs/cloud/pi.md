@@ -1,8 +1,8 @@
 # Pi session capture
 
 The [capture library](capture.md) preserves one Pi session file, including
-every recorded branch. It checks the session ID in both the filename and
-the first record. The host finds the file, verifies access and full-session
+every recorded branch. It checks the session ID in the first record and
+in filenames that contain an ID. The host finds the file, verifies access and full-session
 consent, and schedules library calls on a bounded blocking worker.
 
 For a folder match, use the working directory in the session header. For
@@ -30,6 +30,68 @@ tool arguments grant no project permission. A missing or invalid CWD leaves the
 session ineligible for folder-selected capture. Apply `ProjectSelection::admit`
 to test the recorded CWD against approved folder trees.
 
+## Saved subagents
+
+Use `Candidate::reopen_pi_child(path, expected_id, &parent, limits)` with
+an independently discovered, unscoped Pi parent. Authorize both files for
+local reads in the same source scope first. For a nested child, pass its
+immediate launcher. Read `expected_id` from the child's own session header.
+Check for duplicate IDs within the source scope before selection. Apply
+folder consent to the child's own CWD. A parent approval grants no child access.
+
+The reader supports these `pi-subagents` 0.91.0 layouts without loading the
+extension. `stem` is the parent path without its final `.jsonl`.
+
+- Fresh: `<stem>/<run>/run-<index>/session.jsonl`.
+- Fork: `<stem>/forks/<run>/<timestamp>_<id>.jsonl`.
+
+Desktop discovery and saved queue locators support only the layouts under
+`stem`. For direct capture from a separately authorized directory in the
+same source scope, use
+`Candidate::reopen_configured_pi_child(path, expected_id, &parent, directory, limits)`.
+The paths relative to `directory` are `<run>/run-<index>/session.jsonl`
+and `<run>/forks/<run>/<timestamp>_<id>.jsonl`. Never use a recorded
+`parentSession`, `sessionFile` or tool argument to locate or open a file.
+
+Both files need a V3 header and unique entry IDs. The parent can have
+branches. Each result must match a call in the last assistant batch on
+its branch, with no intervening user message. Two results for the same
+subagent call are ambiguous even on separate branches. A wait call must
+descend from the launch result. A second launch for the same run or
+conflicting claims for a saved file make the delegation ambiguous.
+The child's `parentSession` must match the admitted parent file. An owned
+assistant `subagent` call must have a matching tool result for the run.
+The reader checks `details.results[].sessionFile` or a later matched
+`subagent_wait` result in `details.completions[].results[]`. The reader
+ignores launch and wait results marked `isError: true`. The saved file
+must match exactly. A wait can omit the index. Parallel results can each
+use index zero. Match the worker's `results[].runId` and `sessionFile`
+when the batch has a different run ID. A parallel wait must identify the
+launch batch and name the worker run listed at launch.
+
+A fresh child shares no entry IDs with its parent. A delegated fork must
+preserve the launch's ancestors in order, without sibling branches. The reader
+checks each copied entry's ID, type and ancestry even if Pi rewrote the
+content. The first owned entry follows the last copied entry. For a fresh
+child, the first owned entry starts the journal. All later entries must
+have new IDs and descend from the first owned entry. Activity includes
+all owned branches and excludes the copied prefix. The native stream
+keeps the prefix. Desktop discovery also checks that copied timestamps
+precede the child header and owned timestamps do not. This keeps copied
+usage out of the child's totals. An ordinary fork with `parentSession`
+has no proved activity or delegation. If a launch, file or boundary cannot
+be verified, defer child capture and retry after the evidence changes.
+The parent remains eligible for independent capture.
+
+Pi can repeat cumulative worker usage in a parent's wait results. Keep those
+observations in the native transcript. Count the worker's own requests only
+in its verified session. If that session is missing, its usage is unknown.
+Do not add the repeated totals to the parent or report zero worker usage.
+
+Each verification checks up to eight launch levels, 65,536 entries per
+file and 4,096 owned tool calls in the immediate parent. The two file scans
+share a 30-second deadline. Reopen after either file changes.
+
 ## Export and evidence limits
 
 Capture pins the file generation before reservation. After reservation, capture
@@ -50,13 +112,28 @@ Branch, message, and tool IDs do not prove independent worker IDs.
 `native_agent_id` and `source_agent_version` are null. The header's numeric
 `version` describes the session format, not a historical runtime.
 `version_observations` stays empty and both version completeness flags are
-false. `relationship` and `history_completeness` stay unknown.
+false. `history_completeness` stays unknown. `relationship` stays unknown
+unless the reader verifies a saved child. Then `kind` is `child`, `proof`
+is `pi-subagents-v1` and `parent_source_id` is the scoped `pi/<parent-id>`.
+The `pi.subagent` section uses schema `pi-subagents-v1`. Its data contains
+`launch_entry_id`, `result_entry_id`, `run_id`, `inherited_entries` and
+`session_file_sha256`. The digest is the lowercase hexadecimal SHA-256 of
+the exact UTF-8 `sessionFile` string in the matched result. It distinguishes
+parallel children without adding a path to the section.
+The source position points to the first owned entry in `transcript`.
+The evidence binds the full transcript digest.
+
+Appending an owned entry changes the evidence digest and metadata fingerprint.
+The delegation data can stay the same. Verify each digest against its own
+transcript. A reader that requires identical unknown sections across captures
+cannot merge these appends. Deploy a compatible reader before enabling Pi
+child uploads. An integrity receipt alone does not prove publication.
 
 The [synthetic capture fixture](../../crates/antiburn-cloud-capture/tests/fixtures/pi)
 uses the header and branch shape from the
 [pinned Pi V3 fixture contract](../../crates/antiburn-local/tests/fixtures/pi_characterization/README.md#core-retained-v3-contract).
-Capture uses only header identity and CWD. It does not validate the body or
-claim semantic support for all Pi versions or extensions.
+Ordinary capture uses only header identity and CWD. Only the child reader
+requires the delegation checks above.
 
 ## Recorded routing evidence
 

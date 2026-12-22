@@ -74,7 +74,7 @@ export function checksPresentation(
           ...burnChecks,
           headline: noEnabledChecks ? "No checks enabled" : "All checks are snoozed",
           accessibleDescription: noEnabledChecks
-            ? "No Burn Checks enabled."
+            ? "No burn checks enabled."
             : "All checks are snoozed.",
         }
       : burnChecks,
@@ -132,7 +132,11 @@ export function checksHeroPresentation(
   )
   const completePass = passed.length > 0
   return {
-    result: completePass ? "No issues in available results" : "No checks assessed",
+    result: completePass
+      ? "No issues in available results"
+      : presentation.burnChecks.lifecycle === "pending"
+        ? presentation.burnChecks.headline
+        : "No checks assessed",
     summary: completePass
       ? `${passed.length} ${pluralize(passed.length, "check", "checks")} passed`
       : null,

@@ -27,6 +27,7 @@ import {
   useSnoozedBurnChecks,
 } from "../../lib/snoozedBurnChecks"
 import {
+  isSessionHygieneReadFailure,
   sessionHygieneFor,
   sessionHygieneIdentities,
   useSessionHygieneResource,
@@ -156,7 +157,7 @@ export function MainActivityView({
     () => (readBadges ? sessionHygieneIdentities(entries ?? []) : []),
     [entries, readBadges],
   )
-  const localHygiene = useSessionHygieneResource(identities, readBadges)
+  const localHygiene = useSessionHygieneResource(identities, readBadges, "viewport")
   const sessionHygiene = sharedHygiene ?? localHygiene
   const snoozes = useSnoozedBurnChecks()
   const snoozedDetectors = useMemo(() => snoozedDetectorIds(snoozes.records), [snoozes.records])
@@ -192,18 +193,25 @@ export function MainActivityView({
   const agents = [...new Set([...state.availableAgents, ...Object.keys(counts.agents)])].sort(
     (left, right) => agentDisplayName(left).localeCompare(agentDisplayName(right)),
   )
-  const resultEvidenceStates =
-    filters.result === "all"
-      ? []
-      : sessionHygieneIdentities(
-          filterSessionEntries(eligibleEntries, hygieneBySession, {
-            ...filters,
-            result: "all",
-          }),
-        ).map((identity) => hygieneBySession.get(hygieneKey(identity))?.evidenceState)
-  const awaitingResultRead = resultEvidenceStates.includes(undefined)
-  const awaitingResultFilter =
-    awaitingResultRead || resultEvidenceStates.some(hasUnresolvedCheckEvidence)
+  const filterReadFailures: string[] = []
+  let awaitingResultRead = false
+  let awaitingResultFilter = false
+  if (filters.result !== "all") {
+    const candidates = filterSessionEntries(eligibleEntries, hygieneBySession, {
+      ...filters,
+      result: "all",
+    })
+    for (const entry of candidates) {
+      if (!entry.sessionId) continue
+      const key = hygieneKey(entry)
+      const payload = hygieneBySession.get(key)
+      const readFailed = isSessionHygieneReadFailure(payload)
+      if (readFailed) filterReadFailures.push(key)
+      if (!payload) awaitingResultRead = true
+      if (!payload || readFailed || hasUnresolvedCheckEvidence(payload.evidenceState))
+        awaitingResultFilter = true
+    }
+  }
   const ordered = useMemo(
     () => filteredEntries.filter((entry) => entry.sessionId),
     [filteredEntries],
@@ -602,6 +610,11 @@ export function MainActivityView({
         <div
           className="session-filter-collection flex min-h-0 min-w-0 flex-1 flex-col"
           ref={(node) => {
+            sessionHygiene.setFilterReadFailures?.(
+              node && active && state.active && visible && snoozes.status === "ready"
+                ? filterReadFailures
+                : [],
+            )
             if (
               !node ||
               !active ||
@@ -746,6 +759,7 @@ export function MainActivityView({
               liveUsage={state.liveUsage}
               sessionLimitAllocations={state.allocations}
               hygieneBySession={hygieneBySession}
+              setVisibleSessions={sessionHygiene.setVisibleSessions}
               snoozedDetectors={snoozedDetectors}
             />
           )}

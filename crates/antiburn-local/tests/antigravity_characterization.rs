@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use antiburn_local::analysis::{
-    CompositeSink, EvidenceCoverage, EvidenceSource, EvidenceValue, FenceScope, MemoryTurnRowStore,
-    RawSource, SessionEvidence, SessionEvidenceAccumulator, SessionInput,
+    CompositeSink, CoverageReason, EvidenceCoverage, EvidenceSource, EvidenceValue, FenceScope,
+    MemoryTurnRowStore, RawSource, SessionEvidence, SessionEvidenceAccumulator, SessionInput,
     SessionMetricsAccumulator, SourceFormat, SourceKind, ToolCategory, ToolClass, TurnRowSink,
     TurnRowStore, TurnSessionKey, query_turn_content, reader_for,
 };
 use antiburn_local::insights::{
-    CoverageCounts, DetectorCounts, DetectorId, EfficiencyReportAccumulator, ModelRegistry,
-    ModelReplacementEntry, ReportCatalogs, ReportContext, ReportWindow,
+    CoverageCounts, DetectorCounts, DetectorId, EfficiencyReport, EfficiencyReportAccumulator,
+    ModelRegistry, ModelReplacementEntry, ReportCatalogs, ReportContext, ReportWindow,
 };
 use rusqlite::{Connection, params};
 
@@ -76,6 +76,10 @@ fn evidence(input: &SessionInput) -> SessionEvidence {
 }
 
 fn old_model_report(evidence: SessionEvidence) -> DetectorCounts {
+    report(evidence).detectors[DetectorId::OldModelUsage.index()]
+}
+
+fn report(evidence: SessionEvidence) -> EfficiencyReport {
     let mut report = EfficiencyReportAccumulator::with_catalogs(ReportCatalogs {
         model_replacements: ModelRegistry {
             revision: 1,
@@ -93,20 +97,128 @@ fn old_model_report(evidence: SessionEvidence) -> DetectorCounts {
         ..ReportCatalogs::default()
     });
     report.observe_session(evidence);
-    report
-        .finish(ReportContext {
-            environment_key: "native".into(),
-            window: ReportWindow {
-                start_epoch: 0,
-                end_epoch: 2_000_000_000,
+    report.finish(ReportContext {
+        environment_key: "native".into(),
+        window: ReportWindow {
+            start_epoch: 0,
+            end_epoch: 2_000_000_000,
+        },
+        computed_at_epoch: 2_000_000_000,
+        parser_revision: 1,
+        analyzer_revision: 1,
+        evidence_schema_revision: 1,
+        coverage: CoverageCounts::default(),
+    })
+}
+
+fn assert_verdicts(evidence: SessionEvidence, depth: bool, old_model: bool) {
+    let caps = &evidence.capabilities;
+    assert!(!caps.reasoning_effort_tier);
+    assert!(!caps.fast_tier && !caps.service_tier);
+    assert!(!caps.subagent_relationships && !caps.subagent_models && !caps.thread_identity);
+    assert!(!caps.compaction_boundaries && caps.repeated_context_accounting.is_none());
+    let saved = serde_json::to_string(&evidence).unwrap();
+    assert!(!saved.contains("PRIVATE"));
+    let fresh = report(evidence);
+    assert_eq!(fresh, report(serde_json::from_str(&saved).unwrap()));
+    for (id, finding) in [
+        (DetectorId::SessionsOverDepth, depth),
+        (DetectorId::OldModelUsage, old_model),
+    ] {
+        let counts = fresh.detectors[id.index()];
+        assert_eq!(counts.eligible, 1, "{id:?}");
+        assert_eq!(counts.clean, 0, "{id:?}");
+        assert_eq!(counts.finding, u64::from(finding), "{id:?}");
+        assert_eq!(counts.unavailable, u64::from(!finding), "{id:?}");
+        assert!(!fresh.capability_gaps.contains_key(&id));
+    }
+    for id in [
+        DetectorId::ModelOverthinking,
+        DetectorId::OverpoweredSubagents,
+        DetectorId::OveruseOfFastMode,
+        DetectorId::CacheChurn,
+    ] {
+        assert_eq!(
+            fresh.detectors[id.index()],
+            DetectorCounts {
+                unavailable: 1,
+                ..Default::default()
             },
-            computed_at_epoch: 2_000_000_000,
-            parser_revision: 1,
-            analyzer_revision: 1,
-            evidence_schema_revision: 1,
-            coverage: CoverageCounts::default(),
+            "{id:?}"
+        );
+        assert_eq!(fresh.capability_gaps.get(&id), Some(&1));
+    }
+}
+
+#[test]
+fn brain_and_cascade_only_report_direct_findings() {
+    let quiet = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"model":"new-model","thinking":"PRIVATE","content":"PRIVATE","usage":{"input_tokens":10},"service_tier":"fast","reasoning_effort":"high","child_id":"child"}"#;
+    let unknown = r#"{"type":"FUTURE_RESPONSE","model":"old-model","created_at":1001,"content":"PRIVATE","usage":{"input_tokens":400001},"tool_calls":["deploy"]}"#;
+    for result in brain_and_cascade(&[quiet]) {
+        assert_verdicts(result, false, false);
+    }
+    for result in brain_and_cascade(&[quiet, unknown]) {
+        assert_eq!(result.diagnostics.records_unusable, 1);
+        assert!(!serde_json::to_string(&result).unwrap().contains("deploy"));
+        assert_verdicts(result, false, false);
+    }
+    let signal = r#"{"type":"PLANNER_RESPONSE","created_at":1002,"model":"old-model","usage":{"input_tokens":400001}}"#;
+    for result in brain_and_cascade(&[unknown, signal]) {
+        assert_verdicts(result, true, true);
+    }
+    let mut workspace = input(RawSource::Jsonl(signal.into()));
+    workspace.source_format = SourceFormat::AntigravityWorkspaceChatJson;
+    let reader = reader_for("antigravity");
+    assert!(reader.empty_resume_state().is_none());
+    assert!(!reader.capabilities(&workspace).model_identity);
+    assert!(reader.normalize(&workspace).is_err());
+}
+
+#[test]
+fn brain_model_changes_require_a_complete_setting_after_the_request() {
+    let setting = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to old-model.\n</USER_SETTINGS_CHANGE>";
+    let request = "<USER_REQUEST>PRIVATE</USER_REQUEST>";
+    let planner = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"usage":{"input_tokens":10}}"#;
+    let user = |content: String, truncated: bool| {
+        serde_json::json!({
+            "type":"USER_INPUT", "source":"USER_EXPLICIT", "created_at":999, "content":content,
+            "truncated_fields": if truncated {vec!["content"]} else {vec![]}
         })
-        .detectors[DetectorId::OldModelUsage.index()]
+        .to_string()
+    };
+    let valid = user(format!("{request}\n{setting}"), false);
+    for (content, truncated) in [
+        (format!("<USER_REQUEST>{setting}</USER_REQUEST>"), false),
+        (format!("<USER_REQUEST>PRIVATE\n{setting}"), false),
+        (
+            format!(
+                "{request}\n{}",
+                setting.trim_end_matches("</USER_SETTINGS_CHANGE>")
+            ),
+            false,
+        ),
+        (format!("{request}\n{setting}\n{setting}"), false),
+        (format!("{request}\n{setting}"), true),
+    ] {
+        let invalid = user(content, truncated);
+        let source = input(RawSource::Jsonl(format!("{valid}\n{invalid}\n{planner}")));
+        let session = reader_for("antigravity").normalize(&source).unwrap();
+        assert_eq!(session.events.last().unwrap().model, None);
+        assert_verdicts(evidence(&source), false, false);
+    }
+    let override_step = valid.replace("old-model", "new-model");
+    let source = input(RawSource::Jsonl(format!(
+        "{valid}\n{override_step}\n{planner}"
+    )));
+    let session = reader_for("antigravity").normalize(&source).unwrap();
+    assert_eq!(
+        session.events.last().unwrap().model.as_deref(),
+        Some("new-model")
+    );
+    assert_verdicts(evidence(&source), false, false);
+    let direct = r#"{"type":"PLANNER_RESPONSE","model":"new-model","created_at":1000,"usage":{"input_tokens":10}}"#;
+    let source = input(RawSource::Jsonl(format!("{valid}\n{direct}")));
+    assert_verdicts(evidence(&source), false, false);
 }
 
 #[test]
@@ -183,18 +295,7 @@ fn database(
         .execute("INSERT INTO steps VALUES (0, ?1)", params![step])
         .unwrap();
     if !missing_model {
-        let mut chat = vec![0x22, usage.len() as u8];
-        chat.extend_from_slice(&usage);
-        chat.extend_from_slice(&[0x9a, 1, 9]);
-        chat.extend_from_slice(b"old-model");
-        let mut generation = vec![0x0a, chat.len() as u8];
-        generation.extend(chat);
-        connection
-            .execute(
-                "INSERT INTO gen_metadata VALUES (0, ?1)",
-                params![generation],
-            )
-            .unwrap();
+        insert_generation(&connection, 0, &usage, "old-model");
     }
     if malformed {
         connection.execute_batch("INSERT INTO steps VALUES (1, X'80'); INSERT INTO steps VALUES (2, NULL); INSERT INTO gen_metadata VALUES (1, X'80');").unwrap();
@@ -202,6 +303,143 @@ fn database(
     let mut input = input(RawSource::Sqlite(path));
     input.source_format = SourceFormat::AntigravitySqlite;
     (directory, input)
+}
+
+fn insert_generation(connection: &Connection, idx: i64, usage: &[u8], model: &str) {
+    let mut chat = vec![0x22, usage.len() as u8];
+    chat.extend_from_slice(usage);
+    chat.extend_from_slice(&[0x9a, 1, model.len() as u8]);
+    chat.extend_from_slice(model.as_bytes());
+    let mut generation = vec![0x0a, chat.len() as u8];
+    generation.extend(chat);
+    connection
+        .execute(
+            "INSERT INTO gen_metadata VALUES (?1, ?2)",
+            params![idx, generation],
+        )
+        .unwrap();
+}
+
+#[test]
+fn conflicting_request_sizes_cannot_prove_a_depth_pass() {
+    let (_directory, source) = database(false, true, false, false);
+    let RawSource::Sqlite(path) = &source.source else {
+        unreachable!()
+    };
+    let usage = [0x10, 0x81, 0xb5, 0x18, 0x18, 2, 0x3a, 1, b'a'];
+    insert_generation(
+        &Connection::open(path).unwrap(),
+        0,
+        &usage,
+        "gemini-3.6-flash",
+    );
+    let mut row = evidence(&source);
+    row.provenance.source_acceptance = antiburn_local::analysis::SourceAcceptance::AcceptedFull;
+    assert!(matches!(row.coverage, EvidenceCoverage::Partial(_)));
+    assert_eq!(
+        report(row).detectors[DetectorId::SessionsOverDepth.index()].clean,
+        0
+    );
+}
+
+#[test]
+fn joined_sqlite_usage_supplies_context_and_model_with_or_without_a_companion() {
+    for companion in [false, true] {
+        let (directory, source) = database(companion, true, false, false);
+        let RawSource::Sqlite(path) = &source.source else {
+            unreachable!()
+        };
+        let usage = [0x10, 10, 0x18, 2, 0x3a, 1, b'a'];
+        insert_generation(
+            &Connection::open(path).unwrap(),
+            0,
+            &usage,
+            "gemini-3.6-flash",
+        );
+        if companion {
+            std::fs::write(
+                directory.path().join("brain/synthetic/.system_generated/logs/transcript.jsonl"),
+                "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":1000,\"content\":\"<USER_REQUEST>Read the files.</USER_REQUEST>\"}\n",
+            ).unwrap();
+        }
+        let first = evidence(&source);
+        assert!(first.capabilities.token_classes && first.capabilities.cache_write_tokens);
+        assert_eq!(report(first.clone()), report(evidence(&source)));
+        let mut accepted = first.clone();
+        accepted.provenance.source_acceptance =
+            antiburn_local::analysis::SourceAcceptance::AcceptedFull;
+        for detector in DetectorId::ALL {
+            assert_eq!(
+                antiburn_local::insights::clean_facts_complete(detector, &accepted),
+                matches!(
+                    detector,
+                    DetectorId::SessionsOverDepth | DetectorId::OldModelUsage
+                ),
+                "{detector:?}"
+            );
+        }
+        assert_eq!(
+            report(accepted.clone()).detectors[DetectorId::SessionsOverDepth.index()].clean,
+            1
+        );
+        accepted.coverage = EvidenceCoverage::Partial(CoverageReason::MalformedRecord);
+        assert_eq!(
+            report(accepted).detectors[DetectorId::SessionsOverDepth.index()].clean,
+            0
+        );
+        assert!(matches!(first.coverage, EvidenceCoverage::Complete));
+        assert!(
+            matches!(first.context, EvidenceValue::Complete(context) if context.max_request_context_tokens == 10)
+        );
+        assert!(
+            matches!(first.models, EvidenceValue::Complete(models) if models.by_model.contains_key("gemini-3.6-flash"))
+        );
+    }
+}
+
+#[test]
+fn sqlite_suppresses_conflicting_models_per_identity_in_either_order() {
+    for companion in [false, true] {
+        for joined in [false, true] {
+            for models in [["old-model", "new-model"], ["new-model", "old-model"]] {
+                let (_dir, source) = database(companion, true, false, false);
+                let RawSource::Sqlite(path) = &source.source else {
+                    unreachable!()
+                };
+                let connection = Connection::open(path).unwrap();
+                if !joined {
+                    connection.execute("DELETE FROM steps", []).unwrap();
+                }
+                let usage = [0x10, 10, 0x18, 2, 0x3a, 1, b'a'];
+                for (idx, model) in [models[0], models[1], models[0]].into_iter().enumerate() {
+                    insert_generation(&connection, idx as i64, &usage, model);
+                }
+                let normalized = reader_for("antigravity").normalize(&source).unwrap();
+                let events: Vec<_> = normalized
+                    .events
+                    .iter()
+                    .filter(|ev| ev.usage.input_tokens > 0)
+                    .collect();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].usage.input_tokens, 10);
+                assert_eq!(events[0].ts_ms.is_some(), joined);
+                assert_eq!(events[0].model, None);
+                let result = evidence(&source);
+                assert!(matches!(result.models, EvidenceValue::Partial { .. }));
+                assert_verdicts(result, false, false);
+
+                // A separate response has 400001 input tokens and a trusted model.
+                let large = [0x10, 0x81, 0xb5, 0x18, 0x18, 2, 0x3a, 1, b'b'];
+                let mut step = vec![0x0a, 3, 0x08, 0xe8, 7, 0x4a, large.len() as u8];
+                step.extend(large);
+                connection
+                    .execute("INSERT INTO steps VALUES (1, ?1)", params![step])
+                    .unwrap();
+                insert_generation(&connection, 3, &large, "old-model");
+                assert_verdicts(evidence(&source), true, true);
+            }
+        }
+    }
 }
 
 #[test]
@@ -255,6 +493,43 @@ fn companion_parse_gaps_do_not_hide_database_findings() {
 }
 
 #[test]
+fn clipped_companion_text_keeps_database_usage_and_marks_content_partial() {
+    let (directory, input) = database(true, false, false, false);
+    let path = directory
+        .path()
+        .join("brain/synthetic/.system_generated/logs/transcript.jsonl");
+    let clipped = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":1000,\"content\":\"PRIVATE\",\"truncated_fields\":[\"content\"]}\n";
+    let transcript = clipped.repeat(7);
+    std::fs::write(&path, &transcript).unwrap();
+    let parts = content_parts(&input);
+    assert_eq!(parts.len(), 7);
+    assert!(parts.iter().all(|part| part.truncated));
+    let result = evidence(&input);
+    assert_eq!(result.diagnostics.records_unusable, 0);
+    assert!(matches!(result.coverage, EvidenceCoverage::Complete));
+    assert!(matches!(result.context, EvidenceValue::Complete(_)));
+    assert!(matches!(result.models, EvidenceValue::Complete(_)));
+    assert_eq!(old_model_report(result).finding, 1);
+
+    std::fs::write(
+        &path,
+        clipped.replace("[\"content\"]", "[\"content\",\"tool_calls\"]"),
+    )
+    .unwrap();
+    let result = evidence(&input);
+    assert_eq!(result.diagnostics.records_unusable, 1);
+    assert_eq!(
+        result.coverage,
+        EvidenceCoverage::Partial(CoverageReason::Oversized)
+    );
+
+    std::fs::write(path, format!("{transcript}{{\"type\":\"FUTURE\"}}\n")).unwrap();
+    let result = evidence(&input);
+    assert_eq!(result.diagnostics.records_unusable, 1);
+    assert_verdicts(result, false, true);
+}
+
+#[test]
 fn sqlite_companion_retains_assistant_content_without_double_counting_usage() {
     let (directory, input) = database(true, false, false, false);
     let path = directory
@@ -276,6 +551,13 @@ fn sqlite_companion_retains_assistant_content_without_double_counting_usage() {
     assert_eq!(assistant_events.len(), 1);
     assert_eq!(assistant_events[0].usage.input_tokens, 10);
     assert_eq!(assistant_events[0].usage.output_tokens, 2);
+    let result = evidence(&input);
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("companion assistant content")
+    );
+    assert_verdicts(result, false, true);
 
     let store = MemoryTurnRowStore::new("antigravity", "synthetic");
     let mut rows = TurnRowSink::new(
@@ -398,6 +680,329 @@ fn depth_finding_survives_complete_and_incomplete_antigravity_evidence() {
         assert_eq!(counts.finding, 1);
         assert_eq!(counts.clean, 0);
         assert_eq!(counts.unavailable, 0, "incomplete={incomplete}");
+    }
+}
+
+#[test]
+fn missing_model_keeps_tool_calls_but_a_missing_name_blocks_absence_claims() {
+    let source =
+        include_str!("fixtures/antigravity_characterization/unclassified_resource_calls.jsonl");
+    let complete = evidence(&input(RawSource::Jsonl(source.to_owned())));
+    assert!(matches!(complete.tools, EvidenceValue::Complete(_)));
+    for name in ["null", "\"   \""] {
+        let damaged = source.replace("\"docs_search\"", name);
+        let partial = evidence(&input(RawSource::Jsonl(damaged)));
+        let EvidenceValue::Partial { observed, .. } = partial.tools else {
+            panic!("a missing name can hide use");
+        };
+        assert!(observed.by_name.contains_key("deploy"));
+    }
+}
+
+#[test]
+fn brain_inline_tool_names_distinguish_invalid_aliases_from_unnamed_results() {
+    for step in [
+        r#"{"type":"TOOL","toolName":"read_file"}"#,
+        r#"{"type":"TOOL","tool_name":"read_file"}"#,
+        r#"{"type":"TOOL","name":"read_file"}"#,
+        r#"{"type":"TOOL","toolCall":{"name":"read_file"}}"#,
+        r#"{"type":"TOOL","tool":{"name":"read_file"}}"#,
+        r#"{"type":"TOOL","action":{"name":"read_file"}}"#,
+    ] {
+        let valid = evidence(&input(RawSource::Jsonl(format!(
+            "{step}\n{{\"type\":\"VIEW_FILE\"}}"
+        ))));
+        let EvidenceValue::Complete(tools) = valid.tools else {
+            panic!("missing time alone must preserve {step}");
+        };
+        assert_eq!(tools.by_name["read_file"].calls, 1);
+
+        for invalid in ["null", "7", r#""""#, r#""   ""#] {
+            let damaged = step.replace("\"read_file\"", invalid);
+            let source = format!("{damaged}\n{{\"type\":\"TOOL\",\"name\":\"deploy\"}}");
+            let partial = evidence(&input(RawSource::Jsonl(source)));
+            let EvidenceValue::Partial {
+                observed,
+                reason: CoverageReason::MalformedRecord,
+            } = partial.tools
+            else {
+                panic!("{damaged} must prevent complete tool evidence");
+            };
+            assert_eq!(observed.by_name.len(), 1);
+            assert_eq!(observed.by_name["deploy"].calls, 1);
+        }
+    }
+}
+
+fn brain_and_cascade(steps: &[&str]) -> [SessionEvidence; 2] {
+    let brain = steps.join("\n");
+    let cascade = format!(
+        r#"{{"source":"antigravity_api","steps":{{"steps":[{}]}}}}"#,
+        steps.join(",")
+    );
+    [brain, cascade].map(|source| evidence(&input(RawSource::Jsonl(source))))
+}
+
+#[test]
+fn named_results_consume_only_their_call() {
+    let planner = r#"{"type":"PLANNER_RESPONSE","model":"test","created_at":1000,"tool_calls":[{"id":"a","name":"read_file"},{"id":"b","name":"shell"}]}"#;
+    for first in [
+        r#"{"type":"TOOL","toolName":"read_file","tool_call_id":"a"}"#,
+        r#"{"type":"TOOL","tool":{"name":"read_file"}}"#,
+    ] {
+        for sibling in [
+            r#"{"type":"TOOL","toolCallId":"b"}"#,
+            r#"{"type":"RUN_COMMAND"}"#,
+        ] {
+            for result in brain_and_cascade(&[planner, first, sibling]) {
+                assert_eq!(result.diagnostics.records_unusable, 0);
+                assert!(matches!(
+                    result.time_range,
+                    EvidenceValue::Partial {
+                        reason: CoverageReason::AttributionIncomplete,
+                        ..
+                    }
+                ));
+                let EvidenceValue::Complete(tools) = result.tools else {
+                    panic!("the sibling must still match after {first}");
+                };
+                assert_eq!(tools.by_name["read_file"].calls, 1);
+                assert_eq!(tools.by_name["shell"].calls, 1);
+            }
+            for result in brain_and_cascade(&[
+                planner,
+                first,
+                sibling,
+                r#"{"type":"TOOL","tool_call_id":"a"}"#,
+            ]) {
+                assert_eq!(result.diagnostics.records_unusable, 1);
+            }
+        }
+    }
+    for result in brain_and_cascade(&[
+        planner,
+        r#"{"type":"TOOL","name":"shell","tool_call_id":"a"}"#,
+        r#"{"type":"TOOL","tool_call_id":"b"}"#,
+    ]) {
+        assert_eq!(result.diagnostics.records_unusable, 1);
+    }
+}
+
+#[test]
+fn errors_and_unmapped_actions_do_not_require_or_consume_calls() {
+    let steps = [
+        r#"{"type":"PLANNER_RESPONSE","tool_calls":["grep_search","write_to_file"]}"#,
+        r#"{"type":"GREP_SEARCH"}"#,
+        r#"{"type":"WRITE_TO_FILE"}"#,
+        r#"{"type":"ERROR_MESSAGE","content":"boom"}"#,
+        r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"id":"one","name":"list_dir"}]}"#,
+        r#"{"type":"CODE_ACTION"}"#,
+        r#"{"type":"SEARCH_WEB"}"#,
+        r#"{"type":"LIST_DIRECTORY"}"#,
+        r#"{"type":"TOOL","tool_call_id":"one"}"#,
+    ];
+    for result in brain_and_cascade(&steps) {
+        assert_eq!(result.diagnostics.records_unusable, 0);
+        assert!(matches!(
+            result.models,
+            EvidenceValue::Partial {
+                reason: CoverageReason::AttributionIncomplete,
+                ..
+            }
+        ));
+        let EvidenceValue::Complete(tools) = result.tools else {
+            panic!("unmapped actions do not imply a missing call");
+        };
+        assert_eq!(tools.by_name.len(), 3);
+        for name in ["grep_search", "write_to_file", "list_dir"] {
+            assert_eq!(tools.by_name[name].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn cascade_attribution_gap_does_not_hide_an_oversized_header() {
+    let source = format!(
+        r#"{{"source":"antigravity_api","model":"{}","steps":[{{"type":"TOOL","name":"deploy"}}]}}"#,
+        "x".repeat(4097)
+    );
+    let result = evidence(&input(RawSource::Jsonl(source)));
+    assert_eq!(result.diagnostics.records_unusable, 0);
+    let EvidenceValue::Partial {
+        observed,
+        reason: CoverageReason::Oversized,
+    } = result.tools
+    else {
+        panic!("an oversized header must keep tool evidence partial");
+    };
+    assert_eq!(observed.by_name["deploy"].calls, 1);
+}
+
+#[test]
+fn both_readers_apply_the_same_inline_name_rules() {
+    for alias in [
+        "toolName",
+        "tool_name",
+        "name",
+        "toolCall",
+        "tool",
+        "action",
+    ] {
+        for value in [r#""read_file""#, "false", "null", r#"" ""#] {
+            let field = if matches!(alias, "toolCall" | "tool" | "action") {
+                format!(r#"{{"name":{value}}}"#)
+            } else {
+                value.to_owned()
+            };
+            let step = format!(r#"{{"type":"TOOL","{alias}":{field}}}"#);
+            let [brain, cascade] =
+                brain_and_cascade(&[&step, r#"{"type":"TOOL","name":"deploy"}"#]);
+            assert_eq!(brain.tools, cascade.tools, "{step}");
+            assert_eq!(
+                brain.diagnostics.records_unusable, cascade.diagnostics.records_unusable,
+                "{step}"
+            );
+            assert_eq!(
+                brain.diagnostics.records_unusable,
+                u64::from(value != r#""read_file""#),
+                "{step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tool_calls_take_priority_over_invalid_inline_names() {
+    for step in [
+        r#"{"type":"TOOL","created_at":1000,"toolName":"","tool_calls":[{"name":"deploy"}]}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool_calls":[{"name":"deploy"}],"tool":{"name":false}}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool_calls":["deploy"],"tool":false}"#,
+        r#"{"type":"TOOL","created_at":1000,"name":null,"action":{"name":"read_file"},"tool_calls":["deploy"]}"#,
+    ] {
+        for result in brain_and_cascade(&[step]) {
+            assert_eq!(result.diagnostics.records_unusable, 0);
+            let EvidenceValue::Complete(tools) = result.tools else {
+                panic!("unused aliases must not invalidate {step}");
+            };
+            assert_eq!(tools.by_name.len(), 1);
+            assert_eq!(tools.by_name["deploy"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn invalid_fallback_alias_keeps_a_usable_name_on_the_same_step() {
+    for step in [
+        r#"{"type":"TOOL","created_at":1000,"toolName":"","action":{"name":"read_file"}}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool":{"name":false},"name":"read_file"}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool_calls":false,"name":"read_file"}"#,
+    ] {
+        for result in brain_and_cascade(&[step]) {
+            assert_eq!(result.diagnostics.records_unusable, 1);
+            let EvidenceValue::Partial {
+                observed,
+                reason: CoverageReason::MalformedRecord,
+            } = result.tools
+            else {
+                panic!("invalid fallback must prevent complete tool evidence for {step}");
+            };
+            assert_eq!(observed.by_name["read_file"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn only_tool_accepts_a_string_in_place_of_a_named_object() {
+    for result in brain_and_cascade(&[r#"{"type":"TOOL","created_at":1000,"tool":"read_file"}"#]) {
+        let EvidenceValue::Complete(tools) = result.tools else {
+            panic!("a string tool names the call: {:?}", result.tools);
+        };
+        assert_eq!(tools.by_name["read_file"].calls, 1);
+    }
+    for step in [
+        r#"{"type":"TOOL","toolCall":"deploy"}"#,
+        r#"{"type":"TOOL","action":"deploy"}"#,
+    ] {
+        for result in brain_and_cascade(&[step, r#"{"type":"TOOL","name":"read_file"}"#]) {
+            assert_eq!(result.diagnostics.records_unusable, 1);
+            let EvidenceValue::Partial { observed, .. } = result.tools else {
+                panic!("a scalar container cannot name a call: {step}");
+            };
+            assert_eq!(observed.by_name.len(), 1);
+            assert_eq!(observed.by_name["read_file"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn unnamed_action_leaves_either_call_id_available_for_a_later_result() {
+    let planner = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"model":"test","tool_calls":[{"id":"a","name":"view_file"},{"id":"b","name":"view_file"}]}"#;
+    let unnamed = r#"{"type":"VIEW_FILE","created_at":2000}"#;
+    for id in ["a", "b"] {
+        let explicit = format!(r#"{{"type":"VIEW_FILE","created_at":3000,"tool_call_id":"{id}"}}"#);
+        for result in brain_and_cascade(&[planner, unnamed, &explicit]) {
+            let EvidenceValue::Complete(tools) = result.tools else {
+                panic!("the unnamed result can belong to the call other than {id}");
+            };
+            assert_eq!(tools.by_name["view_file"].calls, 2);
+        }
+        for result in brain_and_cascade(&[planner, unnamed, &explicit, unnamed]) {
+            assert_eq!(result.diagnostics.records_unusable, 1);
+            assert!(matches!(result.tools, EvidenceValue::Partial { .. }));
+        }
+    }
+}
+
+#[test]
+fn unnamed_results_require_an_unconsumed_earlier_call() {
+    let planner = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"model":"test","tool_calls":[{"id":"one","name":"view_file"}]}"#;
+    let result = r#"{"type":"VIEW_FILE","created_at":2000}"#;
+    let deploy = r#"{"type":"TOOL","name":"deploy"}"#;
+    for step in [
+        result,
+        r#"{"type":"TOOL","created_at":2000}"#,
+        r#"{"type":"TOOL","created_at":2000,"tool_call_id":"one"}"#,
+    ] {
+        for valid in brain_and_cascade(&[planner, step]) {
+            let EvidenceValue::Complete(tools) = valid.tools else {
+                panic!("an earlier planner call explains {step}");
+            };
+            assert_eq!(tools.by_name["view_file"].calls, 1);
+        }
+    }
+    for steps in [
+        &[r#"{"type":"TOOL"}"#, deploy][..],
+        &[planner, result, result, deploy],
+        &[planner, r#"{"type":"TOOL","toolCallId":"other"}"#, deploy],
+        &[planner, r#"{"type":"TOOL","tool_call_id":7}"#, deploy],
+        &[planner, r#"{"type":"RUN_COMMAND"}"#, deploy],
+        &[
+            planner,
+            r#"{"type":"USER_INPUT","content":"next"}"#,
+            result,
+            deploy,
+        ],
+    ] {
+        for partial in brain_and_cascade(steps) {
+            assert_eq!(partial.diagnostics.records_unusable, 1, "{steps:?}");
+            let EvidenceValue::Partial { observed, .. } = partial.tools else {
+                panic!("unmatched results must block absence claims for {steps:?}");
+            };
+            assert_eq!(observed.by_name["deploy"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn missing_call_name_does_not_shift_later_call_ids() {
+    let planner =
+        r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"id":"bad"},{"id":"good","name":"deploy"}]}"#;
+    for result in brain_and_cascade(&[planner, r#"{"type":"TOOL","tool_call_id":"good"}"#]) {
+        assert_eq!(result.diagnostics.records_unusable, 1);
+        let EvidenceValue::Partial { observed, .. } = result.tools else {
+            panic!("the nameless call must block complete evidence");
+        };
+        assert_eq!(observed.by_name["deploy"].calls, 1);
     }
 }
 

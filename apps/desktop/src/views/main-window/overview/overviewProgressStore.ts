@@ -38,14 +38,12 @@ interface AgentsStep {
 
 interface SessionsStep {
   done: boolean
-  /** Sessions read in the current window. */
+  /** Read work can include duplicates and excluded logs. */
   completed: number
   total: number
-  /** What the Sessions step shows: `completed`/`total` plus the background
-   *  history pass's own completed/total, once that pass has sessions of its
-   *  own to report. Equal to `completed`/`total` at every other time. */
-  displayCompleted: number
-  displayTotal: number
+  /** Null until the first admission update or index snapshot. */
+  retained: number | null
+  gate: ScanStatus["gate"]
   /** Protected folders the last pass declined to read. Shown in the Read
    *  step, wherever that step's content shows. */
   deferred: DeferredPermissionDir[]
@@ -117,25 +115,23 @@ export interface ProgressInputs {
 export interface LastPass {
   lastFound: AgentFoundCount[] | null
   lastRead: { completed: number; total: number } | null
+  gate: ScanStatus["gate"]
 }
 
-export const INITIAL_LAST_PASS: LastPass = { lastFound: null, lastRead: null }
+export const INITIAL_LAST_PASS: LastPass = { lastFound: null, lastRead: null, gate: null }
 
-// Saving counts contain admitted sessions; discovery counts include rejected candidates.
+/** Keep rows and exclusions from one index snapshot across routine scans. */
 export function advanceLastPass(previous: LastPass, status: ScanStatus | null): LastPass {
-  if (!status) return previous
-  let { lastFound, lastRead } = previous
   if (
-    status.phase === "saving" &&
-    status.foundByAgent.length > 0 &&
-    status.foundByAgent.every((row) => row.done)
-  ) {
-    lastFound = status.foundByAgent
-  }
-  if (!status.running && status.phase !== "idle" && status.phase !== "finding") {
-    lastRead = status.read
-  }
-  return { lastFound, lastRead }
+    !status ||
+    status.cancelled ||
+    status.error ||
+    (status.phase !== "saving" && status.phase !== "idle") ||
+    !status.foundByAgent.length ||
+    !status.foundByAgent.every((row) => row.done)
+  )
+    return previous
+  return { lastFound: status.foundByAgent, lastRead: status.read, gate: status.gate }
 }
 
 function toFixCategory(category: CheckRow): FixCategory {
@@ -181,7 +177,15 @@ export function deriveOverviewProgress(
   inputs: ProgressInputs,
   lastPass: LastPass,
 ): OverviewProgress {
-  const agentsRows = lastPass.lastFound ?? inputs.scanStatus?.foundByAgent ?? []
+  const scan = inputs.scanStatus
+  const live =
+    scan &&
+    !scan.cancelled &&
+    !scan.error &&
+    (scan.running || scan.phase === "saving" || scan.phase === "idle")
+      ? scan
+      : null
+  const agentsRows = lastPass.lastFound ?? live?.foundByAgent ?? []
   const agents: AgentsStep = {
     done: agentsRows.length > 0 && agentsRows.every((row) => row.done),
     rows: agentsRows.map((row) => ({ ...row, label: agentDisplayName(row.agent) })),
@@ -189,13 +193,15 @@ export function deriveOverviewProgress(
   const sessionsSource = lastPass.lastRead ??
     inputs.scanStatus?.read ?? { completed: 0, total: 0 }
   const history = deriveHistory(inputs.scanStatus?.history)
-  const historyToCount =
-    history && (history.state === "reading" || history.state === "done") ? history : null
+  const gate = lastPass.lastFound ? lastPass.gate : (live?.gate ?? null)
+  const indexed =
+    agents.done &&
+    (lastPass.lastFound !== null || live?.phase === "saving" || live?.phase === "idle")
   const sessions: SessionsStep = {
-    done: lastPass.lastRead != null,
+    done: indexed,
     ...sessionsSource,
-    displayCompleted: sessionsSource.completed + (historyToCount?.completed ?? 0),
-    displayTotal: sessionsSource.total + (historyToCount?.total ?? 0),
+    retained: gate || indexed ? agentsRows.reduce((sum, row) => sum + row.sessions, 0) : null,
+    gate,
     deferred: inputs.deferred,
   }
   const checks: ChecksStep = {

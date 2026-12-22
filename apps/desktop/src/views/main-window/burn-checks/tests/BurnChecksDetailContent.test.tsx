@@ -210,7 +210,7 @@ describe("BurnChecksView detail content", { timeout: 15_000 }, () => {
     expect(screen.getByRole("button", { name: /Review model/ })).toBeVisible()
   })
 
-  it("renders every shared per-check metric in the main Burn Checks view", async () => {
+  it("renders every shared per-check metric in the main burn checks view", async () => {
     const estimates: Array<[BurnCheckDetectorId, number, string]> = [
       ["sessionsOverDepth", 800, "8%"],
       ["modelOverthinking", 350, "3%"],

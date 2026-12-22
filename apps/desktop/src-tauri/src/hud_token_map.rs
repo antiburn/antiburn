@@ -264,22 +264,21 @@ async fn parse_samples(
         source_format: analysis::source_format(kind, source),
         fork_parent_session_id: None,
     };
-    let mut subagent_paths = Explorers::DISK
+    let subagent_paths = Explorers::DISK
         .list_subagents_in_environment(&kind, session_id, wsl_distro)
         .await;
-    subagent_paths.sort();
-    let subagent_inputs: Vec<SessionInput> = subagent_paths
+    let (children, roster) = analysis::identify_subagents(kind, source, subagent_paths).await?;
+    let subagent_inputs: Vec<SessionInput> = children
         .into_iter()
-        .filter_map(|path| {
-            let subagent_id = Explorers::DISK.subagent_id(&kind, &path)?;
+        .map(|(subagent_id, path)| {
             let source_format = analysis::source_format(kind, &SessionSource::File(path.clone()));
-            Some(SessionInput {
+            SessionInput {
                 agent: label.clone(),
                 session_id: subagent_id,
                 source: RawSource::File(path),
                 source_format,
                 fork_parent_session_id: None,
-            })
+            }
         })
         .collect();
 
@@ -302,6 +301,9 @@ async fn parse_samples(
     })
     .await
     .ok()??;
+    if !roster.unchanged().await {
+        return None;
+    }
 
     Some((
         fingerprint.clone(),

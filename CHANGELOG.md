@@ -11,6 +11,48 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
+### Added
+
+- You can now find saved Pi and Cursor CLI subagent sessions in Desktop.
+  When you sync an approved folder, Antiburn links each subagent to the
+  session that started it when it can verify the connection.
+
+### Changed
+
+- Desktop uses less CPU when checking your session history for changes.
+- During a scan, Desktop distinguishes sessions it keeps from files it skips.
+- Sync reuses connections when checking Team access. Settings shows how many
+  sessions have uploaded, how many are left and how much data remains.
+- Recent activity now reflects work that Claude Code subagents do after
+  the main session goes quiet.
+
+### Fixed
+
+- Sync now checks beyond the first 512 session stores. If Desktop cannot
+  verify access to a store, it shows that the check is incomplete.
+- Burn checks show the last result while a session changes. They now
+  recognize Codex reasoning updates and more OpenCode tool calls.
+- Desktop shows titles for Claude Code commands and Antigravity requests
+  that previously showed only a session ID.
+- Fixed activity dates for large Claude Code sessions. Antigravity tool
+  results now keep other pending calls separate.
+- Fixed a bug that could cause Desktop to miss edits after an interrupted
+  session scan.
+- If an upload gets stuck, **Sync now** can retry checking its status or
+  canceling it. Your sync settings stay the same.
+- If you sign in to Antiburn Cloud, you should be asked to sign in again
+  less often. When your computer sleeps or your internet drops, Desktop
+  now reconnects on its own. If you switch to an older version while it
+  is still reconnecting, you can't sign in there. Return to this version
+  and let it reconnect first.
+
+### Removed
+
+- On macOS, Desktop no longer checks free disk space, shows it in the menu
+  bar, or sends low disk space warnings. Desktop still reports failed saves.
+
 ## [0.14.0] - 2026-12-15
 
 Desktop now keeps saved sessions and analysis locally for **30 days after

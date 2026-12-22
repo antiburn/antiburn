@@ -31,6 +31,9 @@ fn file_backed_store() -> (tempfile::TempDir, Store) {
     (directory, store)
 }
 
+#[path = "tests/reader_routing_integration_tests.rs"]
+mod reader_routing_integration_tests;
+
 /// One bound session with a priced turn, a five-hour quota period and
 /// observation, and a learned factor point: enough for every routed
 /// command's body to return a non-empty answer.

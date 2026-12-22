@@ -81,11 +81,15 @@ pub(super) struct SavedObservation {
     source_id: String,
     locator: SourceLocator,
     source_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relationship_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_claim_sequence: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     verified_no_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<TitleSelection>,
-    evidence: SourceEvidence,
+    pub(super) evidence: SourceEvidence,
     capture_folders: Vec<PathBuf>,
     #[serde(default)]
     recorded_cwds: Option<Vec<PathBuf>>,
@@ -104,6 +108,18 @@ struct TitleSelection {
     available: bool,
 }
 
+/// Keep the provider activity unchanged for first-read and export checks.
+/// Only the selection and exact receipt keys depend on the proved edge.
+pub(super) fn selection_activity<'a>(
+    activity: &'a str,
+    relationship: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match relationship {
+        Some(digest) => format!("{activity}:relationship-v1:{digest}").into(),
+        None => activity.into(),
+    }
+}
+
 impl SavedObservation {
     pub(super) fn activity_key(&self) -> Result<String> {
         let activity = self
@@ -111,12 +127,15 @@ impl SavedObservation {
             .activity
             .as_ref()
             .ok_or(PolicyError::InvalidActivity)?;
+        let key = selection_activity(&activity.id, self.relationship_digest.as_deref());
+        if let Some(sequence) = self.claude_claim_sequence {
+            return Ok(format!("{key}:claude-claim-v1:{sequence}"));
+        }
         Ok(match &self.title {
-            Some(title) if title.available => format!(
-                "{}:title-v1:{}:{}",
-                activity.id, title.sequence, title.fingerprint
-            ),
-            _ => activity.id.clone(),
+            Some(title) if title.available => {
+                format!("{}:title-v1:{}:{}", key, title.sequence, title.fingerprint)
+            }
+            _ => key.into_owned(),
         })
     }
 
@@ -124,7 +143,7 @@ impl SavedObservation {
         let activity = self.evidence.activity.as_ref()?;
         super::lookup::digest(
             &self.locator,
-            &activity.id,
+            &selection_activity(&activity.id, self.relationship_digest.as_deref()),
             activity.unix_millis,
             self.title
                 .as_ref()
@@ -221,6 +240,10 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
          ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_source_inventory (
              owner TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, coverage TEXT NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_inventory_finished (
+             owner TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
+             PRIMARY KEY(owner, root)
          ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_source_observations (
              owner TEXT NOT NULL, source_id TEXT NOT NULL, observation BLOB NOT NULL,
@@ -463,6 +486,7 @@ impl Queue {
                 let mut read: SavedObservation = serde_json::from_slice(&previous)?;
                 read.evidence.read_at_ms = current.evidence.read_at_ms;
                 if read.policy_revision != Some(revision)
+                    || read.relationship_digest != current.fence.relationship_digest
                     || read.source_id != current.source_id
                     || serde_json::to_vec(&read.locator)? != serde_json::to_vec(&current.locator)?
                     || read.evidence != current.evidence
@@ -636,6 +660,28 @@ impl Queue {
         .await
     }
 
+    /// Resume a round by exact store identity. Directory offsets do not survive
+    /// a restart or a change in listing order. Always list the roots again.
+    pub async fn finished_inventory_roots(
+        &self,
+        owner: &PolicyOwner,
+        revision: i64,
+    ) -> Result<BTreeSet<String>> {
+        let owner = owner.clone();
+        self.read(move |tx| {
+            require_revision(tx, &owner, revision)?;
+            let mut select = tx.prepare_cached(
+                "SELECT root FROM sync_inventory_finished WHERE owner = ?1 AND revision = ?2",
+            )?;
+            Ok(select
+                .query_map(params![serde_json::to_string(&owner)?, revision], |row| {
+                    row.get(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     /// Report whether the host has enumerated all readable roots for this
     /// revision. Per-root pages still have to prove their own coverage.
     pub async fn set_inventory_coverage(
@@ -647,6 +693,10 @@ impl Queue {
         let owner = owner.clone();
         self.write(move |tx| {
             require_revision(tx, &owner, revision)?;
+            if !coverage.discovering {
+                tx.execute("DELETE FROM sync_inventory_finished WHERE owner = ?1",
+                    [serde_json::to_string(&owner)?])?;
+            }
             tx.execute(
                 "INSERT INTO sync_source_inventory (owner, revision, coverage) VALUES (?1, ?2, ?3)
                  ON CONFLICT (owner) DO UPDATE SET revision = excluded.revision, coverage = excluded.coverage",
@@ -768,7 +818,11 @@ impl Queue {
         self.publish_change();
         read.observed?;
         if !activity.is_some_and(|activity| {
-            activity.id == delivery.activity_and_title().0
+            let key = delivery.activity_and_title().0;
+            (activity.id == key
+                || key
+                    .rsplit_once(":relationship-v1:")
+                    .is_some_and(|(id, digest)| id == activity.id && valid_fingerprint(digest)))
                 && activity.unix_millis == delivery.activity_at_ms
                 && activity.verified_at(read.read_at_ms)
         }) {
@@ -827,14 +881,12 @@ pub(super) fn require_revision(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
     revision: i64,
-) -> Result<PolicySnapshot> {
-    let policy = PolicyStore::load(tx, owner)?;
-    if policy.revision != revision {
-        return Err(PolicyError::StaleRevision {
-            current: policy.revision,
-        });
+) -> Result<()> {
+    let current = PolicyStore::revision(tx, owner)?;
+    if current != revision {
+        return Err(PolicyError::StaleRevision { current });
     }
-    Ok(policy)
+    Ok(())
 }
 
 fn load_cursor(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<SourceCursor> {
@@ -868,7 +920,7 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
         return Err(PolicyError::InvalidRecord);
     }
     match require_revision(tx, &page.owner, page.revision) {
-        Ok(_) => (),
+        Ok(()) => (),
         Err(error @ PolicyError::StaleRevision { .. }) => return discard_page(tx, page, error),
         Err(error) => return Err(error),
     };
@@ -906,6 +958,27 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
             sequence,
             observation,
         )?;
+        // A sibling can dispute a launch and later release it without changing
+        // this child's activity. An earlier accepted delivery cannot restore it.
+        if read.locator.format == CaptureSourceKind::ClaudeJsonl
+            && read.locator.native_agent_id.is_some()
+            && read.relationship_digest.is_some()
+        {
+            let previous: Option<(Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT json_extract(CAST(observation AS TEXT), '$.relationship_digest'),
+                            json_extract(CAST(observation AS TEXT), '$.claude_claim_sequence')
+                     FROM sync_source_observations WHERE owner = ?1 AND source_id = ?2",
+                    params![owner, read.source_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            read.claude_claim_sequence = match previous {
+                Some((digest, prior)) if digest == read.relationship_digest => prior,
+                Some(_) => Some(sequence),
+                None => None,
+            };
+        }
         if antiburn_cloud_capture::title::supports(read.locator.format) {
             let previous: Option<String> = tx
                 .query_row(
@@ -964,17 +1037,18 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
             ],
         )?;
         if changed == 1 {
-            // Sessions still needs the accepted copy. Routing must check again
-            // even if the title returns to its earlier value.
-            if read
-                .title
-                .as_ref()
-                .is_some_and(|title| title.available && title.sequence == sequence)
+            // Keep the accepted copy for Sessions. A changed title or edge
+            // needs a fresh lookup before routing can use the receipt again.
+            if read.relationship_digest.is_some()
+                || read
+                    .title
+                    .as_ref()
+                    .is_some_and(|title| title.available && title.sequence == sequence)
             {
                 tx.execute(
                     "UPDATE sync_lookup_receipts SET routing_stale = 1
                      WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND source_id = ?4
-                       AND activity_sha256 IS NOT ?5",
+                       AND routing_stale = 0 AND activity_sha256 IS NOT ?5",
                     params![
                         page.owner.issuer,
                         page.owner.resource,
@@ -1035,9 +1109,8 @@ fn resume_page(
         return Ok(PageTurn::Finished(None));
     };
     let mut work: PendingPage = serde_json::from_str(&work)?;
-    let policy = PolicyStore::load(tx, owner)?;
     let cursor = load_cursor(tx, owner_key, root)?;
-    if policy.revision != work.revision {
+    if PolicyStore::revision(tx, owner)? != work.revision {
         // Uncommitted sightings cannot mark a source present in the next
         // page at this cursor. Reevaluation can still use the saved facts.
         tx.execute(
@@ -1048,8 +1121,12 @@ fn resume_page(
         delete_pending_page(tx, owner_key, root)?;
         return Ok(PageTurn::Finished(None));
     }
+    let policy = (work.next_source < work.sources.len())
+        .then(|| PolicyStore::load_for_scope(tx, owner, root))
+        .transpose()?;
     let mut remaining = WORKSPACES_PER_TRANSACTION;
     while remaining > 0
+        && let Some(policy) = &policy
         && let Some(source) = work.sources.get(work.next_source)
     {
         let encoded: Vec<u8> = tx.query_row(
@@ -1062,7 +1139,7 @@ fn resume_page(
         let turn = route_observation(
             tx,
             owner_key,
-            &policy,
+            policy,
             &read,
             &mut work.routing,
             &mut remaining,
@@ -1105,6 +1182,19 @@ fn resume_page(
             complete
         ],
     )?;
+    if !work.coverage.discovering
+        && !work
+            .coverage
+            .gaps
+            .contains(&CoverageGap::StorageUnavailable)
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_inventory_finished(owner, root, revision)
+             SELECT owner, ?2, revision FROM sync_source_inventory
+             WHERE owner = ?1 AND revision = ?3 AND json_extract(coverage, '$.discovering')",
+            params![owner_key, root, work.revision],
+        )?;
+    }
     delete_pending_page(tx, owner_key, root)?;
     Ok(PageTurn::Finished(Some(SourcePageResult {
         cursor: SourceCursor {
@@ -1202,12 +1292,15 @@ pub(super) fn validate_observation(
         sequence,
         available: true,
     });
+    let relationship_digest = fence.relationship_digest.clone();
     Ok((
         fence,
         SavedObservation {
             source_id,
             locator,
             source_version,
+            relationship_digest,
+            claude_claim_sequence: None,
             verified_no_work,
             title,
             evidence,
@@ -1293,7 +1386,7 @@ fn accepted_activity_version(
                 workspace.owner.account_id,
                 workspace.id,
                 read.source_id,
-                activity.id,
+                read.activity_key()?,
                 activity.unix_millis,
                 super::CHECKOUT_SCAN_VERSION,
                 workspace.membership_generation,
@@ -1628,7 +1721,12 @@ fn prepare_delivery(
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
     if read.title.as_ref().is_some_and(|title| !title.available)
-        && has_started_title_delivery(tx, &workspace, &read.source_id, &activity.id)?
+        && has_started_title_delivery(
+            tx,
+            &workspace,
+            &read.source_id,
+            &selection_activity(&activity.id, read.relationship_digest.as_deref()),
+        )?
     {
         return Ok(None);
     }
@@ -1984,7 +2082,14 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
     let Some((owner, revision, after_source, routing)) = work else {
         return Ok(false);
     };
-    let policy = require_revision(tx, &serde_json::from_str(&owner)?, revision)?;
+    let policy_owner = serde_json::from_str(&owner)?;
+    let mut policy = PolicyStore::load_choices(tx, &policy_owner)?;
+    if policy.revision != revision {
+        return Err(PolicyError::StaleRevision {
+            current: policy.revision,
+        });
+    }
+    let mut grants = std::collections::BTreeMap::new();
     let mut statement = tx.prepare(
         "SELECT source_id, observation, seen_sequence FROM sync_source_observations o
          WHERE owner = ?1 AND source_id >= ?2 AND (source_id > ?2 OR ?4)
@@ -2018,7 +2123,14 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
         if read_bytes > MAX_BATCH_BYTES {
             break;
         }
-        let read = serde_json::from_slice(&bytes)?;
+        let read: SavedObservation = serde_json::from_slice(&bytes)?;
+        let scope = &read.evidence.source_scope;
+        let scoped = match grants.entry(scope.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                PolicyStore::grants_for_scope(tx, &policy_owner, revision, scope)?,
+            ),
+        };
         let source = row.get::<_, String>(0)?;
         let sequence = row.get::<_, i64>(2)?;
         let mut position = RoutingPosition::default();
@@ -2030,7 +2142,10 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
             position.incomplete = saved_position.incomplete;
             position.workspace_access = saved_position.workspace_access;
         }
+        // Keep the choices for this transaction and expose only this store's grants.
+        policy.approvals = std::mem::take(scoped);
         let turn = route_observation(tx, &owner, &policy, &read, &mut position, &mut remaining)?;
+        *scoped = std::mem::take(&mut policy.approvals);
         last = Some(source);
         if !turn.complete {
             next_routing = Some(serde_json::to_string(&(sequence, position))?);
@@ -2067,8 +2182,7 @@ fn reevaluating_source(tx: &Transaction<'_>, owner: &str) -> Result<Option<Strin
 
 /// Read durable coverage and report whether saved work still needs routing.
 pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Coverage, bool)> {
-    let policy = PolicyStore::load(tx, owner)?;
-    if policy.approvals.is_empty() {
+    if !PolicyStore::has_approvals(tx, owner)? {
         return Ok((
             Coverage {
                 discovering: false,
@@ -2077,11 +2191,12 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Cov
             false,
         ));
     }
+    let revision = PolicyStore::revision(tx, owner)?;
     let owner_key = serde_json::to_string(owner)?;
     let inventory: Option<String> = tx
         .query_row(
             "SELECT coverage FROM sync_source_inventory WHERE owner = ?1 AND revision = ?2",
-            params![owner_key, policy.revision],
+            params![owner_key, revision],
             |row| row.get(0),
         )
         .optional()?;
@@ -2105,31 +2220,37 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Cov
         "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1 AND revision = ?2)
              OR EXISTS (SELECT 1 FROM sync_pending_source_pages
                         WHERE owner = ?1 AND json_extract(work, '$.revision') = ?2)",
-        params![owner_key, policy.revision],
+        params![owner_key, revision],
         |row| row.get::<_, bool>(0),
     )?;
     result.discovering |= routing_pending;
-    let scopes = policy
-        .approvals
-        .iter()
-        .map(|approval| &approval.source_scope)
-        .collect::<std::collections::BTreeSet<_>>();
-    for scope in scopes {
-        let cursor = load_cursor(tx, &owner_key, scope)?;
-        result.discovering |= cursor.coverage.discovering;
-        result.gaps.extend(cursor.coverage.gaps);
-        let mut statement = tx.prepare_cached(
-            "SELECT DISTINCT gap FROM sync_source_observations
-             WHERE owner = ?1 AND source_scope = ?2 AND gap IS NOT NULL
-               AND seen_sequence >= coalesce((
-                   SELECT complete_start FROM sync_source_cursors WHERE owner = ?1 AND root = ?2
-               ), 0)",
-        )?;
-        let mut rows = statement.query(params![owner_key, scope])?;
-        while let Some(row) = rows.next()? {
-            let gap: String = row.get(0)?;
-            result.gaps.insert(serde_json::from_str(&gap)?);
-        }
+    // A missing cursor means the store still needs its first page.
+    let mut cursors = tx.prepare_cached(
+        "SELECT DISTINCT c.coverage
+         FROM (SELECT DISTINCT scope FROM cloud_policy_approval WHERE owner = ?1) a
+         LEFT JOIN sync_source_cursors c ON c.owner = ?1 AND c.root = a.scope",
+    )?;
+    let mut rows = cursors.query([&owner_key])?;
+    while let Some(row) = rows.next()? {
+        let saved: Option<String> = row.get(0)?;
+        let cursor: Coverage = saved
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default();
+        result.discovering |= cursor.discovering;
+        result.gaps.extend(cursor.gaps);
+    }
+    let mut gaps = tx.prepare_cached(
+        "SELECT DISTINCT o.gap FROM sync_source_observations o
+         LEFT JOIN sync_source_cursors c ON c.owner = o.owner AND c.root = o.source_scope
+         WHERE o.owner = ?1 AND o.gap IS NOT NULL AND o.seen_sequence >= coalesce(c.complete_start, 0)
+           AND EXISTS (SELECT 1 FROM cloud_policy_approval a
+                       WHERE a.owner = o.owner AND a.scope = o.source_scope)",
+    )?;
+    let mut rows = gaps.query([&owner_key])?;
+    while let Some(row) = rows.next()? {
+        let gap: String = row.get(0)?;
+        result.gaps.insert(serde_json::from_str(&gap)?);
     }
     Ok((
         PolicyStore::merge_recorded_coverage(tx, owner, result)?,

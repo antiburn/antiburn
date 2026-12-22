@@ -219,18 +219,28 @@ fn save_parser_receipt(fixture: &FileFixture, parser_revision: i64) {
 }
 
 #[test]
-fn parser_65_receipt_keeps_saved_pending_work_current_before_the_first_parser_68_page() {
+fn parser_65_receipt_keeps_saved_pending_work_current_before_the_first_parser_70_page() {
     prior_parser_receipt_keeps_saved_pending_work_current(65);
 }
 
 #[test]
-fn parser_66_receipt_keeps_saved_pending_work_current_before_the_first_parser_68_page() {
+fn parser_66_receipt_keeps_saved_pending_work_current_before_the_first_parser_70_page() {
     prior_parser_receipt_keeps_saved_pending_work_current(66);
 }
 
 #[test]
-fn parser_67_receipt_keeps_saved_pending_work_current_before_the_first_parser_68_page() {
+fn parser_67_receipt_keeps_saved_pending_work_current_before_the_first_parser_70_page() {
     prior_parser_receipt_keeps_saved_pending_work_current(67);
+}
+
+#[test]
+fn parser_68_receipt_keeps_saved_pending_work_current_before_the_first_parser_70_page() {
+    prior_parser_receipt_keeps_saved_pending_work_current(68);
+}
+
+#[test]
+fn parser_69_receipt_keeps_saved_pending_work_current_before_the_first_parser_70_page() {
+    prior_parser_receipt_keeps_saved_pending_work_current(69);
 }
 
 fn prior_parser_receipt_keeps_saved_pending_work_current(parser_revision: i64) {
@@ -305,18 +315,28 @@ fn prior_parser_receipt_keeps_saved_pending_work_current(parser_revision: i64) {
 }
 
 #[test]
-fn parser_65_receipt_accepts_a_saved_paid_answer_before_the_first_parser_68_page() {
+fn parser_65_receipt_accepts_a_saved_paid_answer_before_the_first_parser_70_page() {
     prior_parser_receipt_accepts_a_saved_paid_answer(65);
 }
 
 #[test]
-fn parser_66_receipt_accepts_a_saved_paid_answer_before_the_first_parser_68_page() {
+fn parser_66_receipt_accepts_a_saved_paid_answer_before_the_first_parser_70_page() {
     prior_parser_receipt_accepts_a_saved_paid_answer(66);
 }
 
 #[test]
-fn parser_67_receipt_accepts_a_saved_paid_answer_before_the_first_parser_68_page() {
+fn parser_67_receipt_accepts_a_saved_paid_answer_before_the_first_parser_70_page() {
     prior_parser_receipt_accepts_a_saved_paid_answer(67);
+}
+
+#[test]
+fn parser_68_receipt_accepts_a_saved_paid_answer_before_the_first_parser_70_page() {
+    prior_parser_receipt_accepts_a_saved_paid_answer(68);
+}
+
+#[test]
+fn parser_69_receipt_accepts_a_saved_paid_answer_before_the_first_parser_70_page() {
+    prior_parser_receipt_accepts_a_saved_paid_answer(69);
 }
 
 fn prior_parser_receipt_accepts_a_saved_paid_answer(parser_revision: i64) {

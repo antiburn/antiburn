@@ -2,6 +2,66 @@
 
 use super::*;
 
+/// Track changes to the owner's keyed outcomes without walking all sessions on each tick.
+#[derive(Default)]
+pub(super) struct AdmittedCounts(BTreeMap<String, usize>);
+
+impl AdmittedCounts {
+    pub(super) fn set(&mut self, key: &SessionKey, previous: bool, accepted: bool) {
+        if previous != accepted {
+            let count = self.0.entry(key.agent.clone()).or_default();
+            if accepted {
+                *count += 1;
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn publish(&self, status: &mut ScanStatus, gate: &GateCounts) {
+        for row in &mut status.found_by_agent {
+            row.sessions = self.0.get(&row.agent).copied().unwrap_or_default();
+        }
+        status.sessions = status.found_by_agent.iter().map(|row| row.sessions).sum();
+        status.gate = Some(read_gate_counts(gate, status.sessions));
+    }
+}
+
+/// The selected-source view counts aliases once and includes earlier committed slices.
+pub(super) fn indexed_totals(
+    store: &Store,
+    cutoff: i64,
+) -> anyhow::Result<Vec<(String, i64, Option<i64>)>> {
+    let connection = store.lock();
+    let mut statement = connection.prepare(
+        "SELECT agent, COUNT(*), MAX(updated_at_epoch) FROM current_session
+         WHERE COALESCE(updated_at_epoch, 0) >= ?1 GROUP BY agent",
+    )?;
+    let rows = statement.query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Recover the counts after restart, even if the last scan stopped before bookkeeping.
+pub(crate) fn restore_indexed_counts(status: &mut ScanStatus, store: &Store) -> anyhow::Result<()> {
+    if status.phase == ScanPhase::Idle && !status.running {
+        let totals = indexed_totals(store, current_window_cutoff(unix_now()))?;
+        if totals.is_empty() {
+            return Ok(());
+        }
+        status.found_by_agent = AgentKind::ALL
+            .iter()
+            .map(|agent| AgentFoundCount {
+                agent: agent.slug().to_owned(),
+                sessions: 0,
+                done: false,
+            })
+            .collect();
+        apply_admitted_agent_counts(&mut status.found_by_agent, &totals);
+        status.sessions = status.found_by_agent.iter().map(|row| row.sessions).sum();
+    }
+    Ok(())
+}
+
 /// The current-session view counts a session only once even when the live
 /// probe, header, and message pages all return it. Partial slices update the
 /// progress row but never replace a completed scan's saved total.
@@ -16,20 +76,38 @@ pub(super) async fn save_totals(
 ) -> anyhow::Result<usize> {
     let controller = app.state::<ScanController>();
     let records = &described.records;
-    if controller.cancelled() || matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
+    if incremental.io.cancelled()
+        || described.superseded_project_deferrals.is_some()
+        || matches!(trigger, ScanTrigger::SourceRefresh { .. })
+    {
         return Ok(records.len());
     }
-    let mut totals = per_agent_totals(records);
-    if result.is_some() {
-        totals.retain(|(agent, ..)| agent != AgentKind::OpenCode.slug());
-    }
+    let indexed = if full {
+        Some(
+            incremental
+                .store_operation("scan_indexed_totals", move |store| {
+                    indexed_totals(&store, current_window_cutoff(now))
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
+    let mut totals = completed_totals(records, indexed.as_deref(), result);
     let mut progress = None;
     if let Some(OpenCodeResult::History(history, _)) = result {
-        let (count, cursor) = incremental
-            .store_operation("opencode_scan_total", move |store| {
-                opencode_schedule::current_total(&store, current_window_cutoff(now))
-            })
-            .await?;
+        let (count, cursor) = if let Some(indexed) = &indexed {
+            indexed
+                .iter()
+                .find(|row| row.0 == AgentKind::OpenCode.slug())
+                .map_or((0, None), |row| (row.1, row.2))
+        } else {
+            incremental
+                .store_operation("opencode_scan_total", move |store| {
+                    opencode_schedule::current_total(&store, current_window_cutoff(now))
+                })
+                .await?
+        };
         if history.range_complete() {
             totals.push((AgentKind::OpenCode.slug().to_owned(), count, cursor));
         }
@@ -42,18 +120,22 @@ pub(super) async fn save_totals(
                 store.record_scan_totals(&totals, || io.cancelled())
             })
             .await;
-        if storage_health::checked(app, StorageOperation::ScanResults, saved)? {
-            storage_health::note_ok(app, StorageOperation::ScanResults);
+        if !storage_health::checked(app, StorageOperation::ScanResults, saved)? {
+            return Ok(records.len());
         }
+        storage_health::note_ok(app, StorageOperation::ScanResults);
     }
-    if !full && (progress.is_none() || !controller.opencode_schedule().full_pending) {
+    if incremental.io.cancelled()
+        || (!full && (progress.is_none() || !controller.opencode_schedule().full_pending))
+    {
         return Ok(records.len());
     }
     let status = controller.update(|status| {
         status.phase = ScanPhase::Saving;
-        if full {
-            status.gate = Some(read_gate_counts(&described.gate, records.len()));
-            apply_admitted_agent_counts(&mut status.found_by_agent, records);
+        if let Some(indexed) = &indexed {
+            apply_admitted_agent_counts(&mut status.found_by_agent, indexed);
+            status.sessions = status.found_by_agent.iter().map(|row| row.sessions).sum();
+            status.gate = Some(read_gate_counts(&described.gate, status.sessions));
         }
         if let Some((count, complete)) = progress {
             apply_history_count(status, count, complete);
@@ -61,6 +143,34 @@ pub(super) async fn save_totals(
     });
     let _ = app.emit(EVENT_PROGRESS, status.clone());
     Ok(status.gate.map_or(records.len(), |gate| gate.kept))
+}
+
+/// Only a full scan can infer zero from an absent index row. The history
+/// scheduler saves OpenCode separately when its last slice finishes.
+pub(super) fn completed_totals(
+    records: &[SessionRecord],
+    indexed: Option<&[(String, i64, Option<i64>)]>,
+    result: Option<&OpenCodeResult>,
+) -> Vec<(String, i64, Option<i64>)> {
+    let mut totals = per_agent_totals(records);
+    if let Some(indexed) = indexed {
+        for agent in AgentKind::ALL {
+            let slug = agent.slug();
+            let count = indexed
+                .iter()
+                .find(|row| row.0 == slug)
+                .map_or(0, |row| row.1);
+            if let Some(row) = totals.iter_mut().find(|row| row.0 == slug) {
+                row.1 = count;
+            } else {
+                totals.push((slug.to_owned(), count, None));
+            }
+        }
+    }
+    if result.is_some() {
+        totals.retain(|(agent, ..)| agent != AgentKind::OpenCode.slug());
+    }
+    totals
 }
 
 /// Replace the previous slice's count instead of adding overlapping pages.
@@ -121,12 +231,11 @@ pub(super) fn scan_report(scope: &PassScope, outcome: Option<u64>) -> Option<Opt
     matches!(scope, PassScope::Full).then_some(outcome)
 }
 
-/// Replace candidate counts with admitted sessions after the read gate.
+/// Replace live counts with the current index, including agents with no remaining rows.
 pub(super) fn apply_admitted_agent_counts(
     found_by_agent: &mut [AgentFoundCount],
-    records: &[SessionRecord],
+    totals: &[(String, i64, Option<i64>)],
 ) {
-    let totals = per_agent_totals(records);
     let admitted: BTreeMap<&str, usize> = totals
         .iter()
         .map(|(agent, seen, _cursor)| (agent.as_str(), *seen as usize))

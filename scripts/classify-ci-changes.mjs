@@ -185,6 +185,7 @@ const CROSS_WORKSPACE_INPUTS = {
   "fixtures/pricing/mixed-model.json": ["antiburn-local"],
   "fixtures/pricing/rates.json": ["antiburn-local"],
   "plugins/antiburn-live/hooks/catalog.ts": ["antiburn-local"],
+  "scripts/desktop-family-replay.sh": ["antiburn"],
 };
 
 /**

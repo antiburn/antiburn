@@ -222,11 +222,17 @@ describe("sessionHygieneChecks", () => {
     }
   })
 
-  it("starts every badge as not assessed while evidence is pending", () => {
-    const checks = sessionHygieneChecks(INITIAL_SESSION_HYGIENE)
-    expect(checks).toHaveLength(6)
-    expect(checks.every((check) => check.status === "notAssessed")).toBe(true)
-    expect(sessionHygieneStateLabel(INITIAL_SESSION_HYGIENE.evidenceState)).toBe("Computing")
+  it("has no placeholder verdicts before the first read", () => {
+    expect(sessionHygieneChecks(INITIAL_SESSION_HYGIENE)).toEqual([])
+  })
+
+  it("distinguishes missing facts from read failures", () => {
+    expect(notAssessedReasonLabel("unsupportedEffort")).toContain("reasoning effort")
+    expect(notAssessedReasonLabel("unknownModelRoute")).toContain("provider route")
+    expect(notAssessedReasonLabel("unallocatedUsage")).toContain("linked to a request")
+    expect(notAssessedReasonLabel("missingToolEvidence")).toContain("subagent call")
+    expect(notAssessedReasonLabel("incompleteTail")).toContain("last session record")
+    expect(notAssessedReasonLabel("readFailed")).toContain("could not read")
   })
 
   it("names the signal-missing reason without claiming a clean result", () => {
@@ -236,8 +242,9 @@ describe("sessionHygieneChecks", () => {
   })
 
   it("names every non-ready state and leaves ready evidence unlabeled", () => {
-    expect(sessionHygieneStateLabel("processing")).toBe("Computing")
-    expect(sessionHygieneStateLabel("stale")).toBeNull()
+    expect(sessionHygieneStateLabel("pending")).toBe("Waiting")
+    expect(sessionHygieneStateLabel("processing")).toBe("Running")
+    expect(sessionHygieneStateLabel("stale")).toBe("Out of date")
     expect(sessionHygieneStateLabel("activelyGrowing")).toBe("Still writing")
     expect(sessionHygieneStateLabel("unsupported")).toBe("Unsupported")
     expect(sessionHygieneStateLabel("failed")).toBe("Unavailable")

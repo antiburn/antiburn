@@ -138,7 +138,9 @@ export const ACTIVE_CONNECTION_UNCONFIRMED =
 
 export function providerErrorMessage(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : error
-  return typeof message === "string" && safeErrors.has(message) ? message : fallback
+  return typeof message === "string" && safeErrors.has(message)
+    ? message.replace("Burn Checks", "burn checks")
+    : fallback
 }
 
 export function pendingOperationMessage(

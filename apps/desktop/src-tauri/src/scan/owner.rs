@@ -315,6 +315,28 @@ pub(super) async fn refresh_titles(
                     return;
                 }
             };
+            if agent == AgentKind::Codex {
+                for page in guards.chunks(256) {
+                    let mut titles = codex_titles::for_rollouts(
+                        page.iter()
+                            .filter_map(|guard| Some((&guard.key, guard.file_path()?))),
+                    )
+                    .await;
+                    for guard in page {
+                        let Some(title) = titles.remove(&guard.key) else {
+                            continue;
+                        };
+                        if title_sender
+                            .send(TitleInput::Prepared(Box::new(guard.clone()), title))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
             let guards = guards
                 .into_iter()
                 .filter(|guard| guard.key.provider_session_id() == guard.key.session_id)
@@ -727,6 +749,7 @@ async fn prepare_scanned_candidate(
         .await?;
         return Ok((
             Some(DescriptionLog {
+                pi_children: None,
                 log,
                 key,
                 read: None,
@@ -829,10 +852,10 @@ async fn run_with_titles(
     let mut probe_agents = HashMap::new();
     let mut dirty_agents = BTreeSet::new();
     let mut inbox = ProbeInbox::new();
-    let mut last_burst = None;
     let mut overflow = false;
     let mut completed = 0;
     let mut found = 0;
+    let mut admitted = progress::AdmittedCounts::default();
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_probe = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1044,7 +1067,7 @@ async fn run_with_titles(
                 // A timer probe has no watcher burst to replay. Finish its bounded
                 // work instead of scheduling another full scan on every long pass.
                 if app.is_some()
-                    && controller.is_some_and(|owner| owner.peek_burst().is_none())
+                    && controller.is_some_and(|owner| !owner.has_pending_burst())
                     && (!probes.is_empty() || !inbox.is_empty() || !queue.is_empty())
                 {
                     draining_poll = true;
@@ -1058,6 +1081,7 @@ async fn run_with_titles(
                 let Some(result) = result else { continue; };
                 let id = match &result { Ok((id, _)) => *id, Err(error) => error.id() };
                 let captured = fingerprint_keys.remove(&id).expect("each hash has an owner");
+                let changed_key = captured.key.clone();
                 match result {
                     Ok((_, (log, pending, fingerprint))) => {
                         let mut completed = false;
@@ -1150,6 +1174,9 @@ async fn run_with_titles(
                         writer.fail(anyhow::anyhow!("Source fingerprint task failed: {error}"));
                     },
                 }
+                if let Some(app) = app {
+                    crate::insights_worker::announce_hygiene(app, &changed_key);
+                }
             }
             title = titles.recv(), if !titles.is_closed() || !titles.is_empty() => {
                 match title {
@@ -1164,7 +1191,13 @@ async fn run_with_titles(
                         };
                         let Some(mut record) = records.into_iter().next() else { continue; };
                         let previous = record.clone();
-                        let changed = title.is_some_and(|title| AgentKind::from_slug(&record.key.agent).is_some_and(|agent| apply_indexed_title(&mut record, &agent, title)));
+                        let changed = match (AgentKind::from_slug(&record.key.agent), title) {
+                            (Some(agent), Some(title)) => apply_indexed_title(&mut record, &agent, title),
+                            (Some(AgentKind::Codex), None) if guard.file_path() == Some(std::path::Path::new(&record.source_label)) => {
+                                codex_titles::restore_transcript_title(&mut record).await
+                            }
+                            _ => false,
+                        };
                         if !changed {
                             writer.outcomes.insert(record.key.clone(), AttemptOutcome::Accepted(Box::new(record), false));
                             continue;
@@ -1181,7 +1214,7 @@ async fn run_with_titles(
                         match writer.io.checked(StorageOperation::SessionIndex, updated) {
                             Ok(true) => {
                                 writer.io.note_written(StorageOperation::SessionIndex);
-                                let previous_map = HashMap::from([(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous)]);
+                                let previous_map = HashMap::from([(previous.key.clone(), previous)]);
                                 for (session, facets) in row_change_facets(std::slice::from_ref(&record), std::slice::from_ref(&record.key), &previous_map) {
                                     writer.io.report(session_lifecycle::Observation::RowChanged { session, facets, at: writer.io.now() }).await;
                                 }
@@ -1207,18 +1240,9 @@ async fn run_with_titles(
                     Some(mut batch) => {
                         batch.candidates.retain(|log| !admitted_pages.covers(log));
                         found += batch.candidates.len();
-                        if let Some(app) = app {
+                        if let Some(app) = app.filter(|_| policy.progress) {
                             let status = app.state::<ScanController>().update(|status| {
-                                status.sessions = found;
-                                if policy.progress
-                                    && let Some(entry) = status
-                                        .found_by_agent
-                                        .iter_mut()
-                                        .find(|entry| entry.agent == batch.agent.slug())
-                                {
-                                    entry.sessions += batch.candidates.len();
-                                    entry.done |= batch.complete;
-                                }
+                                status.read.total = found.max(completed);
                             });
                             let _ = app.emit(EVENT_PROGRESS, status);
                         }
@@ -1389,7 +1413,7 @@ async fn run_with_titles(
                         }
                         debug_assert_eq!(identity(&prepared.log), owner.key);
                         if let Some(previous) = prepared.previous {
-                            writer.previous_records.insert(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous);
+                            writer.previous_records.insert(previous.key.clone(), previous);
                         }
                         let (outcome, deferral) = match prepared.outcome {
                             PreparationOutcome::ProjectDeferred { record, changed, path, access } => {
@@ -1408,6 +1432,7 @@ async fn run_with_titles(
                             PreparationOutcome::Rejected(key) | PreparationOutcome::ExcludedRepository(key, _) => Some(key),
                             _ => None,
                         };
+                        let was_admitted = policy.progress && matches!(writer.outcomes.get(&key), Some(AttemptOutcome::Accepted(..)));
                         if parsed_key.is_some_and(|parsed| parsed != &key) {
                             writer.fail(anyhow::anyhow!("Session identity changed during preparation"));
                         } else {
@@ -1463,7 +1488,11 @@ async fn run_with_titles(
                         if !finite_keys.contains(&key) {
                             writer.outcomes.remove(&key);
                             if !owners.values().any(|owner| owner.session_key.as_ref() == Some(&key)) { selected.remove(&key); }
-                            writer.previous_records.retain(|_, record| record.key != key);
+                            writer.previous_records.remove(&key);
+                        }
+                        if policy.progress {
+                            let accepted = matches!(writer.outcomes.get(&key), Some(AttemptOutcome::Accepted(..)));
+                            admitted.set(&key, was_admitted, accepted);
                         }
                     }
                     Ok((_, PreparedTask::Identity(Ok(None), _))) => {}
@@ -1476,16 +1505,13 @@ async fn run_with_titles(
             _ = poll.tick() => {
                 if let Some(app) = app {
                     if !draining_poll && scheduled_scanning_allowed(app) {
-                        let burst = app.state::<ScanController>().peek_burst();
-                        let signature = burst.as_ref().map(|burst| (burst.events, burst.paths.clone()));
                         let now = tokio::time::Instant::now();
                         if dirty_agents.contains(&AgentKind::OpenCode) && !probing.contains(&AgentKind::OpenCode)
                             && app.state::<ScanController>().opencode_schedule().admit_hint(now) {
                             dirty_agents.remove(&AgentKind::OpenCode);
                             spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), &inbox);
                         }
-                        if signature != last_burst && hints.is_empty() {
-                            last_burst = signature;
+                        if hints.is_empty() && let Some(burst) = app.state::<ScanController>().take_live_hints() {
                             spawn_live_hints(&mut hints, app.clone(), burst, inbox.other_sender.clone());
                         }
                         if now >= next_probe {
@@ -1500,6 +1526,7 @@ async fn run_with_titles(
                         let status = app.state::<ScanController>().update(|status| {
                             status.phase = ScanPhase::Reading;
                             status.read = ReadProgress { completed, total: found.max(completed) };
+                            admitted.publish(status, &gate);
                         });
                         let _ = app.emit(EVENT_PROGRESS, status);
                         last_progress = Instant::now();
@@ -1513,7 +1540,7 @@ async fn run_with_titles(
     if let Some(controller) = controller {
         let needs_reconciliation = overflow
             || (!queue.is_empty() || !probes.is_empty() || !hints.is_empty() || !inbox.is_empty())
-                && controller.peek_burst().is_none();
+                && !controller.has_pending_burst();
         if writer.storage_busy() && !writer.io.cancelled() {
             // A later scan can see already-saved sessions as unchanged.
             // Keep the repository refresh that those writes still need.
@@ -1640,15 +1667,12 @@ async fn run_with_titles(
 fn spawn_live_hints(
     hints: &mut JoinSet<anyhow::Result<BTreeSet<AgentKind>>>,
     app: AppHandle,
-    burst: Option<watch::WatchBurst>,
+    burst: watch::WatchBurst,
     sender: mpsc::Sender<DiscoveryBatch>,
 ) {
     hints.spawn(async move {
         let store = app.state::<Store>();
         let home = home_dir().unwrap_or_default();
-        let Some(burst) = burst else {
-            return Ok(BTreeSet::new());
-        };
         let work = scoped::classify_store_burst(&store, home.clone(), burst.paths.clone()).await?;
         report_touched(
             &app,
@@ -1710,7 +1734,7 @@ fn spawn_live_hints(
     });
 }
 
-fn project_access_snapshot(
+pub(crate) fn project_access_snapshot(
     store: &Store,
     policy: &RepositoryPolicySnapshot,
 ) -> ProjectAccessSnapshot {

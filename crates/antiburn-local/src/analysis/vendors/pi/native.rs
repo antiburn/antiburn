@@ -283,6 +283,7 @@ impl PiNativeState {
 pub(super) fn supports_publication_entry(value: &Value) -> bool {
     match value["type"].as_str() {
         Some("model_change" | "thinking_level_change" | "message") => true,
+        Some("usage") => reviewed_usage(value),
         Some("session_info" | "label") => super::is_inert_shape(value),
         Some("custom" | "custom_message") => {
             complete(value)
@@ -336,6 +337,21 @@ pub(super) fn supports_publication_entry(value: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Only these Pi accounting entries can separate a call from its result.
+pub(super) fn reviewed_usage(value: &Value) -> bool {
+    value["type"] == "usage"
+        && matches!(value["kind"].as_str(), Some("cache_warm" | "subagent"))
+        && value.get("timestamp").and_then(super::parse_ts).is_some()
+        && identity(value, "model").is_some()
+        && identity(value, "provider").is_some()
+        && value.get("note").is_none_or(Value::is_string)
+        && reviewed_entry_fields(value, &["kind", "model", "provider", "usage", "note"])
+        && reviewed_compaction_usage(&value["usage"])
+        && ["input", "output", "cacheRead", "cacheWrite"]
+            .iter()
+            .all(|key| value["usage"][key].is_u64())
 }
 
 fn reviewed_entry_fields(value: &Value, allowed: &[&str]) -> bool {

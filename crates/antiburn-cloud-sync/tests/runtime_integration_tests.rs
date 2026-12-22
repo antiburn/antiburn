@@ -188,6 +188,7 @@ fn locator(
     scope: &str,
 ) -> SourceLocator {
     SourceLocator {
+        pi_parent_ids: Vec::new(),
         format,
         location,
         native_session_id: native_id.into(),
@@ -1300,8 +1301,11 @@ async fn frozen_codex_child_reads_receipt_while_source_admission_is_unavailable(
             Some(|_, _, _| panic!("a denied route must not read the live state DB")),
         )),
     );
-    let transport =
-        HttpTransportFactory::new(server.service.clone(), Arc::new(StatusOnlyAuthority)).unwrap();
+    let transport = HttpTransportFactory::new(
+        server.service.clone(),
+        Arc::new(StatusOnlyAuthority::default()),
+    )
+    .unwrap();
     let runtime = Runtime::open(
         queue.clone(),
         tree.spool(),
@@ -1327,11 +1331,82 @@ async fn frozen_codex_child_reads_receipt_while_source_admission_is_unavailable(
     assert!(state.cancellations.is_empty());
 }
 
-struct StatusOnlyAuthority;
+#[tokio::test]
+async fn frozen_files_require_access_before_any_request_except_receipt_recovery() {
+    use CaptureSourceKind::*;
+    for (format, id, session) in [
+        (ClaudeJsonl, "claude-child", "synthetic-main-session"),
+        (
+            CursorCliAgentJsonl,
+            "cursor-cli",
+            fixtures::CURSOR_CLI_SESSION_ID,
+        ),
+        (CursorIdeComposer, "cursor-ide", "synthetic-ide-composer"),
+    ] {
+        let server = Loopback::start().await;
+        server.state.lock().unwrap().hold_integrity = true;
+        let tree = Tree::new();
+        let mut source = locator(format, tree.materialize(id, format), session, id);
+        if format == ClaudeJsonl {
+            source.native_agent_id = Some("synthetic-worker".into());
+        }
+        let delivery = tree.delivery(&server.service, id, 1, source);
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery.clone()]).await.unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        until_checked(&server, async || {
+            server.state.lock().unwrap().finalizations.len() == 1
+        })
+        .await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let puts = server.state.lock().unwrap().put_order.clone();
+        assert_eq!(
+            queue.status(id).await.unwrap().unwrap().state,
+            DeliveryState::Frozen
+        );
+        server.accept_integrity(id);
+        let transport = HttpTransportFactory::new(
+            server.service.clone(),
+            Arc::new(StatusOnlyAuthority::default()),
+        )
+        .unwrap();
+        let runtime = Runtime::open(
+            queue.clone(),
+            tree.spool(),
+            Limits::default(),
+            providers(),
+            transport,
+        )
+        .await
+        .unwrap();
+        let (stop, worker) = start(runtime);
+        until_checked(&server, async || released(&queue, id).await).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let status = queue.status(id).await.unwrap().unwrap();
+        assert_eq!(status.state, DeliveryState::Accepted);
+        assert_eq!(status.receipt.unwrap().status.identity, delivery.identity);
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.put_order, puts);
+        assert_eq!(state.finalizations, [id]);
+        assert_eq!(state.manifests, 1);
+        assert!(state.cancellations.is_empty());
+    }
+}
+
+#[derive(Default)]
+struct StatusOnlyAuthority {
+    denied: AtomicBool,
+}
 
 #[async_trait]
 impl Authority for StatusOnlyAuthority {
     fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        self.denied.store(true, Ordering::Release);
         Err(TransportError::Unauthorized)
     }
 
@@ -1340,6 +1415,7 @@ impl Authority for StatusOnlyAuthority {
         _: &Delivery,
         operation: Operation,
     ) -> Result<RequestAuthorization, TransportError> {
+        assert!(self.denied.load(Ordering::Acquire));
         assert_eq!(operation, Operation::Status);
         Ok(RequestAuthorization::new(
             "synthetic-access".into(),
@@ -1529,6 +1605,7 @@ async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id(
     {
         let mut state = server.state.lock().unwrap();
         state.refuse_first_part_grant = true;
+        state.attempt = Some(upload_recovery::ATTEMPT);
         state.pending_first_finalization = true;
     }
     let queue = Queue::open(tree.db_path()).await.unwrap();
@@ -1544,6 +1621,7 @@ async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id(
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(state.renewals, 1);
     assert_eq!(state.finalizations, ["retry-transfer", "retry-transfer"]);
+    assert_eq!(state.probes_before_grant, [1, 2, 3]);
     assert_eq!(state.put_order, ["retry-transfer", "retry-transfer"]);
 }
 
@@ -1789,6 +1867,7 @@ async fn an_expired_part_lease_loses_byte_credit_but_keeps_finalization_evidence
 async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     let tree = Tree::new();
     let server = Loopback::start().await;
+    server.state.lock().unwrap().attempt = Some(upload_recovery::ATTEMPT);
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let newest = server.stall_first_put("newest");
     let second = server.stall_first_put("second");
@@ -2955,10 +3034,11 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         #[cfg(windows)]
         check_store_identities(&locator, &candidate);
         let source_id = candidate.source_id().to_owned();
+        let (activity, relationship) = candidate.activity_with_proof(&limits).unwrap();
         let ActivityEvidence::Verified {
             latest_unix_millis,
             fingerprint,
-        } = candidate.activity_evidence(&limits).unwrap()
+        } = activity
         else {
             panic!(
                 "expected owned activity for {} in {}",
@@ -2967,45 +3047,47 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         };
         assert!((APPROVED_AT..=READ_AT).contains(&latest_unix_millis));
         let source_scope = locator.source_scope_id.clone();
-        scopes
-            .entry(source_scope.clone())
-            .or_default()
-            .push(SourceObservation {
-                verified_no_work: false,
-                fence: queue
-                    .begin_observation(&owner, &source_id)
-                    .await
+        let mut observation = SourceObservation {
+            verified_no_work: false,
+            fence: queue
+                .begin_observation(&owner, &source_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            source_id,
+            locator,
+            source_version: candidate.capture_version(&limits).unwrap(),
+            title_fingerprint: None,
+            evidence: SourceEvidence {
+                source_scope,
+                read_at_ms: READ_AT,
+                activity: Some(Activity {
+                    id: fingerprint,
+                    unix_millis: latest_unix_millis,
+                    first_read_at_ms: READ_AT,
+                }),
+                routes: vec![RouteEvidence::OwnedCwd(FolderEvidence {
+                    folders: vec![folder.into()],
+                    checkout_origin: None,
+                })],
+                routes_complete: true,
+            },
+            recorded_cwds: Some(
+                candidate
+                    .project_evidence()
                     .unwrap()
-                    .unwrap(),
-                source_id,
-                locator,
-                source_version: candidate.capture_version(&limits).unwrap(),
-                title_fingerprint: None,
-                evidence: SourceEvidence {
-                    source_scope,
-                    read_at_ms: READ_AT,
-                    activity: Some(Activity {
-                        id: fingerprint,
-                        unix_millis: latest_unix_millis,
-                        first_read_at_ms: READ_AT,
-                    }),
-                    routes: vec![RouteEvidence::OwnedCwd(FolderEvidence {
-                        folders: vec![folder.into()],
-                        checkout_origin: None,
-                    })],
-                    routes_complete: true,
-                },
-                recorded_cwds: Some(
-                    candidate
-                        .project_evidence()
-                        .unwrap()
-                        .project_paths()
-                        .to_vec(),
-                ),
-                capture_folders: candidate.admitted_project_paths().to_vec(),
-                folder_proofs: Default::default(),
-                pi_origin_cwd: None,
-            });
+                    .project_paths()
+                    .to_vec(),
+            ),
+            capture_folders: candidate.admitted_project_paths().to_vec(),
+            folder_proofs: Default::default(),
+            pi_origin_cwd: None,
+        };
+        observation.bind_relationship(&relationship).unwrap();
+        scopes
+            .entry(observation.evidence.source_scope.clone())
+            .or_default()
+            .push(observation);
     }
     let mut expected: std::collections::BTreeMap<_, _> = scopes
         .values()

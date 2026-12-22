@@ -1,4 +1,4 @@
-import { CheckCircle2, CircleDashed, Flame, LoaderCircle } from "lucide-react"
+import { CheckCircle2, CircleDashed, Flame } from "lucide-react"
 import { useRef } from "react"
 
 import { pluralize } from "../../lib/presentation/text"
@@ -202,13 +202,7 @@ export function ChecksPeek({
               {summaryStatus && <span>{summaryStatus}</span>}
               {pendingEvidence > 0 && (
                 <p className="flex items-center gap-1.5 text-label-tertiary" role="status">
-                  <LoaderCircle
-                    size={12}
-                    strokeWidth={2}
-                    className="animate-spin"
-                    aria-hidden="true"
-                  />
-                  {`${pendingEvidence} ${pluralize(pendingEvidence, "session", "sessions")} processing`}
+                  {`${pendingEvidence} ${pluralize(pendingEvidence, "session", "sessions")} pending`}
                 </p>
               )}
             </div>

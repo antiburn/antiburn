@@ -583,7 +583,7 @@ fn offline_sign_out_uses_the_saved_successor_for_revocation() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn refresh_warning_contains_only_bounded_diagnostics() {
+fn auth_warnings_contain_only_bounded_diagnostics() {
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<String>>>);
     impl tracing::Subscriber for Capture {
@@ -614,30 +614,125 @@ fn refresh_warning_contains_only_bounded_diagnostics() {
         fn enter(&self, _: &tracing::span::Id) {}
         fn exit(&self, _: &tracing::span::Id) {}
     }
+    let captured = Capture::default();
+    let single = |message: &str| {
+        let events = captured.0.lock().unwrap();
+        let found: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains(message))
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), 1, "{message}: {events:?}");
+        found[0].clone()
+    };
+    for (reply, message, detail) in [
+        (
+            None,
+            "Cloud refresh result is unknown",
+            "cause=\"transport\"",
+        ),
+        (
+            Some((503, "private-response-sentinel")),
+            "Cloud refresh result is unknown",
+            "http_status=503",
+        ),
+        (
+            Some((404, "private-response-sentinel")),
+            "Cloud refresh result is unknown",
+            "http_status=404",
+        ),
+        (
+            Some((429, "private-response-sentinel")),
+            "Cloud refresh result is unknown",
+            "http_status=429",
+        ),
+        (
+            Some((400, "private-response-sentinel")),
+            "Cloud refresh requires sign-in",
+            "http_status=400",
+        ),
+        (
+            Some((401, "private-response-sentinel")),
+            "Cloud refresh requires sign-in",
+            "http_status=401",
+        ),
+        (
+            Some((200, "private-response-sentinel")),
+            "Cloud refresh requires sign-in",
+            "failure=InvalidResponse",
+        ),
+    ] {
+        captured.0.lock().unwrap().clear();
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let saved = fixture.engine.config.clone();
+        let (config, worker) = super::super::http_tests::server_with_reply(reply);
+        fixture.engine.config.as_mut().unwrap().token = config.token;
+        fixture.engine.transport = Arc::new(auth::HttpTransport);
+        let rejected = message == "Cloud refresh requires sign-in";
+        let expected = if rejected {
+            Failure::ReauthRequired
+        } else {
+            Failure::Offline
+        };
+        tracing::subscriber::with_default(captured.clone(), || {
+            assert_eq!(fixture.engine.refresh(200, || true), Err(expected));
+        });
+        let request = worker.join().unwrap();
+        assert!(String::from_utf8_lossy(&request.body).contains("synthetic-refresh-0"));
+        let warning = single(message);
+        for field in [detail, "elapsed_ms=", "stage=\"token_exchange\""] {
+            assert!(warning.contains(field), "{warning}");
+        }
+
+        // A lost reply or an outage recovers with the same proof.
+        fixture.engine.config = saved;
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        fixture.engine.refresh(201, || true).unwrap();
+        if rejected {
+            assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+            assert_eq!(*fixture.transport.seen.lock().unwrap(), ["code"]);
+        } else {
+            assert!(fixture.engine.status == AuthStatus::SignedIn);
+            assert_eq!(
+                *fixture.transport.seen.lock().unwrap(),
+                ["code", "synthetic-refresh-0"]
+            );
+        }
+        assert_no_private_data(&captured.0.lock().unwrap());
+    }
+
+    captured.0.lock().unwrap().clear();
     let mut fixture = Fixture::new();
     fixture.sign_in();
-    let (config, worker) = super::super::http_tests::server(503, "private-response-sentinel");
-    fixture.engine.config.as_mut().unwrap().token = config.token;
-    fixture.engine.transport = Arc::new(auth::HttpTransport);
-    let captured = Capture::default();
+    fixture.vault.fail_read.store(true, Ordering::Release);
     tracing::subscriber::with_default(captured.clone(), || {
-        assert_eq!(
-            fixture.engine.refresh(200, || true),
-            Err(Failure::ReauthRequired)
-        );
+        assert!(matches!(
+            fixture.engine.begin_access_update(200, 0, || true),
+            Err(Failure::Offline)
+        ));
     });
-    worker.join().unwrap();
-    let events = captured.0.lock().unwrap();
-    let warnings: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("Cloud refresh requires sign-in"))
-        .collect();
-    assert_eq!(warnings.len(), 1);
-    let warning = warnings[0];
-    assert!(warning.contains("cause=\"http_status\""), "{warning}");
-    assert!(warning.contains("http_status=503"), "{warning}");
-    assert!(warning.contains("elapsed_ms="), "{warning}");
-    assert!(warning.contains("stage=\"token_exchange\""), "{warning}");
+    let warning = single("Cloud sign-in could not start");
+    assert!(warning.contains("stage=\"restore_grant\""), "{warning}");
+    assert_no_private_data(&captured.0.lock().unwrap());
+
+    captured.0.lock().unwrap().clear();
+    let mut fixture = Fixture::new();
+    fixture.vault.fail_read.store(true, Ordering::Release);
+    tracing::subscriber::with_default(captured.clone(), || {
+        assert!(matches!(
+            fixture.engine.begin(100, 0),
+            Err(Failure::CredentialFailed)
+        ));
+    });
+    let warning = single("Cloud sign-in could not start");
+    assert!(warning.contains("stage=\"read_credential\""), "{warning}");
+    assert!(warning.contains("failure=CredentialFailed"), "{warning}");
+    assert_no_private_data(&captured.0.lock().unwrap());
+}
+
+#[cfg(debug_assertions)]
+fn assert_no_private_data(events: &[String]) {
     for forbidden in [
         "private-response-sentinel",
         "synthetic-refresh",
@@ -649,10 +744,438 @@ fn refresh_warning_contains_only_bounded_diagnostics() {
     ] {
         assert!(!events.iter().any(|event| event.contains(forbidden)));
     }
-    drop(events);
-    assert!(
-        fixture.engine.state.lock().unwrap().read().unwrap().phase == state::Phase::ReauthRequired
+}
+
+#[test]
+fn processed_refresh_recovers_from_a_lost_reply_without_sign_in() {
+    // The first retry is one second later. The second is hours later, because a
+    // computer can sleep for that time. Desktop must send the saved pair in both.
+    for retry_at in [201, 9_000] {
+        for restart in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.sign_in();
+            let mut authority = session();
+            authority.access_expires_at = authority.expires_at;
+            *fixture.transport.returned_session.lock().unwrap() = Some(authority);
+            fixture.engine = fixture.engine.with_refresh_tokens(auth::random);
+            fixture.transport.lose_reply.store(true, Ordering::Release);
+            assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+            let pending = fixture.vault.read().unwrap().unwrap();
+            let next = pending.next_refresh_token.unwrap();
+            assert_eq!(pending.refresh_token, "synthetic-refresh-0");
+            assert_eq!(
+                fixture.transport.spent.lock().unwrap()["synthetic-refresh-0"],
+                next
+            );
+
+            if restart {
+                fixture.restart();
+            }
+            // A new successor would fail, because the fake accepts only the same pair.
+            fixture.engine = fixture.engine.with_refresh_tokens(auth::random);
+            fixture.engine.refresh(retry_at, || true).unwrap();
+            assert!(fixture.engine.status == AuthStatus::SignedIn);
+            let saved = fixture.vault.read().unwrap().unwrap();
+            assert_eq!(saved.refresh_token, next);
+            assert!(saved.next_refresh_token.is_none());
+            assert_eq!(saved.epoch, pending.epoch);
+            assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+
+            fixture.engine.refresh(retry_at + 60, || true).unwrap();
+            assert_eq!(
+                *fixture.transport.seen.lock().unwrap(),
+                ["code", "synthetic-refresh-0", "synthetic-refresh-0", &next]
+            );
+        }
+    }
+}
+
+#[test]
+fn refresh_sends_nothing_until_the_successor_is_saved() {
+    for restart in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        fixture.vault.fail_write.store(true, Ordering::Release);
+        assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        assert!(fixture.engine.status == AuthStatus::Offline);
+        assert!(fixture.engine.reconnecting());
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+
+        fixture.vault.fail_write.store(false, Ordering::Release);
+        if restart {
+            fixture.restart();
+        }
+        fixture.engine.refresh(201, || true).unwrap();
+        assert!(fixture.engine.status == AuthStatus::SignedIn);
+        assert_eq!(
+            *fixture.transport.seen.lock().unwrap(),
+            ["code", "synthetic-refresh-0"]
+        );
+    }
+}
+
+#[test]
+fn refresh_repeats_the_pair_when_the_rotated_credential_cannot_be_saved() {
+    for restart in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let vault = fixture.vault.clone();
+        fixture.transport = Arc::new(FakeTransport {
+            calls: AtomicU64::new(1),
+            on_exchange: Some(Arc::new(move || {
+                vault.fail_write.store(true, Ordering::Release);
+            })),
+            ..FakeTransport::default()
+        });
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        assert!(fixture.engine.session().is_none());
+        assert!(fixture.engine.reconnecting());
+        assert!(fixture.transport.session_bearers.lock().unwrap().is_empty());
+        fixture.engine.wait_remote_logout();
+        assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+
+        fixture.vault.fail_write.store(false, Ordering::Release);
+        let working = Arc::new(FakeTransport {
+            calls: AtomicU64::new(2),
+            spent: Mutex::new(fixture.transport.spent.lock().unwrap().clone()),
+            ..FakeTransport::default()
+        });
+        fixture.transport = working;
+        if restart {
+            fixture.restart();
+        } else {
+            fixture.engine.transport = Arc::new(fixture.transport.clone());
+        }
+        fixture.engine.refresh(201, || true).unwrap();
+        assert!(fixture.engine.status == AuthStatus::SignedIn);
+        assert_eq!(
+            *fixture.transport.seen.lock().unwrap(),
+            ["synthetic-refresh-0"]
+        );
+        let saved = fixture.vault.read().unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "synthetic-refresh-1");
+        assert!(saved.next_refresh_token.is_none());
+    }
+}
+
+#[test]
+fn refresh_closes_the_grant_when_the_reply_has_a_different_successor() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    *fixture.transport.other_successor.lock().unwrap() = Some("synthetic-other".into());
+    assert_eq!(
+        fixture.engine.refresh(200, || true),
+        Err(Failure::ReauthRequired)
     );
-    fixture.engine.refresh(201, || true).unwrap();
+    fixture.engine.wait_remote_logout();
+    assert!(fixture.vault.read().unwrap().is_none());
+    assert_eq!(
+        *fixture.transport.revoked.lock().unwrap(),
+        ["synthetic-refresh-0", "synthetic-other"]
+    );
+}
+
+#[test]
+fn cancelled_refresh_cannot_resume_when_the_successor_is_not_saved() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let current = Arc::new(AtomicBool::new(true));
+    let cancel = current.clone();
+    fixture.engine = fixture.engine.with_refresh_tokens(move || {
+        cancel.store(false, Ordering::Release);
+        Err(Failure::Unavailable)
+    });
+    assert_eq!(
+        fixture
+            .engine
+            .refresh(200, || current.load(Ordering::Acquire)),
+        Err(Failure::Cancelled)
+    );
+    fixture.restart();
+    fixture.engine.refresh(1_000, || true).unwrap();
     assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn sign_out_during_a_pending_refresh_revokes_with_the_saved_proof() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    fixture.transport.lose_reply.store(true, Ordering::Release);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+    let pending = fixture.vault.read().unwrap().unwrap();
+    assert!(pending.next_refresh_token.is_some());
+    let logout = fixture.engine.sign_out().unwrap().unwrap();
+    assert!(fixture.vault.read().unwrap().is_none());
+    fixture.engine.revoke_in_background(logout);
+    fixture.engine.wait_remote_logout();
+    // The service accepts spent proof to revoke its own grant.
+    assert_eq!(
+        *fixture.transport.revoked.lock().unwrap(),
+        ["synthetic-refresh-0"]
+    );
+}
+
+#[test]
+fn pending_successor_stays_with_its_own_grant_and_out_of_settled_records() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let mut saved = fixture.vault.read().unwrap().unwrap();
+    // An older app version can read a settled record because the field is absent.
+    let settled = serde_json::to_value(&saved).unwrap();
+    assert!(settled.get("next_refresh_token").is_none());
+
+    saved.next_refresh_token = Some("synthetic-next".into());
+    let other = auth::ReplacementCredential {
+        epoch: "synthetic-other-epoch".into(),
+        refresh_token: "synthetic-other-proof".into(),
+        session: saved.session.clone(),
+    };
+    saved.replacement = Some(other);
+    let same = saved.clone().for_epoch(&saved.epoch).unwrap();
+    assert_eq!(same.next_refresh_token.as_deref(), Some("synthetic-next"));
+    let swapped = saved.for_epoch("synthetic-other-epoch").unwrap();
+    assert_eq!(swapped.refresh_token, "synthetic-other-proof");
+    assert!(swapped.next_refresh_token.is_none());
+}
+
+#[test]
+fn refresh_recovers_when_a_completed_credential_write_reports_a_failure() {
+    // Write 1 saves the pair. Write 2 saves the rotated proof.
+    for (write, sent) in [
+        (1, &["code", "synthetic-refresh-0"][..]),
+        (
+            2,
+            &["code", "synthetic-refresh-0", "synthetic-refresh-1"][..],
+        ),
+    ] {
+        for restart in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.sign_in();
+            fixture
+                .vault
+                .fail_after_write
+                .store(write, Ordering::Release);
+            assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+            assert!(fixture.engine.reconnecting());
+            assert!(fixture.engine.session().is_none());
+
+            if restart {
+                fixture.restart();
+            }
+            fixture.engine.refresh(201, || true).unwrap();
+            assert!(fixture.engine.status == AuthStatus::SignedIn);
+            assert_eq!(*fixture.transport.seen.lock().unwrap(), sent);
+            let saved = fixture.vault.read().unwrap().unwrap();
+            assert_eq!(saved.refresh_token, format!("synthetic-refresh-{write}"));
+            assert!(saved.next_refresh_token.is_none());
+            fixture.engine.wait_remote_logout();
+            assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn cancellation_while_saving_the_rotated_proof_closes_the_grant() {
+    for write_fails in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let current = Arc::new(AtomicBool::new(true));
+        let cancel = current.clone();
+        let writes = AtomicU64::new(0);
+        let saved = fixture.vault.value.lock().unwrap().clone();
+        fixture.vault = Arc::new(MemoryVault {
+            value: Mutex::new(saved),
+            fail_after_write: AtomicU64::new(if write_fails { 2 } else { 0 }),
+            on_credential_write: Some(Arc::new(move || {
+                if writes.fetch_add(1, Ordering::AcqRel) == 1 {
+                    cancel.store(false, Ordering::Release);
+                }
+            })),
+            ..MemoryVault::default()
+        });
+        fixture.restart();
+        assert_eq!(
+            fixture
+                .engine
+                .refresh(200, || current.load(Ordering::Acquire)),
+            Err(Failure::Cancelled)
+        );
+        fixture.engine.wait_remote_logout();
+        assert!(fixture.vault.read().unwrap().is_none());
+        assert!(fixture.engine.session().is_none());
+        assert_eq!(
+            *fixture.transport.revoked.lock().unwrap(),
+            ["synthetic-refresh-0", "synthetic-refresh-1"]
+        );
+        let calls = fixture.transport.calls.load(Ordering::Acquire);
+        fixture.restart();
+        let _ = fixture.engine.refresh(1_000, || true);
+        assert!(fixture.engine.session().is_none());
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), calls);
+    }
+}
+
+#[test]
+fn access_update_during_a_pending_refresh_keeps_each_successor_with_its_grant() {
+    for accepted in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        fixture.engine = fixture.engine.with_refresh_tokens(auth::random);
+        let attempt = begin_session_access_update(&mut fixture);
+        fixture.transport.lose_reply.store(true, Ordering::Release);
+        assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        let pending = fixture.vault.read().unwrap().unwrap();
+        assert!(pending.next_refresh_token.is_some());
+
+        let account = if accepted {
+            "synthetic-user"
+        } else {
+            "other-account"
+        };
+        offer_session_access_update(&fixture, account);
+        let updated = fixture.engine.callback(
+            &attempt,
+            auth::Callback::Code("synthetic-replacement".into()),
+            201,
+            || true,
+        );
+        assert_eq!(updated.is_ok(), accepted);
+        if !accepted {
+            *fixture.transport.token_grant.lock().unwrap() = None;
+            *fixture.transport.token_scope.lock().unwrap() = None;
+            *fixture.transport.returned_session.lock().unwrap() = None;
+        }
+        // An older app version can read the record after the update commits.
+        let committed = fixture.vault.read().unwrap().unwrap();
+        assert_eq!(committed.next_refresh_token.is_none(), accepted);
+        fixture.engine.wait_remote_logout();
+        let revoked = fixture.transport.revoked.lock().unwrap().clone();
+        let old_proof = pending.refresh_token.clone();
+        assert_eq!(revoked.contains(&old_proof), accepted);
+
+        // The fake rejects a spent proof with any other successor.
+        fixture.restart();
+        fixture.engine = fixture.engine.with_refresh_tokens(auth::random);
+        fixture.engine.refresh(300, || true).unwrap();
+        assert!(fixture.engine.status == AuthStatus::SignedIn);
+        let grant = &fixture.engine.session().unwrap().grant_id;
+        let saved = fixture.vault.read().unwrap().unwrap();
+        assert_eq!(&saved.session.grant_id, grant);
+        assert!(saved.next_refresh_token.is_none());
+        if accepted {
+            assert_eq!(grant, "replacement-grant");
+            assert_ne!(Some(saved.refresh_token), pending.next_refresh_token);
+        } else {
+            assert_eq!(grant, "synthetic-grant");
+            assert_eq!(Some(saved.refresh_token), pending.next_refresh_token);
+        }
+    }
+}
+
+#[test]
+fn rejected_refresh_removes_the_pending_successor_and_keeps_the_grant_closed() {
+    for clear_fails in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let vault = fixture.vault.clone();
+        fixture.transport = Arc::new(FakeTransport {
+            calls: AtomicU64::new(1),
+            exchange_failure: Mutex::new(Some(Failure::Rejected)),
+            // The pair is saved. Only the removal of the successor can fail.
+            on_exchange: Some(Arc::new(move || {
+                vault.fail_write.store(clear_fails, Ordering::Release);
+            })),
+            ..FakeTransport::default()
+        });
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        assert_eq!(
+            fixture.engine.refresh(200, || true),
+            Err(Failure::ReauthRequired)
+        );
+        // An older app version can read the record only without the field.
+        let saved = fixture.vault.read().unwrap().unwrap();
+        assert_eq!(saved.next_refresh_token.is_some(), clear_fails);
+        assert_eq!(saved.refresh_token, "synthetic-refresh-0");
+
+        let calls = fixture.transport.calls.load(Ordering::Acquire);
+        fixture.restart();
+        fixture.engine.refresh(1_000, || true).unwrap();
+        assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), calls);
+    }
+}
+
+#[test]
+fn sign_out_rewrites_a_record_that_waits_for_revocation_only_to_remove_a_successor() {
+    for refresh_pending in [false, true] {
+        let mut fixture = Fixture::new();
+        let writes = Arc::new(AtomicU64::new(0));
+        let count = writes.clone();
+        fixture.vault = Arc::new(MemoryVault {
+            on_credential_write: Some(Arc::new(move || {
+                count.fetch_add(1, Ordering::AcqRel);
+            })),
+            ..MemoryVault::default()
+        });
+        fixture.restart();
+        fixture.sign_in();
+        let attempt = begin_session_access_update(&mut fixture);
+        offer_session_access_update(&fixture, "synthetic-user");
+        fixture.transport.fail_revoke.store(true, Ordering::Release);
+        return_session_access_update(&mut fixture, &attempt).unwrap();
+        fixture.engine.wait_remote_logout();
+        if refresh_pending {
+            fixture.transport.lose_reply.store(true, Ordering::Release);
+            assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        }
+        let before = fixture.vault.read().unwrap().unwrap();
+        assert_eq!(before.next_refresh_token.is_some(), refresh_pending);
+
+        // Hold the logout worker, so the record stays in the vault.
+        fixture.engine.wait_remote_logout();
+        let permit = fixture.engine.pause_remote_logout();
+        let written = writes.load(Ordering::Acquire);
+        fixture.engine.sign_out().unwrap();
+        let kept = fixture.vault.read().unwrap().unwrap();
+        assert!(kept.replacement.is_some());
+        assert!(kept.next_refresh_token.is_none());
+        assert_eq!(
+            writes.load(Ordering::Acquire) - written,
+            u64::from(refresh_pending)
+        );
+        drop(permit);
+    }
+}
+
+#[test]
+fn cancellation_while_saving_the_successor_removes_it() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let current = Arc::new(AtomicBool::new(true));
+    let cancel = current.clone();
+    let writes = AtomicU64::new(0);
+    let saved = fixture.vault.value.lock().unwrap().clone();
+    // The first write takes effect, reports a failure and overlaps cancellation.
+    fixture.vault = Arc::new(MemoryVault {
+        value: Mutex::new(saved),
+        fail_after_write: AtomicU64::new(1),
+        on_credential_write: Some(Arc::new(move || {
+            if writes.fetch_add(1, Ordering::AcqRel) == 0 {
+                cancel.store(false, Ordering::Release);
+            }
+        })),
+        ..MemoryVault::default()
+    });
+    fixture.restart();
+    assert_eq!(
+        fixture
+            .engine
+            .refresh(200, || current.load(Ordering::Acquire)),
+        Err(Failure::Cancelled)
+    );
+    let saved = fixture.vault.read().unwrap().unwrap();
+    assert!(saved.next_refresh_token.is_none());
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
 }

@@ -1,4 +1,4 @@
-//! Tool semantics for the pinned OpenCode v2.0.32 message projection.
+//! Tool semantics for OpenCode V2 inline and split message projections.
 
 use serde_json::Value;
 
@@ -17,6 +17,7 @@ use crate::analysis::{
     NativeToolOutcome, NormalizedEvent, NormalizedRecord, RecordSink, RelationProvenance, ToolCall,
     ToolCategory,
 };
+use crate::model_catalog::opencode_launch_route;
 
 const PRODUCER: &str = "opencode@843a6c514e606b436a7fe713422ace0a93ad3d61";
 const READ_CONTRACT: &str = "opencode/tool/plugin/read.ts@843a6c514e606b436a7fe713422ace0a93ad3d61";
@@ -133,6 +134,11 @@ fn native_input_valid(name: &str, input: &Value) -> bool {
                     && input.get("background").is_none_or(Value::is_boolean)
             }
             "question" => input.get("questions").is_some_and(Value::is_array),
+            "subagent" => {
+                input.get("background").is_none_or(Value::is_boolean)
+                    && input.get("sessionID").is_none_or(Value::is_string)
+                    && input.get("model").is_none_or(Value::is_string)
+            }
             "skill" => {
                 input.as_object().is_some_and(|input| input.len() == 1)
                     && text(input.get("id")).is_some_and(|id| !id.chars().any(char::is_control))
@@ -187,7 +193,12 @@ pub(super) fn capture_tool(
     {
         return false;
     }
-    let pointer = format!("/content/{index}/state");
+    let ordinal = message.split_ordinals.get(index);
+    let pointer = if ordinal.is_some() {
+        "/state".to_owned()
+    } else {
+        format!("/content/{index}/state")
+    };
     let metadata = state.get("metadata");
     let provider_executed = value.get("executed").and_then(Value::as_bool);
     let local_execution = provider_executed != Some(true);
@@ -482,7 +493,6 @@ pub(super) fn capture_tool(
             {
                 part.truncated = true;
                 part.metadata.bindings.clear();
-                output.incomplete = true;
             }
         }
     }
@@ -500,12 +510,32 @@ pub(super) fn capture_tool(
             _ => valid = false,
         }
     }
-    if incomplete_output
-        || output.parts[result_start..]
-            .iter()
-            .any(|part| part.truncated)
-    {
+    // Output coverage follows the truncated part. A running child does not
+    // invalidate the parent request or the SQLite message boundary.
+    if incomplete_output && output.parts.len() == result_start {
         output.incomplete = true;
+    }
+    if let Some(ordinal) = ordinal
+        && let Some(id) = &event.uuid
+    {
+        // OpenCode keys session_part by (message_id, ordinal). The tool call
+        // ID stays on the content part and can differ from the message ID.
+        let key = format!("{id}:{ordinal}");
+        for part in &mut output.parts[first..] {
+            let metadata = &mut part.metadata;
+            for binding in metadata.bindings.iter_mut().chain(
+                metadata
+                    .recorded_skill_result
+                    .iter_mut()
+                    .flat_map(|skill| &mut skill.ranges),
+            ) {
+                binding.native_record_id = Some(key.clone());
+                binding.container = JevNativeFieldContainer::Part;
+            }
+            for answer in &mut metadata.user_answers {
+                answer.source.native_record_id = Some(key.clone());
+            }
+        }
     }
     valid
 }
@@ -636,15 +666,18 @@ fn capture_nested_activity(
     (nested, valid)
 }
 
+/// Return false when a possible new launch lacks proof. Such calls cannot
+/// increment the launch count or establish a clean subagent assessment.
 pub(super) fn observe_tool_relations(
     message: &SnapshotMessage,
     event: &mut NormalizedEvent,
     launched_children: &mut std::collections::HashSet<String>,
     sink: &mut dyn RecordSink,
-) {
+) -> bool {
+    let mut complete = true;
     event.proven_subagent_launches = Some(0);
     let Some(content) = message.value.get("content").and_then(Value::as_array) else {
-        return;
+        return false;
     };
     let mut call_counts = std::collections::HashMap::new();
     for tool in content
@@ -705,22 +738,32 @@ pub(super) fn observe_tool_relations(
         if tool["name"] != "subagent" {
             continue;
         }
+        // Follow-ups can reference an existing child without launching a new one.
+        if tool
+            .pointer("/state/input/sessionID")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        {
+            continue;
+        }
+        if tool["state"]["status"] == "error" {
+            // A failed call can still identify a child that started work.
+            complete &= tool.pointer("/state/metadata/sessionID").is_none();
+            continue;
+        }
+        let Some(call_id) = text(tool.get("id")) else {
+            complete = false;
+            continue;
+        };
         let Some(child) = text(tool.pointer("/state/metadata/sessionID")) else {
+            complete = false;
             continue;
         };
         let Some(observed) = message.session.child_models.get(child) else {
+            complete = false;
             continue;
         };
-        let Some(call_id) = text(tool.get("id")) else {
-            continue;
-        };
-        let new_session = match tool.pointer("/state/input/sessionID") {
-            None => true,
-            Some(Value::String(id)) => id.is_empty(),
-            _ => false,
-        };
-        if new_session
-            && tool.pointer("/state/status").and_then(Value::as_str) == Some("completed")
+        let launch = tool.pointer("/state/status").and_then(Value::as_str) == Some("completed")
             && matches!(
                 tool.pointer("/state/metadata/status")
                     .and_then(Value::as_str),
@@ -730,12 +773,19 @@ pub(super) fn observe_tool_relations(
                 .pointer("/time/ran")
                 .and_then(Value::as_i64)
                 .zip(tool.pointer("/time/completed").and_then(Value::as_i64))
-                .is_some_and(|(ran, completed)| completed >= ran)
-            && launched_children.insert(child.to_owned())
-        {
-            event.proven_subagent_launches = Some(event.subagent_launch_count().saturating_add(1));
+                .is_some_and(|(ran, completed)| completed >= ran);
+        if !launch {
+            complete = false;
+            continue;
         }
-        let new_foreground = tool.pointer("/state/input/sessionID").is_none()
+        if !launched_children.insert(child.to_owned()) {
+            continue;
+        }
+        event.proven_subagent_launches = Some(event.subagent_launch_count().saturating_add(1));
+        let new_foreground = tool
+            .pointer("/state/input/background")
+            .and_then(Value::as_bool)
+            != Some(true)
             && tool
                 .pointer("/state/metadata/status")
                 .and_then(Value::as_str)
@@ -747,7 +797,11 @@ pub(super) fn observe_tool_relations(
                 .zip(tool.pointer("/time/completed").and_then(Value::as_i64))
                 .is_some_and(|((created, ran), completed)| created >= ran && created <= completed)
         {
-            observed.model.clone()
+            observed
+                .provider
+                .as_ref()
+                .and(observed.model.as_ref())
+                .cloned()
         } else {
             None
         };
@@ -769,10 +823,18 @@ pub(super) fn observe_tool_relations(
                     model_id: model_id.to_owned(),
                 })
             });
+        // Bind the exact requests before aggregation. A proxy must not
+        // borrow a direct route from another request for the same model.
+        let parent_model = event.model.as_ref().filter(|model| {
+            opencode_launch_route(event.provider.as_deref(), model)
+                && child_model
+                    .as_deref()
+                    .is_none_or(|child| opencode_launch_route(observed.provider.as_deref(), child))
+        });
         sink.record(NormalizedRecord::Observation(Box::new(
             EvidenceObservation::SubagentSpawn {
                 ts_ms: tool.pointer("/time/ran").and_then(Value::as_i64),
-                parent_model: event.model.clone(),
+                parent_model: parent_model.cloned(),
                 parent_call_id: Some(call_id.to_owned()),
                 child_model,
                 provenance: RelationProvenance::SessionParentLink,
@@ -780,6 +842,7 @@ pub(super) fn observe_tool_relations(
             },
         )));
     }
+    complete
 }
 
 fn valid_config_identifier(value: &str) -> bool {

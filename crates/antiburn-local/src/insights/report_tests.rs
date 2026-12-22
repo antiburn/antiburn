@@ -101,19 +101,20 @@ fn evidence(session_id: &str) -> SessionEvidence {
     row
 }
 
-/// The same claude evidence with one observed assistant turn, so
-/// the zero-work denominator exclusion does not remove the session
-/// from the absence detectors' eligible denominators. The one turn
-/// carries an effort and a speed value. Model Overthinking and
-/// Overuse of Fast Mode can read clean from it. Neither detector
-/// needs every eligible turn to carry the signal. Each needs only
-/// one turn to carry it.
+/// One Claude request with measured input, effort, and speed makes the
+/// session eligible for checks that exclude sessions without work.
 fn evidence_with_work(session_id: &str) -> SessionEvidence {
     let mut row = evidence(session_id);
     let EvidenceValue::Complete(eligibility) = &mut row.eligibility else {
         unreachable!()
     };
+    eligibility.turns = 1;
     eligibility.assistant_turns = 1;
+    eligibility.depth_eligible_turns = 1;
+    let EvidenceValue::Complete(context) = &mut row.context else {
+        unreachable!()
+    };
+    context.max_request_context_tokens = 10;
     let EvidenceValue::Complete(models) = &mut row.models else {
         unreachable!()
     };

@@ -850,6 +850,156 @@ mod insights {
     }
 
     #[test]
+    fn session_hygiene_progress_uses_optional_epoch_seconds_and_the_private_wait_reasons() {
+        for reason in ["fingerprint", "retry", "snapshot"] {
+            let mut payload = SessionHygienePayload::from_badges([], None, "stale");
+            payload.wait_reason = Some(reason);
+            payload.retry_at_epoch = Some(1_720_000_030);
+            payload.checked_at_epoch = Some(1_720_000_000);
+            assert_eq!(
+                serde_json::to_value(payload).unwrap(),
+                serde_json::json!({
+                    "badges": [],
+                    "evidenceState": "stale",
+                    "waitReason": reason,
+                    "retryAtEpoch": 1_720_000_030,
+                    "checkedAtEpoch": 1_720_000_000,
+                    "unusedResources": null,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn claude_badges_require_complete_nonempty_evidence_to_report_no_assistant_turns() {
+        use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+        let reason = |evidence: &SessionEvidence| {
+            session_badge_reason(
+                BadgeId::ModelOverthinking,
+                NotAssessedReason::SignalMissing,
+                evidence,
+            )
+        };
+        let mut facts = TurnFacts::default();
+        let source = SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "claude-code".into(),
+            session_id: "user-only".into(),
+            kind: SourceKind::Jsonl,
+            capabilities: SourceCapabilities::claude(),
+        });
+        assert_eq!(reason(&source.evidence(&facts)), "signalMissing");
+        facts.eligibility.turns = 1;
+        let mut evidence = source.evidence(&facts);
+        assert_eq!(reason(&evidence), "noAssistantTurns");
+        evidence.coverage = EvidenceCoverage::Partial(CoverageReason::IncompleteTail);
+        assert_eq!(reason(&evidence), "signalMissing");
+        facts.eligibility.assistant_turns = 1;
+        assert_eq!(reason(&source.evidence(&facts)), "signalMissing");
+    }
+
+    #[test]
+    fn partial_database_depth_reports_only_measured_requests() {
+        let mut capabilities = SourceCapabilities::antigravity();
+        capabilities.source_format = SourceFormat::AntigravitySqlite;
+        let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "antigravity".into(),
+            session_id: "partial".into(),
+            kind: SourceKind::Sqlite,
+            capabilities,
+        })
+        .evidence(&TurnFacts::default());
+        let catalogs = ReportCatalogs::default();
+        for depth in [0, 50_000, catalogs.depth_cap_tokens + 1] {
+            evidence.context = EvidenceValue::Partial {
+                observed: ContextEvidence {
+                    max_request_context_tokens: depth,
+                    top_depth_examples: vec![],
+                },
+                reason: antiburn_local::analysis::CoverageReason::Oversized,
+            };
+            let payload = SessionHygienePayload::for_evidence(
+                session_badges(&evidence, &catalogs),
+                &evidence,
+                &catalogs,
+                "ready",
+            );
+            let badge = payload
+                .badges
+                .iter()
+                .find(|b| b.id == "sessionOverdepth")
+                .unwrap();
+            assert_eq!(
+                badge.not_assessed_reason == Some("observedDepthWithinLimit"),
+                depth == 50_000
+            );
+            assert_eq!(
+                matches!(badge.status, SessionHygieneStatus::Finding),
+                depth > catalogs.depth_cap_tokens
+            );
+            if depth == 50_000 {
+                let mut conflicting = evidence.clone();
+                conflicting
+                    .diagnostics
+                    .unusable_reasons
+                    .insert(antiburn_local::analysis::CoverageReason::MalformedRecord, 1);
+                assert_ne!(
+                    session_badge_reason(
+                        BadgeId::SessionOverdepth,
+                        NotAssessedReason::IncompleteEvidence,
+                        &conflicting
+                    ),
+                    "observedDepthWithinLimit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_badges_explain_missing_facts_and_read_failures_separately() {
+        use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+        let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "opencode".into(),
+            session_id: "root".into(),
+            kind: SourceKind::Sqlite,
+            capabilities: SourceCapabilities::opencode_v2(),
+        })
+        .evidence(&TurnFacts::default());
+        for (id, reason, expected) in [
+            (
+                BadgeId::ModelOverthinking,
+                NotAssessedReason::CapabilityMissing,
+                "unsupportedEffort",
+            ),
+            (
+                BadgeId::FastModeOveruse,
+                NotAssessedReason::SignalMissing,
+                "missingSpeed",
+            ),
+            (
+                BadgeId::ObsoleteModel,
+                NotAssessedReason::EvidenceContractIncomplete,
+                "unknownModelRoute",
+            ),
+        ] {
+            assert_eq!(session_badge_reason(id, reason, &evidence), expected);
+        }
+        for (reason, expected) in [
+            (CoverageReason::IncompleteTail, "incompleteTail"),
+            (CoverageReason::ReadFailed, "readFailed"),
+        ] {
+            evidence.coverage = EvidenceCoverage::Partial(reason);
+            assert_eq!(
+                session_badge_reason(
+                    BadgeId::SessionOverdepth,
+                    NotAssessedReason::IncompleteEvidence,
+                    &evidence
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn the_session_hygiene_payload_serializes_finding_evidence() {
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
             agent: "claude-code".to_owned(),
@@ -1000,13 +1150,15 @@ mod insights {
     /// used resource of each kind is absent from the payload.
     #[test]
     fn for_evidence_prices_unused_resources_and_omits_used_ones() {
+        let mut facts = TurnFacts::default();
+        facts.eligibility.assistant_turns = 5;
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
             agent: "claude-code".to_owned(),
             session_id: "unused-resources".to_owned(),
             kind: SourceKind::File,
             capabilities: SourceCapabilities::claude(),
         })
-        .evidence(&TurnFacts::default());
+        .evidence(&facts);
         let catalogs = ReportCatalogs::default();
 
         let EvidenceValue::Complete(models) = &mut evidence.models else {
@@ -1030,6 +1182,8 @@ mod insights {
         let EvidenceValue::Complete(sources) = &mut evidence.context_sources else {
             panic!("synthetic context source evidence must be complete");
         };
+        sources.mcp_coverage = EvidenceValue::Complete(());
+        sources.skill_coverage = EvidenceValue::Complete(());
         sources.mcp_servers.insert(
             "unused-server".to_owned(),
             LoadedSource {
@@ -1080,7 +1234,7 @@ mod insights {
         );
         let mut definitions = BTreeMap::new();
         definitions.insert(
-            "unused-tool".to_owned(),
+            "WebSearch".to_owned(),
             ToolDefinition {
                 tokens: 50,
                 invoked: false,
@@ -1088,7 +1242,7 @@ mod insights {
             },
         );
         definitions.insert(
-            "used-tool".to_owned(),
+            "WebFetch".to_owned(),
             ToolDefinition {
                 tokens: 50,
                 invoked: true,
@@ -1112,7 +1266,7 @@ mod insights {
                     cost_usd: Some(expected_cost(100.0)),
                 }],
                 built_in_tools: vec![UnusedResourcePayload {
-                    name: "unused-tool".to_owned(),
+                    name: "WebSearch".to_owned(),
                     cost_usd: Some(expected_cost(50.0)),
                 }],
                 skills: vec![UnusedResourcePayload {
@@ -1258,6 +1412,9 @@ fn burn_check_sample_payload_exposes_no_session_identity() {
         models: Vec::new(),
         model_runs: Vec::new(),
         hygiene: SessionHygienePayload {
+            wait_reason: None,
+            retry_at_epoch: None,
+            checked_at_epoch: None,
             evidence_state: "pending",
             badges: Vec::new(),
             unused_resources: None,

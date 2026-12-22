@@ -4,7 +4,6 @@
 //! without loading unnecessary structure into the ingest pipeline.
 
 use super::Explorers;
-use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -13,6 +12,8 @@ use time::format_description::well_known::Rfc3339;
 /// one import for "metadata plus the agent it came from"; the canonical
 /// definition lives in [`crate::model`].
 pub use crate::model::AgentKind;
+mod transcript_preview;
+pub use transcript_preview::read_native_transcript;
 
 /// Minimal metadata parsed from a session log file.
 ///
@@ -67,6 +68,7 @@ pub enum TitleSource {
 enum TitleTier {
     #[default]
     None,
+    LocalCommand,
     FirstUserMessage,
     ExplicitField,
     Summary,
@@ -85,7 +87,9 @@ impl TitleTier {
     fn as_source(self) -> Option<TitleSource> {
         match self {
             TitleTier::None => None,
-            TitleTier::FirstUserMessage => Some(TitleSource::FirstMessage),
+            TitleTier::LocalCommand | TitleTier::FirstUserMessage => {
+                Some(TitleSource::FirstMessage)
+            }
             TitleTier::ExplicitField => Some(TitleSource::Explicit),
             // Claude's `summary` event is written by the agent's own
             // summarisation step, not by the user — treat it as AI-generated
@@ -186,9 +190,20 @@ pub async fn parse_session_metadata_with_agent_for(
     content: &str,
     agent_type: Option<AgentKind>,
 ) -> SessionMetadata {
-    let mut metadata = parse_session_metadata_str(content);
     let agent_type = agent_type.unwrap_or_else(|| explorers.infer_agent_type(file));
+    let mut state = PreviewState::default();
+    state.parse(content, None);
+    let metadata = state.finish(content, Some(agent_type));
+    finish_file_metadata(explorers, file, content, agent_type, metadata).await
+}
 
+async fn finish_file_metadata(
+    explorers: Explorers,
+    file: &Path,
+    content: &str,
+    agent_type: AgentKind,
+    mut metadata: SessionMetadata,
+) -> SessionMetadata {
     apply_metadata_from_path(explorers, &mut metadata, file, &agent_type).await;
     if agent_type == AgentKind::Antigravity {
         super::agents::antigravity::augment_brain_metadata(file, content, &mut metadata).await;
@@ -200,26 +215,85 @@ pub async fn parse_session_metadata_with_agent_for(
 
 /// Parse minimal metadata from a session log string.
 pub fn parse_session_metadata_str(content: &str) -> SessionMetadata {
-    let metadata = SessionMetadata::default();
-    let metadata = parse_session_metadata_reader(BufReader::new(Cursor::new(content)), metadata);
-    let mut metadata = metadata;
+    let mut state = PreviewState::default();
+    state.parse(content, None);
+    state.finish(content, None)
+}
 
-    if (metadata.session_id.is_none() || metadata.cwd.is_none() || metadata.title.is_none())
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
-    {
-        apply_metadata_from_value(&mut metadata, &value);
-        // Diverged for Desktop: also try to extract a title from the
-        // whole-document JSON when the JSONL pass found nothing.
-        if metadata.title.is_none() {
-            let mut tier = TitleTier::None;
-            apply_title_from_value(&mut metadata, &mut tier, &value);
-            if metadata.title.is_some() {
-                metadata.title_source = tier.as_source();
+#[derive(Clone, Default)]
+struct PreviewState {
+    metadata: SessionMetadata,
+    title_tier: TitleTier,
+    activity: Option<i64>,
+    first_line_valid: Option<bool>,
+    saw_line: bool,
+    pi_header_id: Option<String>,
+    #[cfg(test)]
+    decodes: usize,
+}
+
+impl PreviewState {
+    fn parse(&mut self, content: &str, agent: Option<AgentKind>) {
+        for line in content.lines() {
+            let first = !self.saw_line;
+            self.saw_line = true;
+            if line.trim().is_empty() {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.decodes += 1;
+            }
+            let value = serde_json::from_str::<serde_json::Value>(line);
+            self.first_line_valid.get_or_insert(value.is_ok());
+            if let Ok(value) = value {
+                if first && value["type"] == "session" {
+                    self.pi_header_id = value["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                }
+                apply_metadata_from_value(&mut self.metadata, &value);
+                apply_title_from_value(&mut self.metadata, &mut self.title_tier, &value);
+                if let Some(agent) = agent {
+                    self.activity = self.activity.max(activity_event_epoch(&value, agent));
+                }
+            } else if let Some(agent) = agent
+                && line.trim() != line
+                && let Ok(value) = serde_json::from_str(line.trim())
+            {
+                self.activity = self.activity.max(activity_event_epoch(&value, agent));
             }
         }
     }
 
-    metadata
+    fn finish(self, content: &str, agent: Option<AgentKind>) -> SessionMetadata {
+        let mut metadata = self.metadata;
+        if metadata.title.is_some() {
+            metadata.title_source = self.title_tier.as_source();
+        }
+        // A complete first value cannot also start a multi-line JSON document.
+        if self.first_line_valid == Some(false)
+            && (metadata.session_id.is_none() || metadata.cwd.is_none() || metadata.title.is_none())
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
+        {
+            apply_metadata_from_value(&mut metadata, &value);
+            // Diverged for Desktop: also try to extract a title from the
+            // whole-document JSON when the JSONL pass found nothing.
+            if metadata.title.is_none() {
+                let mut tier = TitleTier::None;
+                apply_title_from_value(&mut metadata, &mut tier, &value);
+                if metadata.title.is_some() {
+                    metadata.title_source = tier.as_source();
+                }
+            }
+        }
+
+        if agent == Some(AgentKind::Pi) {
+            metadata.session_id = self.pi_header_id;
+        }
+        metadata
+    }
 }
 
 /// Parse a timestamp value into epoch seconds.
@@ -361,35 +435,6 @@ async fn infer_claude_project_cwd(project_dir: &Path) -> Option<String> {
     Some(decoded.to_string_lossy().to_string())
 }
 
-fn parse_session_metadata_reader<R: BufRead>(
-    reader: R,
-    mut metadata: SessionMetadata,
-) -> SessionMetadata {
-    // Diverged for Desktop: track which tier the current title came from.
-    let mut title_tier = TitleTier::None;
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-
-        // Attempt to parse as JSON
-        let value: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        apply_metadata_from_value(&mut metadata, &value);
-        apply_title_from_value(&mut metadata, &mut title_tier, &value);
-    }
-
-    if metadata.title.is_some() {
-        metadata.title_source = title_tier.as_source();
-    }
-
-    metadata
-}
-
 // Codex `response_item` records carry the tool / event name in `payload.name`
 // for non-message payloads (`function_call`, `local_shell_call`, etc.). The
 // session title extractor must not pick those up as if they were explicit
@@ -528,7 +573,7 @@ fn apply_title_from_value(
     // Tier 1: first user message text. Only set if nothing better has been seen.
     // Skip records flagged synthetic by the agent (e.g. Claude Code's
     // `isMeta: true` caveat preamble) so the next real user record gets a turn.
-    if *tier == TitleTier::None
+    if *tier < TitleTier::FirstUserMessage
         && !value
             .get("isMeta")
             .and_then(|v| v.as_bool())
@@ -538,7 +583,35 @@ fn apply_title_from_value(
     {
         metadata.title = Some(normalize_title(&text));
         *tier = TitleTier::FirstUserMessage;
+    } else if *tier == TitleTier::None
+        && value["type"] == "user"
+        && value["message"]["role"] == "user"
+        && value["isMeta"] != true
+        && value["isSidechain"] != true
+        && let Some(command) = value["message"]["content"]
+            .as_str()
+            .and_then(claude_command_name)
+    {
+        metadata.title = Some(command.to_owned());
+        *tier = TitleTier::LocalCommand;
     }
+}
+
+/// Use only the command name when a Claude session has no prompt. Arguments
+/// and local output can contain credentials.
+fn claude_command_name(content: &str) -> Option<&str> {
+    let (name, rest) = content
+        .trim_start()
+        .strip_prefix("<command-name>")?
+        .split_once("</command-name>")?;
+    let command = name.strip_prefix('/')?;
+    (!command.is_empty()
+        && command.len() <= 64
+        && command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        && rest.trim_start().starts_with("<command-message>"))
+    .then_some(name)
 }
 
 // Diverged for Desktop: extract user-message text from a record. Handles:
@@ -1410,6 +1483,14 @@ pub fn max_event_epoch(content: &str) -> Option<i64> {
 /// the provider-specific allowlist small and fail-closed: callers can fall
 /// back to the source heartbeat when a format has no recognised event time.
 pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> {
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter_map(|value| activity_event_epoch(&value, agent))
+        .max()
+}
+
+fn activity_event_epoch(value: &serde_json::Value, agent: AgentKind) -> Option<i64> {
     fn timestamp(value: &serde_json::Value) -> Option<i64> {
         [
             value.get("timestamp"),
@@ -1468,7 +1549,7 @@ pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> 
         }
     }
 
-    let is_activity = |value: &serde_json::Value| match agent {
+    let is_activity = match agent {
         AgentKind::Claude => claude_activity(value),
         AgentKind::Codex => codex_activity(value),
         AgentKind::Pi => {
@@ -1483,12 +1564,7 @@ pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> 
         _ => false,
     };
 
-    content
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-        .filter(is_activity)
-        .filter_map(|value| timestamp(&value))
-        .max()
+    is_activity.then(|| timestamp(value)).flatten()
 }
 
 #[cfg(test)]
@@ -2491,6 +2567,21 @@ also not json {{{{
         assert_eq!(
             metadata.title.as_deref(),
             Some("the current branch supports Zed editor AI sessions. Review now.")
+        );
+    }
+
+    #[test]
+    fn command_only_title_excludes_arguments_and_local_output() {
+        let command = r#"{"type":"user","message":{"role":"user","content":"<command-name>/login</command-name>\n<command-message>login</command-message>\n<command-args>private</command-args>"}}"#;
+        let output = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>private</local-command-stdout>"}}"#;
+        let metadata = parse_session_metadata_str(&format!("{command}\n{output}"));
+        assert_eq!(metadata.title.as_deref(), Some("/login"));
+        assert_eq!(metadata.title_source, Some(TitleSource::FirstMessage));
+        assert!(claude_command_name("<command-name>/login private</command-name><command-message>login</command-message>").is_none());
+        assert!(
+            parse_session_metadata_str(&command.replace("\"type\"", "\"isMeta\":true,\"type\""))
+                .title
+                .is_none()
         );
     }
 

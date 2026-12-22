@@ -23,7 +23,7 @@ import { localSessionKey } from "../../../lib/presentation/localIdentity"
 import { sessionBurnCheckPresentation } from "../../../lib/presentation/checkStatus"
 import {
   INITIAL_SESSION_HYGIENE,
-  sessionHygieneChecks,
+  sessionCardChecks,
 } from "../../../lib/presentation/sessionHygiene"
 import type {
   LiveUsageSummaryPayload,
@@ -96,10 +96,10 @@ function OverviewRecentSessionRow({
     onOpenDetail: onSelect,
   })
   const hygieneChecks = visibleSessionHygieneChecks(
-    sessionHygieneChecks(hygiene),
+    sessionCardChecks(hygiene),
     snoozedDetectors,
   )
-  const presentation = sessionBurnCheckPresentation(hygieneChecks, hygiene.evidenceState)
+  const presentation = sessionBurnCheckPresentation(hygieneChecks, hygiene)
   const title = primaryLine(entry)
   const modelRuns = entry.modelRuns ?? []
   const modelPairs = modelRunShortPairs(modelRuns)
@@ -265,8 +265,11 @@ export function OverviewRecentSessions({
       clockSnapshot,
       clockSnapshot,
     ) * 1_000
-  const hygieneBySession = useSessionHygiene(sessionHygieneIdentities(entries ?? []))
   const snoozes = useSnoozedBurnChecks()
+  const hygieneBySession = useSessionHygiene(
+    sessionHygieneIdentities(entries?.slice(0, OVERVIEW_RECENT_SESSION_COUNT) ?? []),
+    active && showChecks && snoozes.status === "ready",
+  )
   const snoozedDetectors = snoozedDetectorIds(snoozes.records)
   // Keyed the same way the Sessions list keys its allocation lookup, but for
   // the weekly lane alone: Recent shows the overall weekly share, never a

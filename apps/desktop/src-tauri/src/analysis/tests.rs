@@ -6,6 +6,61 @@ use antiburn_local::platform::environment::DiscoveryEnvironment;
 mod claude_parent_child;
 
 #[tokio::test]
+async fn pi_worker_replacement_invalidates_discovered_paths_and_parsed_roster() {
+    use serde_json::json;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let parent = temp.path().join("time_parent.jsonl");
+    let child = parent
+        .with_extension("")
+        .join("run")
+        .join("run-0")
+        .join("session.jsonl");
+    tokio::fs::create_dir_all(child.parent().unwrap())
+        .await
+        .unwrap();
+    let rows = [
+        json!({"type":"session","version":3,"id":"parent"}),
+        json!({"type":"message","id":"launch","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"subagent"}]}}),
+        json!({"type":"message","id":"result","parentId":"launch","message":{"role":"toolResult","toolCallId":"call","toolName":"subagent","details":{"runId":"run","results":[{"sessionFile":child}]}}}),
+    ];
+    tokio::fs::write(&parent, rows.map(|row| format!("{row}\n")).concat())
+        .await
+        .unwrap();
+    let worker = |id: &str, launcher: &std::path::Path| {
+        let header = json!({"type":"session","version":3,"id":id,"parentSession":launcher,"timestamp":"2026-01-01T00:00:00Z"});
+        let message = json!({"type":"message","id":"owned","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"task"}});
+        format!("{header}\n{message}\n")
+    };
+    tokio::fs::write(&child, worker("one", &parent))
+        .await
+        .unwrap();
+    let paths = Explorers::DISK
+        .list_subagents_for_transcript(&AgentKind::Pi, &parent)
+        .await;
+    let source = SessionSource::File(parent.clone());
+    let (children, roster) = identify_subagents(AgentKind::Pi, &source, paths.clone())
+        .await
+        .unwrap();
+    assert_eq!(children, [("one".to_string(), child.clone())]);
+    tokio::fs::rename(&child, child.with_extension("old"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        &child,
+        worker("other", &parent.with_file_name("time_other.jsonl")),
+    )
+    .await
+    .unwrap();
+    assert!(!roster.unchanged().await);
+    assert!(
+        identify_subagents(AgentKind::Pi, &source, paths)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn parser_panic_before_progress_returns_adapter_failed() {
     let signal = PassSignal::new();
     let task = signal.spawn_parser(|| {
@@ -125,13 +180,16 @@ fn cached_total_tokens_sums_every_model_and_component() {
         "claude-opus-4-6": {"input_tokens": 10, "output_tokens": 20, "cache_read_tokens": 5, "cache_creation_tokens": 3},
         "claude-haiku-4-5": {"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 0, "cache_creation_tokens": 0}
     }"#;
-    assert_eq!(cached_total_tokens(json), 41);
+    let (cost, models, tokens) = cached_activity_metrics(json, "invalid pricing");
+    assert_eq!(tokens, 41);
+    assert_eq!(models.len(), 2);
+    assert!(cost.is_none());
 }
 
 #[test]
 fn cached_total_tokens_reads_unparseable_json_as_zero() {
-    assert_eq!(cached_total_tokens("not json"), 0);
-    assert_eq!(cached_total_tokens("{}"), 0);
+    assert_eq!(cached_activity_metrics("not json", "{}").2, 0);
+    assert_eq!(cached_activity_metrics("{}", "{}").2, 0);
 }
 
 #[test]
@@ -1339,7 +1397,7 @@ fn mixed_astra_speeds_match_live_rows_cache_and_child_costs() {
             .pricing_breakdown,
     )
     .unwrap();
-    let (cached, displayed) = price_cached_breakdown(&model_json, &pricing_json);
+    let (cached, displayed, _) = cached_activity_metrics(&model_json, &pricing_json);
     let cached = cached.expect("the cached projection prices").total_usd;
     let child = session.subagents[0]
         .0
@@ -1574,9 +1632,13 @@ fn a_child_only_fast_signal_reaches_the_parents_evidence() {
 fn codex_spawn_parent_record(model: &str) -> String {
     format!(
         concat!(
+            r#"{{"timestamp":"2026-08-12T09:59:59Z","type":"session_meta","payload":{{"id":"spawn-parent","model_provider":"openai"}}}}"#,
+            "\n",
             r#"{{"timestamp":"2026-08-12T10:00:00Z","type":"turn_context","payload":{{"model":"{model}","effort":"medium"}}}}"#,
             "\n",
             r#"{{"timestamp":"2026-08-12T10:00:01Z","type":"response_item","payload":{{"type":"function_call","name":"spawn_agent","arguments":"{{\"agent_type\":\"worker\"}}","call_id":"call-spawn"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"event_msg","payload":{{"type":"collab_agent_spawn_end","sender_thread_id":"spawn-parent","new_thread_id":"spawn-child","call_id":"call-spawn"}}}}"#,
             "\n",
         ),
         model = model,
@@ -1590,7 +1652,7 @@ fn codex_spawn_parent_record(model: &str) -> String {
 fn codex_spawn_child_record(model: &str) -> String {
     format!(
         concat!(
-            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"session_meta","payload":{{"id":"synthetic-spawn-child","thread_source":"subagent","agent_path":"worker","source":"cli"}}}}"#,
+            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"session_meta","payload":{{"id":"spawn-child","model_provider":"openai","thread_source":"subagent","agent_path":"worker","source":"cli"}}}}"#,
             "\n",
             r#"{{"timestamp":"2026-08-12T10:00:03Z","type":"event_msg","payload":{{"type":"task_started"}}}}"#,
             "\n",
@@ -1603,6 +1665,82 @@ fn codex_spawn_child_record(model: &str) -> String {
         ),
         model = model,
     )
+}
+
+#[test]
+fn codex_child_priority_is_assessed_only_after_grouping() {
+    use antiburn_local::insights::{
+        BadgeStatus, DetectorId, DetectorSelection, ReportCatalogs, session_badges_with_selection,
+    };
+    use antiburn_local::remediation::{
+        FindingAssessment, FindingUnavailableReason, assess_detector,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent.jsonl");
+    let child = directory.path().join("child.jsonl");
+    let model = "gpt-5.6-sol";
+    std::fs::write(&parent, codex_spawn_parent_record(model)).unwrap();
+    for (tier, id) in [
+        ("default", "spawn-child"),
+        ("priority", "spawn-child"),
+        ("priority", "unrelated-child"),
+    ] {
+        let settings = serde_json::json!({
+            "timestamp":"2026-08-12T10:00:05Z","type":"event_msg",
+            "payload":{"type":"thread_settings_applied","thread_settings":{"model":model,"service_tier":tier}}
+        });
+        let text = codex_spawn_child_record(model);
+        let (prefix, usage) = text.trim_end().rsplit_once('\n').unwrap();
+        std::fs::write(&child, format!("{prefix}\n{settings}\n{usage}\n")).unwrap();
+        let evidence = evidence_pass_with_turn_rows(
+            &[
+                codex_file_input(&parent, "spawn-parent"),
+                codex_file_input(&child, id),
+            ],
+            &|| false,
+            Some(turn_row_store("codex", "spawn-parent")),
+        )
+        .evidence
+        .unwrap();
+        let catalogs = ReportCatalogs::default();
+        let fast = DetectorId::OveruseOfFastMode;
+        let premium = DetectorId::OverpoweredSubagents;
+        let speed = assess_detector(fast, &evidence, &catalogs);
+        let subagents = observed(&evidence.subagents);
+        assert!(subagents.delegated_models.contains(model));
+        let badges = session_badges_with_selection(&evidence, &catalogs, &DetectorSelection::all());
+        let status = |id| {
+            &badges
+                .iter()
+                .find(|badge| badge.id.detector() == id)
+                .unwrap()
+                .status
+        };
+        if id != "spawn-child" {
+            assert!(subagents.children[0].observed_child_models.is_empty());
+            assert_eq!(
+                assess_detector(premium, &evidence, &catalogs),
+                FindingAssessment::Unavailable(FindingUnavailableReason::IncompleteEvidence)
+            );
+            assert!(matches!(status(premium), BadgeStatus::NotAssessed(_)));
+            assert!(matches!(status(fast), BadgeStatus::NotAssessed(_)));
+            continue;
+        }
+        assert!(subagents.children[0].observed_child_models.contains(model));
+        assert!(matches!(status(premium), BadgeStatus::Finding));
+        if tier == "priority" {
+            assert!(matches!(speed, FindingAssessment::Findings(_)));
+            assert!(matches!(status(fast), BadgeStatus::Finding));
+        } else {
+            // The parent has no speed signal, so a standard worker cannot prove clean.
+            assert_eq!(
+                speed,
+                FindingAssessment::Unavailable(FindingUnavailableReason::SignalMissing)
+            );
+            assert!(matches!(status(fast), BadgeStatus::NotAssessed(_)));
+        }
+    }
 }
 
 #[test]
@@ -2219,7 +2357,7 @@ fn cached_costs_re_price_from_the_stored_breakdown() {
     )]))
     .unwrap();
 
-    let (cost, models) = price_cached_breakdown(&stored, &stored);
+    let (cost, models, _) = cached_activity_metrics(&stored, &stored);
     assert_eq!(models, vec!["claude-opus-4-6".to_string()]);
     let cost = cost.expect("a known model prices");
     assert!((cost.input_usd - 5.0).abs() < 1e-9);
@@ -2233,12 +2371,12 @@ fn cached_costs_re_price_from_the_stored_breakdown() {
         },
     )]))
     .unwrap();
-    let (cost, models) = price_cached_breakdown(&unknown, &unknown);
+    let (cost, models, _) = cached_activity_metrics(&unknown, &unknown);
     assert!(cost.unwrap().input_usd > 0.0);
     assert_eq!(models, vec!["some-unreleased-model".to_string()]);
 
     // Garbage in the cache degrades to "unknown", never to a panic.
-    assert_eq!(price_cached_breakdown("not json", "not json").0, None);
+    assert_eq!(cached_activity_metrics("not json", "not json").0, None);
 }
 
 #[test]
@@ -2320,7 +2458,7 @@ fn cached_mixed_astra_speeds_keep_the_display_identity() {
     ]))
     .unwrap();
 
-    let (cost, displayed) = price_cached_breakdown(&models, &pricing);
+    let (cost, displayed, _) = cached_activity_metrics(&models, &pricing);
 
     assert_eq!(displayed, ["gpt-6-astra"]);
     assert!((cost.expect("both tiers price").total_usd - 150.0).abs() < 1e-9);

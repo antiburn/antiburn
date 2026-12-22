@@ -11,7 +11,7 @@
 //!
 //! Turns fold in one canonical order. A turn with a known model prices right
 //! away and adds to the running totals in fold order. A turn with no model
-//! of its own waits: its usage joins one fallback aggregate, and that
+//! of its own waits: its usage joins the fallback aggregate for its tier, and that
 //! aggregate prices once, under the session fallback model, after every
 //! priced turn has already summed. `metrics_sink::reference` keeps an
 //! independent implementation of this same order, to check this module's
@@ -96,13 +96,62 @@ fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum Tier {
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+impl Tier {
+    const ALL: [Self; 3] = [Self::Standard, Self::Fast, Self::Ultrafast];
+
+    fn price(self, model: &str) -> Option<ModelPricing> {
+        let model = strip_window_tag(model).trim();
+        if model.is_empty() {
+            return None;
+        }
+        let speed = match self {
+            Self::Standard => None,
+            Self::Fast => Some("fast"),
+            Self::Ultrafast => Some("ultrafast"),
+        };
+        lookup_turn_pricing(model, speed)
+    }
+
+    fn from_speed(speed: Option<&str>) -> Self {
+        match speed {
+            Some(s) if s.trim().eq_ignore_ascii_case("ultrafast") => Self::Ultrafast,
+            Some(s) if crate::model_catalog::is_fast_service_tier(s) => Self::Fast,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// A later fragment can change the tier without repeating the model.
+/// Keep short model IDs until the turn folds. For longer IDs, keep
+/// the rates instead to bound memory without truncating a catalog key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum ModelStatus {
-    Missing,
-    Known {
-        standard: Option<ModelPricing>,
-        fast: Option<ModelPricing>,
-    },
+enum TurnPricing {
+    Pending(Box<str>),
+    Final(Option<ModelPricing>),
+    AllTiers([Option<ModelPricing>; 3]),
+}
+
+impl TurnPricing {
+    const MAX_MODEL_BYTES: usize = 64;
+
+    fn new(model: &str, keyed: bool, tier: Tier) -> Self {
+        if !keyed || tier == Tier::Ultrafast {
+            return Self::Final(tier.price(model));
+        }
+        let model = strip_window_tag(model).trim();
+        if model.len() <= Self::MAX_MODEL_BYTES {
+            Self::Pending(model.into())
+        } else {
+            Self::AllTiers(Tier::ALL.map(|tier| tier.price(model)))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,8 +161,8 @@ struct Turn {
     ts: i64,
     id: Option<MessageKey>,
     source: EventSource,
-    model: ModelStatus,
-    fast: bool,
+    pricing: Option<TurnPricing>,
+    tier: Tier,
     usage: Usage,
 }
 
@@ -165,7 +214,7 @@ pub(crate) struct EfficiencyReducer {
     evicted: VecDeque<MessageKey>,
     reorder: Vec<Turn>,
     totals: EfficiencyTotals,
-    fallback_overflow: [FallbackOverflow; 2],
+    fallback_overflow: [FallbackOverflow; 3],
     rewrite_marks: Vec<RewriteMark>,
     previous_context: Option<u64>,
     previous_parent_context: Option<u64>,
@@ -183,7 +232,7 @@ impl Default for EfficiencyReducer {
             evicted: VecDeque::new(),
             reorder: Vec::new(),
             totals: EfficiencyTotals::default(),
-            fallback_overflow: [FallbackOverflow::default(); 2],
+            fallback_overflow: [FallbackOverflow::default(); 3],
             rewrite_marks: Vec::new(),
             previous_context: None,
             previous_parent_context: None,
@@ -212,10 +261,12 @@ impl EfficiencyReducer {
         }) {
             let turn = &mut self.open[index];
             turn.usage = turn.usage.saturating_add(input.usage);
-            if matches!(turn.model, ModelStatus::Missing) && input.model.is_some() {
-                turn.model = model_status(input.model);
+            turn.tier = turn.tier.max(Tier::from_speed(input.speed));
+            if turn.pricing.is_none() {
+                turn.pricing = input
+                    .model
+                    .map(|model| TurnPricing::new(model, true, turn.tier));
             }
-            turn.fast |= is_fast(input.speed);
             return;
         }
         // A message that returns after its turn was evicted splits its usage
@@ -239,14 +290,17 @@ impl EfficiencyReducer {
                 self.evicted.push_back(id);
             }
         }
+        let tier = Tier::from_speed(input.speed);
         self.open.push_back(Turn {
             creation: self.creation,
             ordinal: input.ordinal,
             ts: self.last_ts,
             id: message_key,
             source: input.source,
-            model: model_status(input.model),
-            fast: is_fast(input.speed),
+            pricing: input
+                .model
+                .map(|model| TurnPricing::new(model, message_key.is_some(), tier)),
+            tier,
             usage: input.usage,
         });
         self.creation = self.creation.saturating_add(1);
@@ -302,17 +356,22 @@ impl EfficiencyReducer {
                 });
             }
         }
-        match turn.model {
+        match turn.pricing {
             // The session fallback model prices a missing-model turn later,
             // at finish. Until then, only its raw usage can be kept.
-            ModelStatus::Missing => add_fallback_overflow(
-                &mut self.fallback_overflow[usize::from(turn.fast)],
+            None => add_fallback_overflow(
+                &mut self.fallback_overflow[turn.tier as usize],
                 turn.usage,
                 growth,
             ),
-            ModelStatus::Known { standard, fast } => {
-                if let Some(price) = if turn.fast { fast } else { standard } {
-                    let amounts = priced_contribution(turn.usage, growth, &price);
+            Some(pricing) => {
+                let price = match pricing {
+                    TurnPricing::Pending(model) => turn.tier.price(&model),
+                    TurnPricing::Final(price) => price,
+                    TurnPricing::AllTiers(mut prices) => prices[turn.tier as usize].take(),
+                };
+                if let Some(price) = &price {
+                    let amounts = priced_contribution(turn.usage, growth, price);
                     add_priced(&mut self.totals, amounts, 1);
                 } else {
                     self.totals.unpriced_turns = self.totals.unpriced_turns.saturating_add(1);
@@ -334,9 +393,12 @@ impl EfficiencyReducer {
 
     pub(crate) fn finish(mut self, fallback_model: Option<&str>) -> EfficiencyTotals {
         self.flush();
-        for (fast, contribution) in self.fallback_overflow.into_iter().enumerate() {
-            let fallback = model_status(fallback_model);
-            apply_fallback_overflow(&mut self.totals, contribution, &fallback, fast == 1);
+        for (tier, contribution) in Tier::ALL.into_iter().zip(self.fallback_overflow) {
+            if contribution.turns == 0 {
+                continue;
+            }
+            let price = fallback_model.and_then(|model| tier.price(model));
+            apply_fallback_overflow(&mut self.totals, contribution, price.as_ref());
         }
         self.totals
     }
@@ -350,6 +412,16 @@ impl EfficiencyReducer {
         self.open
             .capacity()
             .saturating_mul(size_of::<Turn>())
+            .saturating_add(
+                self.open
+                    .iter()
+                    .chain(&self.reorder)
+                    .map(|turn| match &turn.pricing {
+                        Some(TurnPricing::Pending(model)) => model.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>(),
+            )
             .saturating_add(self.reorder.capacity().saturating_mul(size_of::<Turn>()))
             .saturating_add(
                 self.evicted
@@ -361,27 +433,6 @@ impl EfficiencyReducer {
                     .capacity()
                     .saturating_mul(size_of::<RewriteMark>()),
             )
-    }
-}
-
-fn is_fast(speed: Option<&str>) -> bool {
-    speed.is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"))
-}
-
-fn model_status(model: Option<&str>) -> ModelStatus {
-    let Some(model) = model else {
-        return ModelStatus::Missing;
-    };
-    let model = strip_window_tag(model).trim();
-    if model.is_empty() {
-        return ModelStatus::Known {
-            standard: None,
-            fast: None,
-        };
-    }
-    ModelStatus::Known {
-        standard: lookup_turn_pricing(model, None),
-        fast: lookup_turn_pricing(model, Some("fast")),
     }
 }
 
@@ -487,18 +538,9 @@ fn add_fallback_overflow(target: &mut FallbackOverflow, usage: Usage, growth: u6
 fn apply_fallback_overflow(
     totals: &mut EfficiencyTotals,
     contribution: FallbackOverflow,
-    fallback: &ModelStatus,
-    fast: bool,
+    price: Option<&ModelPricing>,
 ) {
-    let ModelStatus::Known {
-        standard,
-        fast: fast_price,
-    } = fallback
-    else {
-        totals.unpriced_turns = totals.unpriced_turns.saturating_add(contribution.turns);
-        return;
-    };
-    let Some(price) = (if fast { fast_price } else { standard }) else {
+    let Some(price) = price else {
         totals.unpriced_turns = totals.unpriced_turns.saturating_add(contribution.turns);
         return;
     };
@@ -811,6 +853,93 @@ mod tests {
         let totals = thread_efficiency(&[first, tail], None);
         assert_eq!(totals.priced_turns, 1);
         assert_eq!(totals.output_tokens, 15);
+    }
+
+    #[test]
+    fn efficiency_uses_the_recorded_accelerated_tier() {
+        for (tier, expected) in [
+            ("priority", 100.0),
+            ("fast", 100.0),
+            ("ultrafast", 300.0),
+            ("standard", 50.0),
+            ("default", 50.0),
+        ] {
+            let mut event = turn(1, 0, 1_000_000, 0, 0);
+            event.model = Some("gpt-6-astra".into());
+            event.speed = Some(tier.into());
+            let totals = thread_efficiency(&[event], None);
+            assert!((totals.total_usd - expected).abs() < 1e-9, "{tier}");
+        }
+    }
+
+    #[test]
+    fn keyed_turns_defer_pricing_without_retaining_long_model_ids() {
+        assert!(matches!(
+            TurnPricing::new("gpt-6-astra[1m]", true, Tier::Standard),
+            TurnPricing::Pending(model) if &*model == "gpt-6-astra"
+        ));
+        let long = "x".repeat(TurnPricing::MAX_MODEL_BYTES + 1);
+        assert!(matches!(
+            TurnPricing::new(&long, true, Tier::Standard),
+            TurnPricing::AllTiers(_)
+        ));
+
+        let mut first = turn(1, 0, 500_000, 0, 0);
+        first.message_id = Some("message".into());
+        first.model = Some("gpt-6-astra[1m]".into());
+        let mut tail = first.clone();
+        tail.model = Some(MODEL.into());
+        tail.speed = Some("priority".into());
+        let totals = thread_efficiency(&[first, tail], None);
+        assert_eq!(totals.priced_turns, 1);
+        assert!((totals.total_usd - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resumed_keyed_turn_uses_the_final_tier() {
+        let mut reducer = EfficiencyReducer::default();
+        let mut input = EfficiencyInput {
+            ordinal: 0,
+            ts_ms: Some(1),
+            role: Role::Assistant,
+            source: EventSource::Parent,
+            message_id: Some("message"),
+            model: Some("gpt-6-astra"),
+            speed: None,
+            usage: turn(1, 0, 500_000, 0, 0).usage,
+        };
+        reducer.observe(input);
+        let bytes = postcard::to_allocvec(&reducer).unwrap();
+        let mut resumed: EfficiencyReducer = postcard::from_bytes(&bytes).unwrap();
+        input.ordinal = 1;
+        input.model = None;
+        input.speed = Some("ultrafast");
+        resumed.observe(input);
+        let totals = resumed.finish(None);
+        assert_eq!(totals.priced_turns, 1);
+        assert!((totals.total_usd - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ultrafast_survives_model_backfill_and_session_fallback() {
+        let mut speed = turn(1, 0, 500_000, 0, 0);
+        speed.message_id = Some("message".into());
+        speed.model = None;
+        speed.speed = Some("ultrafast".into());
+        let mut model = speed.clone();
+        model.speed = None;
+        model.model = Some("gpt-6-astra".into());
+        for fragments in [[speed.clone(), model.clone()], [model, speed.clone()]] {
+            let totals = thread_efficiency(&fragments, None);
+            assert_eq!(totals.priced_turns, 1);
+            assert!((totals.total_usd - 300.0).abs() < 1e-9);
+        }
+        let mut fast = speed.clone();
+        fast.message_id = None;
+        fast.speed = Some("priority".into());
+        let totals = thread_efficiency(&[speed, fast], Some("gpt-6-astra"));
+        assert_eq!(totals.priced_turns, 2);
+        assert!((totals.total_usd - 200.0).abs() < 1e-9);
     }
 
     #[test]

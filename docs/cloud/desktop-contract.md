@@ -206,7 +206,7 @@ Device authentication requests use the configured API origin:
 | Request | Proof |
 | --- | --- |
 | `GET /devices/authorize/account` | `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, and the display label `device_name`. For an access update, also send the requested `scope` and current `account_id`. |
-| `POST /v1/devices/token` | JSON `{grant_type:"authorization_code",code,code_verifier}` or `{grant_type:"refresh_token",refresh_token}` |
+| `POST /v1/devices/token` | JSON `{grant_type:"authorization_code",code,code_verifier}` or `{grant_type:"refresh_token",refresh_token,next_refresh_token}` |
 | `GET /v1/devices/grants/current` | Access bearer |
 | `GET /v1/captures/destinations` | Access bearer |
 | `POST /v1/devices/grants/current/revoke` | JSON `{refresh_token}` |
@@ -382,24 +382,47 @@ Select **Cancel sign-in** to stop waiting. After approval, the sidebar briefly
 shows **Signed in**. If sign-in fails, Desktop opens
 **Settings > Sessions** for recovery. Temporary reconnects do not show this button.
 Desktop logs can identify the failed refresh step, the type of failure,
-the HTTP status when available, and elapsed milliseconds.
+the HTTP status when available, and elapsed milliseconds. They also identify
+the step that stops sign-in before the browser opens.
 
-Before sending a refresh, Desktop saves a reauthentication state. A lost reply
-cannot cause a second exchange with the same proof. A connection failure known
-to occur before dispatch permits retry. An HTTP error such as `429` or `503`
-does not establish that the proof is unused. If Desktop cannot read the
-credential before dispatch, the credential remains unused. Without a matching
-successor, an uncertain exchange requires sign-in. The public API does not
-provide a way to recover the result of that exchange.
+Before it sends a refresh, Desktop writes auth state. If that write fails,
+Desktop sends nothing and keeps the saved proof for a later attempt.
 
-When Desktop gets a matching rotation reply, it saves the new refresh proof
-in the OS credential store and commits the active generation. Recovery after
-restart requires both writes to complete. A temporary failure during account
-or workspace verification keeps the saved proof. It does not permit service
-reads or uploads with the new access token. Desktop
-retries verification in the background with increasing delays of up to five
-minutes. A valid `Retry-After` can extend the delay. Desktop saves the retry
-schedule for the current grant. **Check again** can shorten a local delay
+Desktop chooses the next refresh proof. It generates 32 random bytes, encodes
+them as unpadded base64url, and saves the result beside the current proof in
+the OS credential store. It then sends both as `refresh_token` and
+`next_refresh_token`. If Desktop cannot read the credential or save the next
+proof, it sends nothing and tries again after a delay.
+
+A lost reply, a timeout, or an HTTP error such as `429` or `503` does not show
+whether the service used the proof. Desktop stops service reads and uploads,
+then sends the identical pair again after a delay. It also does this after a
+restart. If the service did not process the first request, it rotates the proof.
+If it did, it returns a new access token for the same successor. There is no
+local time limit, because a computer can sleep for hours. Desktop never sends a
+saved proof with a different successor. Any other token request with a spent
+proof revokes the grant. Sign-out can still use a spent proof to revoke its own
+grant. A rejected pair, a malformed success reply, or a reply with a different
+successor requires sign-in. Desktop never sends a browser approval code a
+second time.
+
+An app version without this behavior cannot read a credential while a next
+proof is pending. That version also cannot start a new sign-in, and its
+sign-out cannot revoke the grant. To recover, open a version with this behavior
+and let it complete the refresh. The saved format is then unchanged, and the
+older version can read it. To revoke the grant instead, check active devices in
+web settings. When Desktop
+closes a connection, such as after a rejected refresh or sign-out, it also tries
+to remove the next proof.
+
+When Desktop gets a matching rotation reply, one write replaces the previous
+proof with the new proof in the OS credential store. If that write fails or
+Desktop stops first, the saved pair remains and Desktop sends it again. A
+temporary failure during account or workspace verification keeps the saved
+proof. It does not permit service reads or uploads with the new access token.
+Desktop retries verification in the background with
+increasing delays of up to five minutes. A valid `Retry-After` can extend the
+delay. Desktop saves the retry schedule for the current grant. **Check again** can shorten a local delay
 once, but cannot override a server deadline. If Desktop restarts
 or the unverified access token expires, it uses only the saved successor on
 the next exchange. A rejected account proof or a verified identity mismatch
@@ -567,11 +590,35 @@ and generic tool paths give no project permission. Each child or fork is a
 separate source. OpenCode support follows the structural [V2 source
 contract](opencode.md). V1 and unsafe or unsupported stores cannot upload.
 
+Desktop lists up to 64 stores per page and keeps the directory open for the
+next page. There is no fixed total. After a restart, Desktop lists the stores
+again and skips stores that finished in the interrupted round. It matches
+store identities because directory order can change. If a page takes eight
+seconds, Desktop finishes the current read and resumes at the next entry.
+If a single store identity check takes eight seconds, Desktop reports a
+source access gap and continues with other approved stores. It waits for
+a later check before adding new stores to the folder rules.
+
+Desktop waits up to 24 seconds for setup or any one page, including time
+waiting for the worker. If a system call stalls for longer, Desktop stops
+waiting and reports an access gap. The worker stays busy until the call
+returns. A later check starts a fresh listing.
+
+Claude Code can create a project store after you approve a folder. Desktop
+checks the store identity, saved folder, account and workspace access before
+it adds that store to the existing folder rules. This keeps the approval date.
+Each session still needs its own activity and project evidence. A replacement
+at a known project location needs explicit approval. Desktop adds a new
+store only when the folder already has an approved store in the same Claude
+projects directory. On upgrade, Desktop must match the saved store IDs to
+the current inventory. If a match is missing, Desktop reports a source access
+gap and leaves the new store unapproved.
+
 Discovery can finish while uploads continue. A failed store does not make
-Desktop repeat completed stores on every retry. Desktop checks again within
-five minutes after a pass, or sooner on a local change, folder edit or
-manual request. A session that cannot supply the required evidence does
-not block other sessions.
+Desktop repeat completed stores on every retry. Unreadable and unsupported
+stores wait for the next check. Desktop checks again within five minutes
+after a pass. Local edits can start a check after 30 seconds. A folder edit
+or manual request can start one immediately.
 
 For Claude Code, OpenCode V2, Codex, and Cursor, the worker uses proved
 source-owned CWD evidence. For example, bounded Claude records can prove CWD
@@ -645,6 +692,17 @@ version, capture ID, request, and bytes. A retry needs a surviving approval
 that originally qualified that delivery. Temporary access loss holds the
 delivery. New approval cannot revive a revoked capture. A revoked capture can
 reconcile the old request with the service; it cannot send new content.
+Desktop checks current exclusions for the selected transcript and its
+required companion files before sending content, including saved parts.
+Losing access does not prevent a status check or cancellation.
+
+If the service explicitly refuses a status or cancellation request with
+`invalid_capture` and `retryable: false`, Desktop keeps the saved upload and
+stops repeating that request across restarts. The refusal does not prove
+whether Cloud accepted the upload. Use **Sync now** to retry after correcting
+the problem. Desktop still checks the original account, destination and
+current permission. A pending cancellation keeps the saved bytes until a
+confirmed cancellation or a verified acceptance.
 
 If a reinstall removes the saved upload data, sign in and approve the folders
 again. When Cloud supports [capture lookup](capture.md#check-acceptance-after-reinstall),
@@ -691,8 +749,9 @@ During discovery, a known session count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
-Desktop skips sessions that lack required evidence and checks them again
-later. Settings shows **Check complete** when only these gaps remain.
+Settings shows **More sessions to check** while discovery is pending.
+If evidence is incomplete, Settings shows **Some sessions could not be
+checked**. **Check complete** can appear when only activity dates are unknown.
 If Desktop cannot read a store, the idle status says **Will check again**. A
 failed delivery backs off while other ready deliveries can proceed. Settings
 shows the number of sessions still owed during this work. Routine preparation
@@ -705,7 +764,7 @@ disabled. The button is also disabled until Desktop knows the activity state.
 The status stays on one line beside the button. It reports progress in
 sentence case:
 
-`42 sessions uploaded · at least 317 left · 2 uploading · at least 8 MB remaining`
+`42 sessions uploaded · at least 317 left · at least 8 MB remaining`
 
 The full text remains available on hover and keyboard focus. File-read details
 appear in the manual check result below the line. Desktop waits two seconds

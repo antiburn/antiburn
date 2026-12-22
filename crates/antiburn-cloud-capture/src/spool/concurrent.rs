@@ -92,6 +92,7 @@ impl ConcurrentSpool {
         Ok(SpoolClaim {
             identity,
             export,
+            relationship: None,
             active: self.active.clone(),
             spool: Spool {
                 root: self.spool.root.clone(),
@@ -111,11 +112,19 @@ impl ConcurrentSpool {
 pub struct SpoolClaim {
     identity: CaptureIdentity,
     export: bool,
+    relationship: Option<RelationshipProof>,
     active: Arc<Mutex<ActiveClaims>>,
     spool: Spool,
 }
 
 impl SpoolClaim {
+    /// Reject a new manifest if the final metadata differs from the selected
+    /// proof. This includes a selection with no known parent. Frozen retries
+    /// never read a new proof.
+    pub fn require_relationship(&mut self, proof: RelationshipProof) {
+        self.relationship = Some(proof);
+    }
+
     /// Check that this claim has neither a saved record nor a pending marker.
     /// The host must independently rule out any prior reservation dispatch.
     pub fn is_absent(&self) -> Result<bool> {
@@ -183,6 +192,7 @@ impl SpoolClaim {
         }
         let checkpoint = CaptureCheckpoint {
             file_generation,
+            relationship: self.relationship.clone(),
             require_saved_request: true,
             before_reserve: checkpoint,
         };
@@ -356,6 +366,23 @@ impl SpoolClaim {
     ) -> Result<ResumeStep> {
         self.spool
             .resume_step_without_finalization_replay(&self.identity, transport)
+    }
+
+    /// Run up to two steps under this claim, without finalization replay.
+    /// Return the last step. Before the second part, the host must checkpoint
+    /// the first confirmation and recheck priority and source authority.
+    /// Return false to yield. The transport must authorize each request.
+    pub fn resume_transfer_turn(
+        &mut self,
+        transport: &mut impl Transport,
+        continue_transfer: impl Fn(&Self, &QueueEntry) -> Result<bool>,
+    ) -> Result<ResumeStep> {
+        self.spool.advance_capture(
+            &self.identity,
+            transport,
+            false,
+            Some(&|entry| continue_transfer(self, entry)),
+        )
     }
 
     /// Recheck a saved finalization under the same reservation and plan.

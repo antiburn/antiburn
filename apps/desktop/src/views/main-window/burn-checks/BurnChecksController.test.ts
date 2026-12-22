@@ -600,7 +600,7 @@ describe("BurnChecksController", () => {
     )
   })
 
-  it("records only visible Burn Checks outcomes and deduplicates coarse results", async () => {
+  it("records only visible burn checks outcomes and deduplicates coarse results", async () => {
     noteInteraction.mockClear()
     const { adapter, session, setVisible } = setup(false, {
       getReport: vi.fn().mockResolvedValue(passingReport()),

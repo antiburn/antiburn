@@ -1,11 +1,11 @@
 //! Keep authorized lookup results separate from local uploads and their receipts.
 
 use super::{
-    CHECKOUT_SCAN_VERSION, Delivery, Queue, SourceObservation, now_ms, observations,
-    valid_fingerprint,
+    CHECKOUT_SCAN_VERSION, Delivery, MAX_BATCH_DELIVERIES, Queue, SourceObservation, now_ms,
+    observations, valid_fingerprint,
 };
 use crate::policy::{PolicyError, PolicySnapshot, PolicyStore, Routing, Workspace, resolve};
-use antiburn_cloud_capture::SourceLocator;
+use antiburn_cloud_capture::{Relationship, RelationshipProof, SourceLocator};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt::Write};
@@ -52,14 +52,48 @@ pub(super) fn digest(
         CHECKOUT_SCAN_VERSION,
     ))
     .ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
-        write!(hex, "{byte:02x}").ok()?;
+        write!(hex, "{byte:02x}").expect("writing a byte to a String cannot fail");
     }
-    Some(hex)
+    hex
 }
 
 impl SourceObservation {
+    /// Bind the full provider proof before checking receipts. Two Claude
+    /// launches can share a parent while identifying different calls.
+    /// An unresolved launch can still have a valid call ID.
+    pub fn bind_relationship(&mut self, selected: &RelationshipProof) -> Result<()> {
+        match selected.relationship() {
+            Relationship::Unknown => {}
+            Relationship::Child {
+                parent_source_id,
+                proof,
+            }
+            | Relationship::Fork {
+                parent_source_id,
+                proof,
+            } => {
+                if parent_source_id == &self.source_id
+                    || proof.is_empty()
+                    || parent_source_id
+                        .strip_prefix(&self.locator.source_scope_id)
+                        .and_then(|key| key.strip_prefix('/'))
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(PolicyError::InvalidRecord);
+                }
+            }
+        }
+        self.fence.relationship_digest = selected.digest().map(str::to_owned);
+        self.verified_no_work = false;
+        Ok(())
+    }
+
     /// Check the pinned Pi file and the exact route selected for a lookup
     /// before comparing an older capture without folder admission.
     pub fn matches_lookup_route(
@@ -96,7 +130,10 @@ impl SourceObservation {
         let activity = self.evidence.activity.as_ref()?;
         digest(
             &self.locator,
-            &activity.id,
+            &observations::selection_activity(
+                &activity.id,
+                self.fence.relationship_digest.as_deref(),
+            ),
             activity.unix_millis,
             self.title_fingerprint.as_deref(),
         )
@@ -104,6 +141,17 @@ impl SourceObservation {
 }
 
 impl Delivery {
+    /// Compare a new read with the edge selected before lookup or export.
+    pub fn matches_relationship(&self, proof: &RelationshipProof) -> bool {
+        let selected = self
+            .activity_and_title()
+            .0
+            .rsplit_once(":relationship-v1:")
+            .map(|(_, digest)| digest)
+            .filter(|digest| valid_fingerprint(digest));
+        proof.digest() == selected
+    }
+
     /// Bind a reservation to the same provider activity as discovery.
     pub fn lookup_digest(&self) -> Option<String> {
         let (activity, title) = self.activity_and_title();
@@ -120,6 +168,12 @@ struct LookupStatus {
     all_restored: bool,
 }
 
+enum LookupCheck {
+    Receipts,
+    Destinations,
+    Delivery(Workspace),
+}
+
 impl Queue {
     /// Return the destinations that still need an authorized server lookup.
     pub async fn lookup_needed(
@@ -127,7 +181,26 @@ impl Queue {
         policy: &PolicySnapshot,
         observation: &SourceObservation,
     ) -> Result<Vec<Workspace>> {
-        Ok(self.lookup_status(policy, observation, None).await?.needed)
+        Ok(self
+            .lookup_needed_page(policy, &[observation])
+            .await?
+            .remove(0))
+    }
+
+    /// Check up to `MAX_BATCH_DELIVERIES` observations from one provider scope
+    /// in a single snapshot. Results follow input order.
+    /// Recheck each destination before sending a request.
+    pub async fn lookup_needed_page(
+        &self,
+        policy: &PolicySnapshot,
+        observations: &[&SourceObservation],
+    ) -> Result<Vec<Vec<Workspace>>> {
+        Ok(self
+            .lookup_page(policy, observations, LookupCheck::Destinations)
+            .await?
+            .into_iter()
+            .map(|status| status.needed)
+            .collect())
     }
 
     /// Return true if at least one current destination has an exact lookup receipt.
@@ -137,8 +210,9 @@ impl Queue {
         observation: &SourceObservation,
     ) -> Result<bool> {
         Ok(self
-            .lookup_status(policy, observation, None)
+            .lookup_page(policy, &[observation], LookupCheck::Receipts)
             .await?
+            .remove(0)
             .any_restored)
     }
 
@@ -151,27 +225,65 @@ impl Queue {
         observation: &SourceObservation,
         workspace: &Workspace,
     ) -> Result<Option<Delivery>> {
-        let status = self
-            .lookup_status(policy, observation, Some(workspace.clone()))
+        Ok(self
+            .lookup_delivery_page(policy, &[observation], workspace)
+            .await?
+            .remove(0))
+    }
+
+    /// Select one destination in input order for the same page limits as
+    /// [`Self::lookup_needed_page`]. Call again after
+    /// measuring fingerprints so a changed approval or retry can stop dispatch.
+    pub async fn lookup_delivery_page(
+        &self,
+        policy: &PolicySnapshot,
+        observations: &[&SourceObservation],
+        workspace: &Workspace,
+    ) -> Result<Vec<Option<Delivery>>> {
+        let mut statuses = self
+            .lookup_page(
+                policy,
+                observations,
+                LookupCheck::Delivery(workspace.clone()),
+            )
             .await?;
-        if let Some(deadline) = status.expired_retry {
+        if statuses.iter().any(|status| status.expired_retry.is_some()) {
             let key = serde_json::to_string(workspace)?;
-            let source = observation.source_id.clone();
+            let owner = workspace.owner.clone();
             let revision = policy.revision;
-            let retired = self
+            statuses = self
                 .write(move |tx| {
-                    Ok::<_, PolicyError>(tx.execute(
+                    if Queue::paused_in(tx, &owner)?
+                        || PolicyStore::revision(tx, &owner)? != revision
+                    {
+                        statuses.fill_with(LookupStatus::default);
+                        return Ok::<_, PolicyError>(statuses);
+                    }
+                    let mut retire = tx.prepare(
                         "UPDATE sync_lookup_retries SET retry_at_ms = 0
                          WHERE workspace = ?1 AND source_id = ?2 AND revision = ?3 AND retry_at_ms = ?4",
-                        params![key, source, revision, deadline],
-                    )?)
+                    )?;
+                    for status in &mut statuses {
+                        let (Some(deadline), Some(delivery)) =
+                            (status.expired_retry, &status.delivery)
+                        else {
+                            continue;
+                        };
+                        if retire.execute(params![
+                            key,
+                            delivery.identity.source_id,
+                            revision,
+                            deadline
+                        ])? == 0
+                        {
+                            status.delivery = None;
+                        }
+                    }
+                    Ok(statuses)
                 })
                 .await?;
-            if retired == 0 {
-                return Ok(None);
-            }
         }
-        Ok(status.delivery)
+        Ok(statuses.into_iter().map(|status| status.delivery).collect())
     }
 
     /// Skip measurement only when every current route has an exact lookup receipt.
@@ -180,102 +292,187 @@ impl Queue {
         policy: &PolicySnapshot,
         observation: &mut SourceObservation,
     ) -> Result<bool> {
-        observation.verified_no_work = false;
-        let verified = self
-            .lookup_status(policy, observation, None)
-            .await?
-            .all_restored;
-        if verified {
-            observation.source_version.clear();
-            observation.verified_no_work = true;
-        }
-        Ok(verified)
+        self.apply_lookup(policy, observation).await?;
+        Ok(observation.verified_no_work)
     }
 
-    async fn lookup_status(
+    /// Return whether any route has a receipt. Skip measurement only if all
+    /// routes have one in the same read transaction.
+    pub async fn apply_lookup(
         &self,
         policy: &PolicySnapshot,
-        observation: &SourceObservation,
-        target: Option<Workspace>,
-    ) -> Result<LookupStatus> {
-        let Some(digest) = observation.lookup_digest() else {
-            return Ok(LookupStatus::default());
-        };
-        let Routing::Matched(routes) = resolve(policy, &observation.evidence) else {
-            return Ok(LookupStatus::default());
-        };
-        let Some(first) = routes.keys().next() else {
-            return Ok(LookupStatus::default());
-        };
-        let owner = first.owner.clone();
-        let source = observation.source_id.clone();
-        let time = observation
-            .evidence
-            .activity
-            .as_ref()
-            .ok_or(PolicyError::InvalidActivity)?
-            .unix_millis;
-        let (_, read) = observations::validate_observation(
-            &owner,
-            &observation.evidence.source_scope,
-            policy.revision,
-            1,
-            observation.clone(),
-        )?;
-        let policy = policy.clone();
-        self.read(move |tx| {
-            if Queue::paused_in(tx, &owner)? || PolicyStore::load(tx, &owner)? != policy {
-                return Ok(LookupStatus::default());
+        observation: &mut SourceObservation,
+    ) -> Result<bool> {
+        observation.verified_no_work = false;
+        Ok(self.apply_lookup_page(policy, &mut [observation]).await?[0])
+    }
+
+    /// Check final receipts for one provider page after all requests finish.
+    /// Return one binding flag per input. Leave earlier verified reads alone.
+    /// Routing checks the revision and receipts again when the page commits.
+    pub async fn apply_lookup_page(
+        &self,
+        policy: &PolicySnapshot,
+        observations: &mut [&mut SourceObservation],
+    ) -> Result<Vec<bool>> {
+        if observations.len() > MAX_BATCH_DELIVERIES {
+            return Err(PolicyError::InvalidRecord);
+        }
+        let reads = observations
+            .iter()
+            .filter(|read| !read.verified_no_work)
+            .map(|read| &**read)
+            .collect::<Vec<_>>();
+        let statuses = self
+            .lookup_page(policy, &reads, LookupCheck::Receipts)
+            .await?;
+        let mut bound = vec![false; observations.len()];
+        for ((index, read), status) in observations
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, read)| !read.verified_no_work)
+            .zip(statuses)
+        {
+            bound[index] = status.any_restored;
+            if status.all_restored {
+                read.source_version.clear();
+                read.verified_no_work = true;
             }
-            let plans = observations::DeliveryRoutes::new(
-                tx,
-                &serde_json::to_string(&owner)?,
-                &policy,
-                &read,
-            )?;
-            let mut status = LookupStatus {
-                all_restored: true,
-                ..Default::default()
+        }
+        Ok(bound)
+    }
+
+    async fn lookup_page(
+        &self,
+        policy: &PolicySnapshot,
+        observations: &[&SourceObservation],
+        check: LookupCheck,
+    ) -> Result<Vec<LookupStatus>> {
+        let Some(first) = observations.first() else {
+            return Ok(Vec::new());
+        };
+        let count = observations.len();
+        let scope = first.evidence.source_scope.clone();
+        if count > MAX_BATCH_DELIVERIES
+            || observations
+                .iter()
+                .any(|read| read.evidence.source_scope != scope)
+        {
+            return Err(PolicyError::InvalidRecord);
+        }
+        let empty = move || (0..count).map(|_| LookupStatus::default()).collect();
+        let Some(first) = policy.approvals_for_scope(&scope).next() else {
+            return Ok(empty());
+        };
+        let owner = first.workspace.owner.clone();
+        let revision = policy.revision;
+        let mut reads = Vec::with_capacity(count);
+        for &observation in observations {
+            let Some(digest) = observation.lookup_digest() else {
+                reads.push(None);
+                continue;
             };
-            for (workspace, approvals) in routes {
-                if target.as_ref().is_some_and(|wanted| wanted != &workspace) {
-                    continue;
-                }
-                let Some((ids, route)) = plans.select(&workspace, &approvals) else {
-                    status.all_restored = false;
-                    continue;
-                };
-                if restored(tx, &workspace, &source, &digest, policy.revision)? {
-                    status.any_restored = true;
-                    continue;
-                }
-                status.all_restored = false;
-                let retry = retry_at(tx, &workspace, &source, policy.revision)?;
-                if pending(tx, &workspace, &source)?
-                    || retry.is_some_and(|at| at > now_ms())
-                    || accepted(tx, &workspace, &source, time, &digest)?
-                {
-                    continue;
-                }
-                if target.is_some() {
-                    status.expired_retry = retry;
-                    status.delivery = Some(observations::routed_delivery(
-                        &read,
-                        workspace,
-                        ids,
-                        route,
-                        String::new(),
-                        read.activity_key()?,
-                    )?);
-                } else {
-                    status.needed.push(workspace);
-                }
+            let (_, read) = observations::validate_observation(
+                &owner,
+                &scope,
+                revision,
+                1,
+                observation.clone(),
+            )?;
+            reads.push(Some((observation.source_id.clone(), digest, read)));
+        }
+        if reads.iter().all(Option::is_none) {
+            return Ok(empty());
+        }
+        self.read(move |tx| {
+            if Queue::paused_in(tx, &owner)? || PolicyStore::revision(tx, &owner)? != revision {
+                return Ok(empty());
             }
-            Ok(status)
+            let policy = PolicyStore::load_for_scope(tx, &owner, &scope)?;
+            let owner = serde_json::to_string(&owner)?;
+            reads
+                .into_iter()
+                .map(|entry| {
+                    let Some((source, digest, read)) = entry else {
+                        return Ok(LookupStatus::default());
+                    };
+                    lookup_status(tx, &owner, &policy, &check, &source, &digest, &read)
+                })
+                .collect()
         })
         .await
     }
+}
 
+fn lookup_status(
+    tx: &Transaction<'_>,
+    owner: &str,
+    policy: &PolicySnapshot,
+    check: &LookupCheck,
+    source: &str,
+    digest: &str,
+    read: &observations::SavedObservation,
+) -> Result<LookupStatus> {
+    let time = read
+        .evidence
+        .activity
+        .as_ref()
+        .ok_or(PolicyError::InvalidActivity)?
+        .unix_millis;
+    let Routing::Matched(routes) = resolve(policy, &read.evidence) else {
+        return Ok(LookupStatus::default());
+    };
+    if routes.is_empty() {
+        return Ok(LookupStatus::default());
+    }
+    let plans = observations::DeliveryRoutes::new(tx, owner, policy, read)?;
+    let mut status = LookupStatus {
+        all_restored: true,
+        ..Default::default()
+    };
+    for (workspace, approvals) in routes {
+        if matches!(check, LookupCheck::Delivery(wanted) if wanted != &workspace) {
+            continue;
+        }
+        let Some((ids, route)) = plans.select(&workspace, &approvals) else {
+            status.all_restored = false;
+            continue;
+        };
+        if restored(tx, &workspace, source, digest, policy.revision)? {
+            status.any_restored = true;
+            continue;
+        }
+        status.all_restored = false;
+        // Local deliveries and retry deadlines only affect dispatch.
+        // Routing checks them again when it commits the page.
+        if matches!(check, LookupCheck::Receipts) {
+            continue;
+        }
+        let retry = retry_at(tx, &workspace, source, policy.revision)?;
+        if pending(tx, &workspace, source)?
+            || retry.is_some_and(|at| at > now_ms())
+            || accepted(tx, &workspace, source, time, digest)?
+        {
+            continue;
+        }
+        if matches!(check, LookupCheck::Delivery(_)) {
+            status.expired_retry = retry;
+            status.delivery = Some(observations::routed_delivery(
+                read,
+                workspace,
+                ids,
+                route,
+                String::new(),
+                read.activity_key()?,
+            )?);
+        } else {
+            status.needed.push(workspace);
+        }
+    }
+    Ok(status)
+}
+
+impl Queue {
     /// Delay only these source lookups under the current grant. Use zero
     /// after a successful lookup with no accepted copy.
     pub async fn defer_lookup(
@@ -290,13 +487,8 @@ impl Queue {
             now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         self.write(move |tx| {
             let owner = &workspace.owner;
-            let policy = observations::require_revision(tx, owner, revision)?;
-            if Queue::paused_in(tx, owner)?
-                || !policy
-                    .approvals
-                    .iter()
-                    .any(|grant| grant.workspace == workspace)
-            {
+            observations::require_revision(tx, owner, revision)?;
+            if Queue::paused_in(tx, owner)? || !PolicyStore::approves_workspace(tx, &workspace)? {
                 return Err(PolicyError::UnavailableChoice);
             }
             let key = serde_json::to_string(&workspace)?;
@@ -331,7 +523,7 @@ impl Queue {
         };
         let owner = first.workspace.owner.clone();
         self.write(move |tx| {
-            let policy = observations::require_revision(tx, &owner, revision)?;
+            observations::require_revision(tx, &owner, revision)?;
             if Queue::paused_in(tx, &owner)? {
                 return Err(PolicyError::UnavailableChoice);
             }
@@ -349,12 +541,7 @@ impl Queue {
             )?;
             for receipt in &receipts {
                 let workspace = &receipt.workspace;
-                if workspace.owner != owner
-                    || !policy
-                        .approvals
-                        .iter()
-                        .any(|grant| grant.workspace == *workspace)
-                {
+                if workspace.owner != owner || !PolicyStore::approves_workspace(tx, workspace)? {
                     return Err(PolicyError::UnavailableChoice);
                 }
                 observations::observation_key(&owner, &receipt.source_id)?;

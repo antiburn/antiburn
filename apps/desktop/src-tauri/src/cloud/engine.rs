@@ -73,7 +73,9 @@ struct Access {
 }
 
 /// Keep a bounded retry delay and reuse the rotated access proof while it is fresh.
-/// The vault already holds the successor. This state never grants request authority.
+/// When `verification` is present, the vault already holds the successor. When it is
+/// absent, the next exchange uses the saved proof. This state never grants request
+/// authority.
 struct RefreshRetry {
     schedule: RetrySchedule,
     verification: Option<RefreshVerification>,
@@ -530,6 +532,16 @@ impl<'a> SharedEngine<'a> {
     }
 }
 
+/// Record a failure that stops sign-in before the browser opens. The stage and
+/// closed failure contain no credential or account data. Cancellation is not a
+/// failure.
+fn log_sign_in_failure(stage: &'static str, failure: Failure) {
+    if failure == Failure::Cancelled {
+        return;
+    }
+    tracing::warn!(stage, ?failure, "Cloud sign-in could not start");
+}
+
 /// Notify views when background work changes account access. Temporary disconnects keep their existing retry path.
 fn background_auth_transition(previous: AuthStatus, next: AuthStatus) -> bool {
     previous != next
@@ -603,7 +615,7 @@ mod device_grant;
 
 #[cfg(all(test, debug_assertions))]
 #[path = "tests/execution_http_integration_tests.rs"]
-mod execution_http_tests;
+pub(super) mod execution_http_tests;
 
 /// A local read error pauses capture without retiring the previous account.
 pub(super) enum IdentityChange<'a> {
@@ -639,6 +651,7 @@ pub struct Engine {
     monotonic_retries: bool,
     offline_receipt_principal: Option<(u64, Session)>,
     clock: Box<dyn Fn() -> i64 + Send>,
+    new_refresh_token: Box<dyn Fn() -> Result<String, Failure> + Send>,
     pub status: AuthStatus,
     pub generation: u64,
     sign_out_marker_failed: bool,
@@ -675,6 +688,7 @@ impl Engine {
             monotonic_retries: true,
             offline_receipt_principal: None,
             clock: Box::new(super::now),
+            new_refresh_token: Box::new(auth::random),
             status: AuthStatus::Idle,
             generation: 0,
             sign_out_marker_failed: false,
@@ -746,6 +760,16 @@ impl Engine {
     pub(super) fn with_clock(mut self, clock: impl Fn() -> i64 + Send + 'static) -> Self {
         self.clock = Box::new(clock);
         self.monotonic_retries = false;
+        self
+    }
+
+    /// Use predictable successors in tests that compare exact proofs.
+    #[cfg(test)]
+    pub(super) fn with_refresh_tokens(
+        mut self,
+        next: impl Fn() -> Result<String, Failure> + Send + 'static,
+    ) -> Self {
+        self.new_refresh_token = Box::new(next);
         self
     }
 
@@ -1051,9 +1075,12 @@ impl Engine {
         account_current: impl Fn() -> bool,
     ) -> Result<Option<(String, Listener, Attempt)>, Failure> {
         if !self.sign_out_marker_failed && self.attempt.is_none() && self.session().is_none() {
-            let (_, record) = self.read_state()?;
+            let (_, record) = self
+                .read_state()
+                .inspect_err(|failure| log_sign_in_failure("read_state", *failure))?;
             if record.phase == Phase::Active && self.status != AuthStatus::ReauthRequired {
-                self.refresh(now, account_current)?;
+                self.refresh(now, account_current)
+                    .inspect_err(|failure| log_sign_in_failure("restore_grant", *failure))?;
                 if self.session().is_some() {
                     return Ok(None);
                 }
@@ -1070,34 +1097,44 @@ impl Engine {
         generation: u64,
     ) -> Result<(String, Listener, Attempt), Failure> {
         let config = self.config.clone().ok_or(Failure::Unavailable)?;
-        let (mut guard, record) = self.read_state()?;
+        let (mut guard, record) = self
+            .read_state()
+            .inspect_err(|failure| log_sign_in_failure("read_state", *failure))?;
         if record.phase == Phase::Active
             && !self.sign_out_marker_failed
             && self.status != AuthStatus::ReauthRequired
         {
+            log_sign_in_failure("active_grant", Failure::Unavailable);
             return Err(Failure::Unavailable);
         }
         // An explicit sign-in replaces any pending listener, including one lost on restart.
         self.attempt = None;
         self.access_update = None;
         self.refresh_retry = None;
-        let mut saved = self.vault.read()?;
-        if saved
-            .as_ref()
-            .is_some_and(|saved| !self.owns_credential(saved))
-        {
-            return Err(Failure::CredentialFailed);
-        }
-        let listener = Listener::bind()?;
+        let mut saved = self
+            .vault
+            .read()
+            .and_then(|saved| match saved {
+                Some(saved) if !self.owns_credential(&saved) => Err(Failure::CredentialFailed),
+                saved => Ok(saved),
+            })
+            .inspect_err(|failure| log_sign_in_failure("read_credential", *failure))?;
+        let listener = Listener::bind()
+            .inspect_err(|failure| log_sign_in_failure("bind_listener", *failure))?;
         if let Some(old) = saved.as_mut().filter(|old| old.replacement.is_some()) {
             select_logout_credential(&record, old);
             if !old.logout_only {
                 old.logout_only = true;
-                self.vault.write(Some(old))?;
+                old.next_refresh_token = None;
+                self.vault
+                    .write(Some(old))
+                    .inspect_err(|failure| log_sign_in_failure("save_credential", *failure))?;
             }
             self.schedule_saved_logout(old, &config);
         }
-        let record = guard.replace(Phase::Pending)?;
+        let record = guard
+            .replace(Phase::Pending)
+            .inspect_err(|failure| log_sign_in_failure("save_state", *failure))?;
         if let Some(old) = saved.filter(|old| !old.logout_only) {
             // The new generation cannot use this proof. A successful approval replaces it.
             let _ = self.vault.write(None);
@@ -1105,7 +1142,8 @@ impl Engine {
         }
         self.sign_out_marker_failed = false;
         let (url, listener, attempt) =
-            Self::browser_attempt(&config, listener, now, record.epoch, generation, None)?;
+            Self::browser_attempt(&config, listener, now, record.epoch, generation, None)
+                .inspect_err(|failure| log_sign_in_failure("create_attempt", *failure))?;
         self.access = None;
         self.attempt = Some(attempt.clone());
         self.status = AuthStatus::Opening;
@@ -1121,8 +1159,12 @@ impl Engine {
         generation: u64,
         account_current: impl Fn() -> bool,
     ) -> Result<Option<(String, Listener, Attempt)>, Failure> {
-        self.refresh(now, account_current)?;
-        let session = self.session().ok_or(Failure::ReauthRequired)?;
+        self.refresh(now, account_current)
+            .inspect_err(|failure| log_sign_in_failure("restore_grant", *failure))?;
+        let session = self
+            .session()
+            .ok_or(Failure::ReauthRequired)
+            .inspect_err(|failure| log_sign_in_failure("restore_grant", *failure))?;
         if !session.needs_access_update() {
             return Ok(None);
         }
@@ -1144,12 +1186,14 @@ impl Engine {
             .clone();
         let (url, listener, attempt) = Self::browser_attempt(
             config,
-            Listener::bind()?,
+            Listener::bind()
+                .inspect_err(|failure| log_sign_in_failure("bind_listener", *failure))?,
             now,
             epoch,
             generation,
             Some(upgrade),
-        )?;
+        )
+        .inspect_err(|failure| log_sign_in_failure("create_attempt", *failure))?;
         self.attempt = Some(attempt.clone());
         self.access_update = Some(AccessUpdateStatus::Waiting);
         Ok(Some((url, listener, attempt)))
@@ -1457,6 +1501,9 @@ impl Engine {
             committed?;
             return Err(Failure::Cancelled);
         }
+        if saved.next_refresh_token.is_some() {
+            self.remove_successor(&saved);
+        }
         self.track_obsolete_grant(&config, &saved.epoch, &saved.refresh_token);
         self.install_access(
             tokens.access_token,
@@ -1704,6 +1751,7 @@ impl Engine {
             issuer: config.issuer.clone(),
             resource: config.resource.clone(),
             refresh_token: tokens.refresh_token.clone(),
+            next_refresh_token: None,
             session: session.clone(),
             replacement: previous
                 .filter(|old| !old.logout_only || !self.saved_logout_finished(old))
@@ -1785,7 +1833,15 @@ impl Engine {
             .and_then(|record| record.closed())
             .and_then(|closed| guard.write(&closed));
         if let Some(old) = previous.filter(|old| old.replacement.is_some()) {
-            let closed = closed.or_else(|_| self.save_logout_only(old));
+            let closed = match closed {
+                Ok(()) => {
+                    if old.next_refresh_token.is_some() {
+                        self.remove_successor(old);
+                    }
+                    Ok(())
+                }
+                Err(_) => self.save_logout_only(old),
+            };
             self.schedule_saved_logout(old, config);
             proofs.retain(|proof| {
                 proof != &old.refresh_token
@@ -1862,8 +1918,8 @@ impl Engine {
         })
     }
 
-    /// Restore or rotate one fixed grant inside the worker. Persist uncertainty
-    /// before exchange; never retry a predecessor after an uncertain response.
+    /// Restore or rotate one fixed grant inside the worker. Retry the saved proof
+    /// after an unknown exchange result. Require sign-in only after a rejection.
     pub fn refresh(&mut self, started_at: i64, current: impl Fn() -> bool) -> Result<(), Failure> {
         let result = self.refresh_grant(started_at, &current);
         let traits = self.pending_traits.take();
@@ -1960,8 +2016,8 @@ impl Engine {
                         if saved.logout_only {
                             return self.finish_logout_only(&mut guard, &record, &saved, &config);
                         }
-                        // A crash can interrupt refresh before the queued
-                        // cleanup starts. The committed proof stays fenced.
+                        // A restart can occur before the queued cleanup of a
+                        // replaced grant completes. The current proof stays fenced.
                         if let Some(saved) = saved.for_epoch(&record.epoch)
                             && let Some(other) = &saved.replacement
                             && is_obsolete(&saved, other)
@@ -2125,23 +2181,64 @@ impl Engine {
 
     /// Commit a matching successor before the independent reads. A restart can
     /// restore the saved grant only through another verified rotation.
+    ///
+    /// Desktop chooses the successor and saves it beside the current proof before
+    /// the request. An unknown result, a failed save, or a restart sends the same
+    /// pair again after a delay. The service returns new access for that pair even
+    /// if it already spent the current proof. Never send a proof with a different
+    /// successor, or without one, because the service then revokes the grant.
+    ///
+    /// Desktop sends nothing if it cannot write auth state. On a full or read-only
+    /// disk, the saved proof stays unused. A rejected proof that Desktop cannot
+    /// mark is not sent again while writes fail.
     fn rotate_refresh(
         &mut self,
         guard: &mut Guard,
-        mut record: Record,
+        record: Record,
         config: &Config,
         credential: &Credential,
         started_at: i64,
         current: &impl Fn() -> bool,
     ) -> Result<(), Failure> {
-        // After dispatch, a lost response can mean the refresh proof was consumed.
-        record.phase = Phase::ReauthRequired;
-        guard.write(&record)?;
+        guard.write(&record).inspect_err(|failure| {
+            tracing::warn!(
+                stage = "save_state",
+                ?failure,
+                "Cloud refresh could not save auth state"
+            );
+        })?;
+        let mut pending = credential.clone();
+        let next = match pending.next_refresh_token.clone() {
+            Some(next) => next,
+            None => {
+                let saved = (self.new_refresh_token)().and_then(|next| {
+                    pending.next_refresh_token = Some(next.clone());
+                    self.vault.write(Some(&pending)).map(|()| next)
+                });
+                match saved {
+                    Ok(next) => next,
+                    Err(_) if !current() => {
+                        self.require_sign_in(guard, record, &pending)?;
+                        return Err(Failure::Cancelled);
+                    }
+                    Err(failure) => {
+                        tracing::warn!(
+                            stage = "save_successor",
+                            ?failure,
+                            "Cloud refresh deferred before the request"
+                        );
+                        return Err(self.defer_exchange(guard, credential, started_at, failure));
+                    }
+                }
+            }
+        };
+        let credential = &pending;
         let refresh = credential.refresh_token.clone();
+        let requested_next = next.clone();
         let exchange_started = std::time::Instant::now();
         let diagnostic = Arc::new(std::sync::OnceLock::new());
         let request_diagnostic = Arc::clone(&diagnostic);
-        let tokens = match self.exchange(
+        let exchanged = self.exchange(
             config,
             move |transport, origin| {
                 let mut detail = None;
@@ -2149,6 +2246,7 @@ impl Engine {
                     origin,
                     &TokenRequest::RefreshToken {
                         refresh_token: &refresh,
+                        next_refresh_token: &requested_next,
                     },
                     &mut detail,
                 );
@@ -2157,48 +2255,51 @@ impl Engine {
             },
             None,
             current,
-        ) {
+        );
+        let tokens = match exchanged {
             Ok(tokens) => tokens,
-            Err(Failure::OfflineBeforeSend) if current() => {
-                record.phase = Phase::Active;
-                guard.write(&record)?;
-                // A cancelled generation cannot reopen a grant during the state write.
+            Err(failure) => {
                 if !current() {
-                    record.phase = Phase::ReauthRequired;
-                    guard.write(&record)?;
+                    // A cancelled generation cannot restore this grant after a restart.
+                    self.require_sign_in(guard, record, credential)?;
                     return Err(Failure::Cancelled);
                 }
                 let detail = diagnostic.get().copied().flatten();
-                tracing::debug!(
-                    stage = "token_exchange",
-                    failure = "before_send",
-                    cause = detail.map(|detail| detail.cause.label()),
-                    http_status = detail.and_then(|detail| detail.status),
-                    elapsed_ms = exchange_started.elapsed().as_millis() as u64,
-                    "Cloud refresh deferred"
-                );
-                self.offline_receipt_principal =
-                    Some((self.generation, credential.session.clone()));
-                return Err(self.defer_refresh(
-                    guard,
-                    &credential.epoch,
-                    None,
-                    started_at,
-                    Failure::OfflineBeforeSend,
-                ));
-            }
-            Err(_) if !current() => return Err(Failure::Cancelled),
-            Err(failure) => {
-                let detail = diagnostic.get().copied().flatten();
-                tracing::warn!(
-                    stage = "token_exchange",
-                    ?failure,
-                    cause = detail.map(|detail| detail.cause.label()),
-                    http_status = detail.and_then(|detail| detail.status),
-                    elapsed_ms = exchange_started.elapsed().as_millis() as u64,
-                    "Cloud refresh requires sign-in"
-                );
-                return Err(Failure::ReauthRequired);
+                let cause = detail.map(|detail| detail.cause.label());
+                let http_status = detail.and_then(|detail| detail.status);
+                let elapsed_ms = exchange_started.elapsed().as_millis() as u64;
+                if !failure.permits_refresh_retry() {
+                    tracing::warn!(
+                        stage = "token_exchange",
+                        ?failure,
+                        cause,
+                        http_status,
+                        elapsed_ms,
+                        "Cloud refresh requires sign-in"
+                    );
+                    self.require_sign_in(guard, record, credential)?;
+                    return Err(Failure::ReauthRequired);
+                }
+                if failure == Failure::OfflineBeforeSend {
+                    tracing::debug!(
+                        stage = "token_exchange",
+                        failure = "before_send",
+                        cause,
+                        http_status,
+                        elapsed_ms,
+                        "Cloud refresh deferred"
+                    );
+                } else {
+                    tracing::warn!(
+                        stage = "token_exchange",
+                        ?failure,
+                        cause,
+                        http_status,
+                        elapsed_ms,
+                        "Cloud refresh result is unknown"
+                    );
+                }
+                return Err(self.defer_exchange(guard, credential, started_at, failure));
             }
         };
         let verification = RefreshVerification {
@@ -2210,7 +2311,7 @@ impl Engine {
         if !current()
             || tokens.validate(config, now).is_err()
             || !tokens.matches_grant(&credential.session)
-            || tokens.refresh_token == credential.refresh_token
+            || tokens.refresh_token != next
         {
             return self.reject_refresh(guard, config, tokens, credential, current);
         }
@@ -2218,35 +2319,71 @@ impl Engine {
         // Save the successor with the last verified binding before the read-only
         // checks. Restart can rotate the successor, but cannot use unverified access.
         let successor = Credential {
-            refresh_token: tokens.refresh_token.clone(),
+            refresh_token: next,
+            next_refresh_token: None,
             ..credential.clone()
         };
-        if self.vault.write(Some(&successor)).is_err() {
+        let saved = self.vault.write(Some(&successor));
+        if !current() {
+            return self.reject_refresh(guard, config, tokens, credential, current);
+        }
+        if let Err(failure) = saved {
+            // The vault still has the pair, so the next exchange can repeat it.
             tracing::warn!(
                 stage = "save_credential",
                 "Cloud refresh could not save the credential"
             );
-            self.discard_tokens(guard, config, tokens, Some(credential))?;
-            return Err(Failure::CredentialFailed);
-        }
-        record.phase = Phase::Active;
-        if !current() {
-            return self.reject_refresh(guard, config, tokens, credential, current);
-        }
-        if let Err(failure) = guard.write(&record) {
-            tracing::warn!(
-                stage = "save_state",
-                ?failure,
-                "Cloud refresh could not save auth state"
-            );
-            self.discard_tokens(guard, config, tokens, Some(credential))?;
-            return Err(failure);
+            return Err(self.defer_exchange(guard, credential, started_at, failure));
         }
         self.verify_refresh(guard, config, &successor, verification, started_at, current)
     }
 
-    /// Retry read-only checks on demand. Bound the request rate without holding a
-    /// worker or the engine lock between attempts.
+    /// Stop all later use of this proof for access. If the state write fails, mark
+    /// the saved proof for logout only. An active record with a usable proof would
+    /// send the same request on each recovery check.
+    fn require_sign_in(
+        &self,
+        guard: &mut Guard,
+        mut record: Record,
+        credential: &Credential,
+    ) -> Result<(), Failure> {
+        record.phase = Phase::ReauthRequired;
+        if guard.write(&record).is_err() {
+            return self.save_logout_only(credential);
+        }
+        if credential.next_refresh_token.is_some() {
+            self.remove_successor(credential);
+        }
+        Ok(())
+    }
+
+    /// Save a credential without its successor, so that an older app version can
+    /// read it. Call this only after the saved state stops the use of its proof.
+    fn remove_successor(&self, credential: &Credential) {
+        let mut closed = credential.clone();
+        closed.next_refresh_token = None;
+        if self.vault.write(Some(&closed)).is_err() {
+            tracing::warn!(
+                stage = "remove_successor",
+                "Cloud could not remove the successor"
+            );
+        }
+    }
+
+    /// Keep the grant bound and wait before the next exchange of its saved proof.
+    fn defer_exchange(
+        &mut self,
+        guard: &Guard,
+        credential: &Credential,
+        checked_at: i64,
+        failure: Failure,
+    ) -> Failure {
+        self.offline_receipt_principal = Some((self.generation, credential.session.clone()));
+        self.defer_refresh(guard, &credential.epoch, None, checked_at, failure)
+    }
+
+    /// Save the delay before the next exchange or verification. Bound the request
+    /// rate without holding a worker or the engine lock between attempts.
     fn defer_refresh(
         &mut self,
         guard: &Guard,
@@ -2407,6 +2544,7 @@ impl Engine {
         // A cancelled callback might have replaced the saved entry already.
         let mut closed = credential.clone();
         closed.logout_only = true;
+        closed.next_refresh_token = None;
         self.vault.write(Some(&closed))
     }
 
@@ -2458,6 +2596,10 @@ impl Engine {
         let unknown_credential = previous.phase == Phase::SignedOut
             && !previous.epoch.starts_with("closed-")
             && saved.is_err();
+        let stored_successor = matches!(
+            &saved,
+            Ok(Some(saved)) if saved.next_refresh_token.is_some()
+        );
         // After state loss, bind cleanup to the credential under the profile lock.
         // A repeated sign-out must keep an existing closed generation's fence.
         let saved = saved.map(|saved| {
@@ -2484,6 +2626,9 @@ impl Engine {
                         return if closed.is_err() {
                             self.save_logout_only(&saved).map(|()| false)
                         } else {
+                            if stored_successor {
+                                self.remove_successor(&saved);
+                            }
                             Ok(false)
                         };
                     }

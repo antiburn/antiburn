@@ -451,6 +451,38 @@ impl FileFixture {
 }
 
 #[test]
+fn claude_resumed_cli_selects_live_results_by_the_callers_reported_speed() {
+    let definition =
+        LOCAL_RESULT_CHECK.replace("  tool_result:", "  tool_result: {fast_mode: true}");
+    for (speed, selected) in [("fast", true), ("standard", false), ("unknown", false)] {
+        let mut fixture =
+            FileFixture::with_source(SourceFormat::ClaudeJsonl, &definition, false, false, true);
+        let bridge = json!({"type":"system","subtype":"bridge_status","uuid":"bridge","parentUuid":"root",
+            "sessionId":"session","cwd":"/repo","isSidechain":false,"version":"2.1.309","entrypoint":"cli",
+            "isMeta":false,"content":"Connected"});
+        let (call, result) = fixture.result_records(0, false);
+        let mut call: Value = serde_json::from_str(&call).unwrap();
+        call["parentUuid"] = json!("bridge");
+        call["version"] = json!("2.1.309");
+        call["message"]["usage"] = json!({"speed":speed});
+        fixture.append_bytes(format!("{bridge}\n{call}\n").as_bytes());
+        fixture.publish(NOW + 1);
+        fixture.sync();
+        fixture.reopen();
+        fixture.engine.recover_pending().unwrap();
+        fixture.append_bytes(result.replace("2.1.278", "2.1.309").as_bytes());
+        let page = fixture.publish(NOW + 2);
+        assert!(page.results[0].live_eligible);
+        fixture.sync();
+        if selected {
+            fixture.settle_local_result(NOW + 2, "success", 1);
+        } else {
+            fixture.assert_local_not_due(NOW + 2);
+        }
+    }
+}
+
+#[test]
 fn native_file_appends_save_local_status_after_an_incomplete_record_and_restart() {
     for source_format in [
         SourceFormat::ClaudeJsonl,

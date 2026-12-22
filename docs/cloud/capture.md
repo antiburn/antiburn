@@ -54,6 +54,8 @@ with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
 The worker can run without Tauri or a local session index. The Desktop folder
 editor supplies the current [folder policy](desktop-contract.md#destination-and-content-consent)
 and binds each approval to exact provider source scopes in the verified inventory.
+Desktop can extend an existing rule to a [new Claude project store](desktop-contract.md#source-access-and-discovery-limits)
+after it checks the store and current access. This does not approve a new folder.
 
 ### Select sessions and resume discovery
 
@@ -238,8 +240,8 @@ historical directory identity.
 Discovery accepts one explicitly authorized source: a Claude `projects/<project>`
 directory, a Codex rollout file, a Pi session file, an OpenCode database, or a
 [supported Cursor source](cursor.md).
-It never finds a home directory. Tests read only public synthetic fixtures and
-files they create in temporary directories. The host owns current source access
+It never finds a home directory. Automated tests read only public synthetic
+fixtures and files they create in temporary directories. The host owns current source access
 policy, selected sources, consent, and scheduling.
 
 The host assigns one stable `source_scope_id` per account and device-local source
@@ -415,8 +417,12 @@ Desktop host finds candidate rollouts and checks current source access.
 [`reopen_pi`](pi.md) admits one explicitly authorized Pi JSONL file. The exact
 filename suffix and bounded first `session` header must match the expected
 native session ID. The library exports the whole file, including recorded
-branches and tool results, without assigning worker IDs or following parent
-references.
+branches and tool results. `Candidate::reopen_pi_child` verifies a separate
+worker transcript against an independently discovered parent. The locator
+stores the child file and the verified parent IDs in order, starting with the
+immediate parent. The host must authorize each file before reopening the chain.
+The reader derives filenames from the layout and never opens a path from a
+header or tool result.
 
 ### Cursor sources
 
@@ -424,6 +430,8 @@ The [Cursor source contract](cursor.md) defines the IDE composer and CLI transcr
 ownership rules. Both require current project admission. Capture rechecks the
 recorded folder after reservation. The library exports exact CLI transcript
 bytes or selected IDE rows, not database copies or normalized local sessions.
+Cursor CLI child locators keep the exact file under `subagents/`. Ordinary
+CLI locators keep the provider root. Both require independent chat metadata.
 
 ### OpenCode SQLite
 
@@ -634,7 +642,13 @@ History completeness remains `unknown`.
 ### Relationships
 
 `unknown` means that capture has no accepted direct relationship proof. For
-Claude, `child` names the parent source key from the exact subagents layout. A root `fork` needs
+Claude, `child` names the root from the subagents layout or the agent that
+owns a verified nested launch. Desktop rechecks the family inventory and
+file generations before it records a [Claude launch claim](capture-metadata.md#claude-launch-claims).
+Competing companions leave the relationship `unknown`. If a non-fork
+companion names a `parentAgentId` without a `toolUseId`, keep the parent
+unknown. The directory layout alone cannot override that claim. Only a verified
+launch with one claimant can establish `unique`. A root `fork` needs
 an owned native `forkedFrom.sessionId`. A child `fork` needs its exact companion's
 `isFork: true` and unprefixed `parentAgentId`. Self-references and conflicting
 owned fork evidence do not prove a fork edge. Similar text, timestamps, or
@@ -642,10 +656,10 @@ repository association do not establish lineage. A parent edge does not imply
 that the parent was captured.
 
 OpenCode takes `parent_session_id` and `fork_session_id` from the same snapshot as
-its native rows. A valid fork takes precedence when both edges exist; both raw
-columns remain in source. Parent keys stay in the selected database namespace and
-host scope. Missing columns, absent edges, and self-references do not prove a
-relationship. A relationship never reads parent content or grants access to it.
+its native rows. Capture rejects self-references and rows that name both a
+parent and a fork. Parent keys stay in the selected database namespace and
+host scope. Missing columns and absent edges do not prove a relationship.
+A relationship grants no access to the parent.
 
 ## Typed optional metadata sections
 
@@ -820,6 +834,14 @@ Progress separates total compressed bytes, required transfer bytes, reused
 bytes, and server-confirmed upload bytes. Before negotiation,
 `negotiated: false` means the transfer/reuse split is unknown. These counters do
 not establish integrity acceptance. Plan and confirmed status survive restart.
+
+The worker can send two parts during one claim. It saves the first receipt
+before sending the second part. Only a receipt for the same unexpired attempt
+can replace the next status check. The worker rechecks access, approval,
+priority, and shutdown before it continues. It yields to newer ready work
+unless the other transfer slot already owns that work. After a restart or an
+uncertain response, it checks service status again. A pending finalization releases
+the transfer slot and delays the first repeat poll by 250 ms.
 
 Completion intent is durable before submission. A lost completion response may
 repeat only the same idempotent request. Once submission succeeds, later library

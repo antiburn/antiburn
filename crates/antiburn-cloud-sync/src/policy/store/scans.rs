@@ -17,6 +17,9 @@ pub struct CoverageScan {
 pub struct ObservationFence {
     source_key: String,
     generation: i64,
+    /// The reader binds this digest to the current read only. A new fence
+    /// must never inherit a previous reader's parent evidence.
+    pub(crate) relationship_digest: Option<String>,
 }
 
 impl ObservationFence {
@@ -133,14 +136,14 @@ impl PolicyStore {
         require_results: bool,
     ) -> Result<Coverage> {
         let mut select = tx.prepare(
-            "SELECT c.coverage
+            "SELECT DISTINCT c.coverage
              FROM cloud_policy_approval a
              JOIN cloud_policy_account p USING (owner)
              LEFT JOIN cloud_policy_coverage c
                  ON c.approval_id = a.id AND c.revision = p.revision AND c.scan_generation > 0
-             WHERE a.owner = ?1",
+             WHERE a.owner = ?1 AND (?2 OR c.coverage IS NOT NULL)",
         )?;
-        let mut rows = select.query([encode(owner)?])?;
+        let mut rows = select.query(params![encode(owner)?, require_results])?;
         while let Some(row) = rows.next()? {
             let Some(saved): Option<String> = row.get(0)? else {
                 coverage.discovering |= require_results;
@@ -198,6 +201,7 @@ impl PolicyStore {
         Ok(generation.map(|generation| ObservationFence {
             source_key: source_key.to_owned(),
             generation,
+            relationship_digest: None,
         }))
     }
 

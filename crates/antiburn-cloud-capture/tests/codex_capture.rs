@@ -214,6 +214,76 @@ fn reject_synthetic_spawn(_: &Path, _: &str, payload: &str) -> Result<()> {
 }
 
 #[test]
+fn side_chat_and_conflicting_origins_never_supply_a_spawn_edge() {
+    let (_temporary, root) = temporary();
+    let rollout = root.join("rollout-side.jsonl");
+    let spool_path = root.join("spool");
+    let mut spool = Spool::open(&spool_path, Limits::default()).unwrap();
+    let spawn = json!({"subagent":{"thread_spawn":{"parent_thread_id":"other"}}});
+    for (capture_id, origin, attached, source) in [
+        ("side", "tui_side_chat", true, json!("cli")),
+        ("conflict", "tui_side_chat", true, spawn.clone()),
+        ("attached", "subagent", true, spawn.clone()),
+        ("user", "user", false, spawn),
+    ] {
+        let header = json!({"type":"session_meta","payload":{
+            "id":"side","source":source,"thread_source":origin,
+            "attached_thread":attached,"forked_from_id":"main"
+        }});
+        let bytes = [format!("{header}\n").as_bytes(), SPAWN].concat();
+        fs::write(&rollout, &bytes).unwrap();
+        let candidate = candidate(&rollout, "side");
+        let identity = identity(&candidate, capture_id);
+        let manifest = spool
+            .capture(
+                identity.clone(),
+                &candidate,
+                MetadataSections::new(),
+                &mut Reservation(|_| {}),
+            )
+            .unwrap()
+            .manifest
+            .unwrap();
+        assert_eq!(
+            expanded(&spool_path, &identity, &manifest.streams[0]),
+            bytes
+        );
+        let metadata: CaptureMetadata =
+            serde_json::from_slice(&expanded(&spool_path, &identity, &manifest.streams[1]))
+                .unwrap();
+        assert_eq!(metadata.native_session_id, "side");
+        assert_eq!(metadata.native_agent_id, None);
+        assert_eq!(
+            metadata.relationship,
+            Relationship::Fork {
+                parent_source_id: "synthetic-root/codex/main".into(),
+                proof: "codex-session-meta-fork-v1".into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn guardian_exclusion_uses_the_owned_header_even_with_a_copied_spawn() {
+    let (_temporary, root) = temporary();
+    let rollout = root.join("rollout-review.jsonl");
+    let header = json!({"type":"session_meta","payload":{
+        "id":"review","source":{"subagent":{"other":"guardian"}},
+        "thread_source":"guardian_review"
+    }});
+    fs::write(&rollout, [format!("{header}\n").as_bytes(), SPAWN].concat()).unwrap();
+    let result =
+        reopen_codex_with_policy(&rollout, "review", &Limits::default(), |_, id, payload| {
+            let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(id, "review");
+            assert_eq!(payload["source"]["subagent"]["other"], "guardian");
+            assert_eq!(payload["thread_source"], "guardian_review");
+            Err(Error::SourceExcluded)
+        });
+    assert!(matches!(result, Err(Error::SourceExcluded)));
+}
+
+#[test]
 fn automatic_policy_checks_admission_and_the_pin_before_reserve() {
     let (_temporary, root) = temporary();
     let rollout = root.join("rollout-synthetic-spawn.jsonl");
@@ -264,6 +334,7 @@ fn frozen_codex_policy_uses_the_saved_identity_and_checked_header() {
 
     fs::write(&rollout, header("synthetic-spawn", &root)).unwrap();
     let locator = SourceLocator {
+        pi_parent_ids: Vec::new(),
         format: CaptureSourceKind::CodexJsonl,
         location: rollout,
         native_session_id: "synthetic-spawn".into(),

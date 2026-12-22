@@ -218,11 +218,7 @@ pub enum Routing {
 /// export and saves the qualifying grant IDs before dispatch.
 pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
     let mut destinations: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    let mut approvals = policy
-        .approvals
-        .iter()
-        .filter(|approval| approval.source_scope == source.source_scope)
-        .peekable();
+    let mut approvals = policy.approvals_for_scope(&source.source_scope).peekable();
     if approvals.peek().is_none() {
         return Routing::Matched(destinations);
     }

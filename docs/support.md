@@ -332,6 +332,14 @@ Built-in checks use the evidence saved for each session. Open a session to
 see which checks ran. Incomplete records can support a finding without
 proving a pass. Check the reason shown for each unassessed check.
 
+While a session changes, its card keeps the counts from the last completed
+Burn checks. Hover over the counts to see which checks ran. A previous pass
+does not put the session in the **Passing** filter. Before the first result,
+the card can show **Waiting for burn checks**.
+
+If a Claude session contains only commands, the card can show **No assistant
+replies**. These checks need at least one assistant reply to give a verdict.
+
 Installed checks use new activity after activation. Loading a definition
 does not run it against older sessions. Check **Settings → Checks →
 Model-based checks** for the selected connection and **Run checks**.
@@ -456,9 +464,9 @@ limits. It does not pause workspace sync or change analytics settings.
 ### Notifications
 
 **Notifications are local.** Antiburn shows them in its own small notification
-window. It notifies you before an automatic update, when free disk space drops
-below your threshold on macOS, and when usage reaches a milestone. You can
-send a test notification from Settings.
+window. It notifies you before an automatic update and when usage reaches a
+milestone. In **Settings > Notifications**, you can choose usage milestones
+and send a test notification.
 Milestones need live readings, so they fire only while Settings → Usage is
 set to refresh. By default, they fire at every 10% of a limit and compare
 limit used with time elapsed in that limit's window. Settings → Notifications

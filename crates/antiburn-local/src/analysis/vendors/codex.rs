@@ -255,7 +255,7 @@ impl CodexSessionReader {
     }
 
     /// Streams a file from a verified [`StreamSnapshot`], restoring
-    /// [`CodexStreamState`] from `resume.adapter` and reading only the bytes
+    /// [`CodexStreamState`] from `resume.adapter` and parsing only the bytes
     /// past `resume.resume.offset`. Mirrors
     /// [`crate::analysis::vendors::claude::ClaudeSessionReader::visit_claimed_resumed`]
     /// exactly; see its doc comment for the full read/recheck/snapshot shape.
@@ -268,7 +268,7 @@ impl CodexSessionReader {
     /// `agent_message` addressed to the child might still arrive). A
     /// snapshot taken at that point would not reproduce a full pass, so
     /// this method reports `resume: None` whenever ownership is still
-    /// `Pending` or a legacy usage sample still awaits its response
+    /// `Pending`, the final line lacks a newline, or a legacy usage sample still awaits its response
     /// right before `finish` — even though `outcome` is
     /// [`VisitOutcome::AcceptedFull`] and the sink still finishes normally.
     /// The next change to this source costs one full pass instead of a
@@ -290,8 +290,12 @@ impl CodexSessionReader {
             let RawSource::File(path) = &input.source else {
                 anyhow::bail!("a claimed Codex source must be a file");
             };
-            let mut pinned = match PinnedSource::open_resumed(path, claim.clone(), &resume.resume)?
-            {
+            let mut pinned = match PinnedSource::open_resumed_with_cancel(
+                path,
+                claim.clone(),
+                &resume.resume,
+                cancel,
+            )? {
                 Ok(pinned) => pinned,
                 Err(reason) => {
                     return Ok(ResumedVisit {
@@ -334,7 +338,7 @@ impl CodexSessionReader {
             let pending = state.ownership == ForkOwnership::Pending
                 || !state.pending_rows.is_empty()
                 || state.pending_usage.is_some();
-            let settled_resume = if pending {
+            let settled_resume = if pending || !pinned.at_record_boundary() {
                 None
             } else {
                 let adapter = postcard::to_allocvec(&(&state, state.cumulative_usage))
@@ -481,8 +485,11 @@ struct CodexStreamState {
     #[serde(skip)]
     pending_usage: Option<Box<NormalizedEvent>>,
     started_at_ms: Option<i64>,
-    owned_usage_seen: bool,
-    effort_seen: bool,
+    // Keep the two boolean slots in existing live cursors. Per-turn rows own effort coverage.
+    #[serde(rename = "owned_usage_seen")]
+    legacy_owned_usage_seen: bool,
+    #[serde(rename = "effort_seen")]
+    legacy_effort_seen: bool,
     /// Sticky once true: an owned usage object has carried a
     /// [`CACHE_WRITE_ALIAS_KEYS`] key. See `usage_carries_cache_write`.
     cache_write_tokens_available: bool,
@@ -595,6 +602,15 @@ impl CodexStreamState {
         let record_type = value.get("type").and_then(Value::as_str);
 
         if record_type == Some("session_meta") {
+            if record_index == 0 && value["payload"]["id"] == self.session_id {
+                sink.record(NormalizedRecord::Observation(Box::new(
+                    EvidenceObservation::CodexThreadIdentity,
+                )));
+            } else {
+                sink.record(NormalizedRecord::Observation(Box::new(
+                    EvidenceObservation::CodexJoinUnavailable,
+                )));
+            }
             if self.started_at_ms.is_none() {
                 self.started_at_ms = value
                     .pointer("/payload/timestamp")
@@ -713,6 +729,9 @@ impl CodexStreamState {
         self.pending_rows.push(value);
 
         if addressed_to_child {
+            sink.record(NormalizedRecord::Observation(Box::new(
+                EvidenceObservation::CodexOwnedChild,
+            )));
             let owned_start = self
                 .pending_owned_start
                 .unwrap_or(self.pending_rows.len() - 1);
@@ -786,7 +805,6 @@ impl CodexStreamState {
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
         let is_token_count = is_token_count_record(record_type, payload_type);
         let is_usage_record = is_token_count || record_type == Some("token_usage_record");
-        // Child requests inherit the explicit controls from the parent history.
         self.observe_model_and_effort(&value, usage_is_owned);
         if usage_is_owned {
             if self.context_window.is_none() {
@@ -801,12 +819,37 @@ impl CodexStreamState {
                     EvidenceObservation::SubagentSpawn {
                         ts_ms: value.get("timestamp").and_then(parse_ts),
                         parent_model: self.current_model.clone(),
-                        parent_call_id: None,
+                        parent_call_id: value["payload"]["call_id"].as_str().map(str::to_owned),
                         child_model: None,
                         provenance: RelationProvenance::SpawnAgentCall,
                         config_binding: None,
                     },
                 )));
+            }
+            if record_type == Some("event_msg") && payload_type == Some("collab_agent_spawn_end") {
+                let payload = &value["payload"];
+                let link = match (
+                    payload["call_id"].as_str(),
+                    payload["new_thread_id"].as_str(),
+                ) {
+                    (Some(call), Some(thread))
+                        if payload["sender_thread_id"] == self.session_id
+                            && thread != self.session_id
+                            && [call, thread].iter().all(|id| {
+                                !id.is_empty()
+                                    && id.trim() == *id
+                                    && id.len() <= crate::analysis::evidence::EVIDENCE_STRING_CAP
+                                    && !id.chars().any(char::is_control)
+                            }) =>
+                    {
+                        EvidenceObservation::CodexSpawnEnd {
+                            call_id: call.to_owned(),
+                            thread_id: thread.to_owned(),
+                        }
+                    }
+                    _ => EvidenceObservation::CodexJoinUnavailable,
+                };
+                sink.record(NormalizedRecord::Observation(Box::new(link)));
             }
             if let Some(observation) =
                 task_complete_observation(&value, self.current_model.as_deref())
@@ -840,7 +883,6 @@ impl CodexStreamState {
                 if event.usage == Usage::default() {
                     return;
                 }
-                self.owned_usage_seen = true;
                 if is_token_count {
                     self.pending_usage = Some(Box::new(event));
                     return;
@@ -1368,12 +1410,17 @@ impl CodexStreamState {
 
     fn observe_model_and_effort(&mut self, value: &Value, usage_is_owned: bool) {
         let record_type = value.get("type").and_then(Value::as_str);
+        // The child header precedes the replay. Keep its provider, but never
+        // apply the parent's model, effort, or tier to an owned request.
+        let child_header = record_type == Some("session_meta")
+            && (value["payload"]["thread_source"] == "subagent"
+                || value["payload"]["forked_from_id"].is_string());
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
         let settings =
             record_type == Some("event_msg") && payload_type == Some("thread_settings_applied");
-        let provider = if record_type == Some("session_meta") {
+        let provider = if record_type == Some("session_meta") && (usage_is_owned || child_header) {
             value.pointer("/payload/model_provider")
-        } else if settings {
+        } else if settings && usage_is_owned {
             value.pointer("/payload/thread_settings/model_provider_id")
         } else {
             None
@@ -1382,6 +1429,13 @@ impl CodexStreamState {
             // An invalid explicit provider must not select the catalog's default route.
             self.current_provider =
                 Some(codex_control_value(provider).unwrap_or_else(|| "<unknown>".to_owned()));
+        }
+        if !usage_is_owned {
+            return;
+        }
+        if record_type == Some("response_item") && payload_type == Some("configuration_update") {
+            self.current_thinking_mode = configuration_effort(value).and_then(codex_control_value);
+            return;
         }
         if settings
             && value
@@ -1432,7 +1486,7 @@ impl CodexStreamState {
             .find_map(|pointer| value.pointer(pointer))
         {
             self.current_model = codex_control_value(next_model);
-            if usage_is_owned && self.model.is_none() {
+            if self.model.is_none() {
                 self.model = self.current_model.clone();
             }
         }
@@ -1448,9 +1502,6 @@ impl CodexStreamState {
         .find_map(|pointer| value.pointer(pointer))
         {
             self.current_thinking_mode = codex_control_value(next_mode);
-        }
-        if usage_is_owned && self.current_thinking_mode.is_some() {
-            self.effort_seen = true;
         }
     }
 
@@ -1486,12 +1537,11 @@ impl CodexStreamState {
             sink.record(NormalizedRecord::MetricsEvent(event));
         }
         self.completed.finish(sink);
-        let coverage_gaps =
-            if self.fork_attribution_incomplete || (self.owned_usage_seen && !self.effort_seen) {
-                vec![PartialReason::AttributionIncomplete]
-            } else {
-                Vec::new()
-            };
+        let coverage_gaps = if self.fork_attribution_incomplete {
+            vec![PartialReason::AttributionIncomplete]
+        } else {
+            Vec::new()
+        };
         if let Some(version) = self.context.harness_version() {
             sink.record(NormalizedRecord::Observation(Box::new(
                 EvidenceObservation::HarnessVersion {
@@ -1864,7 +1914,7 @@ fn is_spawn_agent_call(
 /// payloads, and `response_item`/`agent_message` are proven eventless by
 /// shape alone: their own evidence-bearing fields — `turn_context.model` /
 /// `.effort`, `thread_settings_applied.thread_settings.service_tier` — are
-/// read by `observe_model_and_effort` / `service_tier_speed` on every record,
+/// read by `observe_model_and_effort` / `service_tier_speed` on owned records,
 /// before this predicate ever runs, so nothing about them is left unproven.
 ///
 /// `item_completed`, web-search lifecycle events, and top-level inter-agent
@@ -1897,7 +1947,23 @@ fn is_spawn_agent_call(
 /// the scalar-key scan for those two names only.
 fn is_recognized_eventless(record: &Value) -> bool {
     is_protocol_record(record["type"].as_str(), record["payload"]["type"].as_str())
+        || configuration_effort(record).is_some()
         || is_tool_declaration(record)
+}
+
+/// Codex applies this control at its position in history. Models can define
+/// their own effort names. Keep unexpected evidence visible to the strict scan.
+fn configuration_effort(record: &Value) -> Option<&Value> {
+    let payload = &record["payload"];
+    let reasoning = &payload["reasoning"];
+    let effort = &reasoning["effort"];
+    (record["type"] == "response_item"
+        && payload["type"] == "configuration_update"
+        && is_control_envelope(record)
+        && payload.as_object()?.len() == 2
+        && reasoning.as_object()?.len() == 1
+        && !effort.as_str()?.trim().is_empty())
+    .then_some(effort)
 }
 
 /// Developer tool schemas describe available tools. They are not calls.
@@ -1907,20 +1973,7 @@ fn is_tool_declaration(record: &Value) -> bool {
     record["type"] == "response_item"
         && payload["type"] == "additional_tools"
         && payload["role"] == "developer"
-        && declaration_fields(
-            record,
-            &["type", "timestamp", "id", "payload", "ordinal", "metadata"],
-        )
-        && record.get("metadata").is_none_or(|metadata| {
-            declaration_fields(
-                metadata,
-                &[
-                    "client_authored",
-                    "history_sequence",
-                    "sampled_through_sequence",
-                ],
-            )
-        })
+        && is_control_envelope(record)
         && declaration_fields(payload, &["type", "role", "id", "tools"])
         && payload["tools"].as_array().is_some_and(|groups| {
             groups.iter().all(|group| {
@@ -1931,6 +1984,22 @@ fn is_tool_declaration(record: &Value) -> bool {
                         .is_some_and(|tools| tools.iter().all(is_declared_tool))
             })
         })
+}
+
+fn is_control_envelope(record: &Value) -> bool {
+    declaration_fields(
+        record,
+        &["type", "timestamp", "id", "payload", "ordinal", "metadata"],
+    ) && record.get("metadata").is_none_or(|metadata| {
+        declaration_fields(
+            metadata,
+            &[
+                "client_authored",
+                "history_sequence",
+                "sampled_through_sequence",
+            ],
+        )
+    })
 }
 
 fn declaration_fields(value: &Value, allowed: &[&str]) -> bool {
@@ -2197,6 +2266,7 @@ const CODEX_SCALAR_EVIDENCE_KEYS: &[&str] = &[
 /// through a `(type, payload.type)` combination `record_to_event` does not
 /// (yet) match.
 const CODEX_DISPATCHED_TYPES: &[&str] = &[
+    "configuration_update",
     "message",
     "reasoning",
     "function_call_output",
@@ -3909,7 +3979,11 @@ mod tests {
         // The guard rejects calls and usage outside those schemas.
         // Both readers defer legacy usage until they can compare response
         // evidence. This changes no eventless or inertness rules.
-        const EXPECTED_FINGERPRINT: u64 = 3_659_750_632_735_711_775;
+        // Per-turn effort coverage replaces the session-wide effort flag.
+        // The launch join reads only protocol fields on known event types.
+        // The ownership check uses the existing session header and fork fields.
+        // Only the exact configuration update shape can supply nested effort.
+        const EXPECTED_FINGERPRINT: u64 = 5_064_105_450_883_755_312;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
@@ -4897,12 +4971,8 @@ mod tests {
         assert_eq!(event.speed, None);
     }
 
-    /// A `thread_settings_applied` record in the copied parent-history prefix
-    /// of a subagent rollout — the part `ForkOwnership::Pending` buffers and
-    /// attributes to no one — must still set the speed the child's later,
-    /// owned turns inherit. See `service_tier_speed`'s call in `process_value`.
     #[test]
-    fn a_tier_set_in_the_replayed_parent_prefix_reaches_the_child_s_owned_turns() {
+    fn replayed_parent_settings_do_not_supply_speed_for_owned_child_turns() {
         let jsonl = concat!(
             r#"{"timestamp":"2026-08-05T10:00:00Z","type":"session_meta","payload":{"id":"synthetic-child","thread_source":"subagent","agent_path":"worker","source":"cli"}}"#,
             "\n",
@@ -4940,13 +5010,13 @@ mod tests {
             .iter()
             .find(|event| event.model.as_deref() == Some("gpt-child"))
             .expect("the child's owned token_count turn is emitted");
-        assert_eq!(owned_event.speed.as_deref(), Some("fast"));
+        assert_eq!(owned_event.speed, None);
         assert!(
             session
                 .events
                 .iter()
                 .filter(|event| event.usage.output_tokens > 0)
-                .all(|event| event.speed.as_deref() == Some("fast"))
+                .all(|event| event.speed.is_none())
         );
     }
 
@@ -5172,11 +5242,7 @@ mod tests {
         /// start: [`PinnedSource::open_resumed`]'s offset-zero case.
         fn fresh_snapshot() -> StreamSnapshot {
             snapshot_from(AdapterResume {
-                point: ResumePoint {
-                    offset: 0,
-                    tail_hash: head_hash_of(&[]),
-                    tail_len: 0,
-                },
+                point: ResumePoint::default(),
                 adapter: CodexSessionReader::empty_adapter_snapshot(),
             })
         }
@@ -5646,11 +5712,7 @@ mod tests {
             let adapter_bytes =
                 postcard::to_allocvec(&state).expect("a populated CodexStreamState always encodes");
             let snapshot = snapshot_from(AdapterResume {
-                point: ResumePoint {
-                    offset: 0,
-                    tail_hash: head_hash_of(&[]),
-                    tail_len: 0,
-                },
+                point: ResumePoint::default(),
                 adapter: crate::analysis::resume::AdapterSnapshot(adapter_bytes),
             });
 

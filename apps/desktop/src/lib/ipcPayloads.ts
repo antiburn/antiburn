@@ -25,9 +25,6 @@ export type OnboardingState =
 /** Where the notification window appears. `menuBar` is macOS-only. */
 export type NudgePlacement = "menuBar" | "topRight"
 
-/** When the menu bar shows the free-disk-space number. */
-export type DiskSpaceDisplay = "always" | "whenLow" | "never"
-
 /** Selected usage-milestone percentages for one window class. */
 export type Milestones = number[]
 
@@ -86,12 +83,6 @@ export interface AppSettings {
    * the check is an opt-in.
    */
   nudgesRespectDnd: boolean
-  /** When the menu bar shows the free-disk-space number. */
-  diskSpaceDisplay: DiskSpaceDisplay
-  /** Free space, in GB, below which the disk counts as low (5–2000). */
-  diskSpaceThresholdGb: number
-  /** Notify once each time free space drops below the threshold. */
-  notifyDiskSpaceLow: boolean
   /** Five-hour-window milestones. Only fire while live usage is enabled. */
   milestones5h: Milestones
   /** Weekly-window milestones. */
@@ -247,18 +238,15 @@ interface AgentScanState {
 export type ScanPhase = "idle" | "finding" | "reading" | "saving"
 
 /**
- * One agent's count for the current or most recent pass. Mirrors Rust
- * `AgentFoundCount`. Before the pass reaches `"saving"`, `sessions` is
- * discovery's candidate-file count; from `"saving"` on, it is the number of
- * sessions the read stage admitted for this agent.
+ * One agent's admitted sessions during a full scan, then its current index count.
+ * Mirrors Rust `AgentFoundCount`.
  */
 export interface AgentFoundCount {
   /** The agent's discovery slug. Map this to a display label with
    *  `agentDisplayName` before rendering it. */
   agent: string
   sessions: number
-  /** Whether this agent's search has finished. Stays `true` while the read
-   *  stage later replaces `sessions` with the admitted count. */
+  /** Whether the scan has reconciled this agent with the index. */
   done: boolean
 }
 
@@ -291,6 +279,7 @@ interface ReadProgress {
 interface ReadGateCounts {
   kept: number
   excluded: number
+  childTranscripts?: number
 }
 
 /** What a scan is doing, or last did. Mirrors Rust `ScanStatus`. */
@@ -320,8 +309,7 @@ export interface ScanStatus {
   foundByAgent: AgentFoundCount[]
   /** Progress through the metadata-read stage. */
   read: ReadProgress
-  /** The read stage's repository gate outcome. `null` until a pass has
-   *  completed that stage at least once. */
+  /** Admission results so far. Null before the first read update. */
   gate: ReadGateCounts | null
   /** Legacy historical-scan progress. Current desktop builds report null. */
   history?: ScanHistoryProgress | null

@@ -295,24 +295,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     aliases: ["notification placement"],
     platform: "macos",
   },
-  diskDisplay: {
-    pane: "notifications",
-    label: "Show in menu bar",
-    aliases: ["disk space display"],
-    platform: "macos",
-  },
-  diskThreshold: {
-    pane: "notifications",
-    label: "Low when below",
-    aliases: ["disk space threshold"],
-    platform: "macos",
-  },
-  diskNotify: {
-    pane: "notifications",
-    label: "Notify when low",
-    aliases: ["disk space alert"],
-    platform: "macos",
-  },
   usageMeters: {
     pane: "usage",
     label: "Track Limits for",

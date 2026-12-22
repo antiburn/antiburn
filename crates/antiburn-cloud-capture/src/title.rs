@@ -396,7 +396,8 @@ mod sources {
         Ok(title_value(record.name))
     }
 
-    pub(crate) fn database_allowed(path: &Path, allowed: &dyn Fn(&Path) -> bool) -> bool {
+    /// Check the database and all SQLite sidecars, including files SQLite can create later.
+    pub fn database_allowed(path: &Path, allowed: &dyn Fn(&Path) -> bool) -> bool {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             return false;
         };
@@ -434,4 +435,6 @@ mod sources {
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) use sources::{cursor_store_title, database_allowed};
+pub(crate) use sources::cursor_store_title;
+#[cfg(any(unix, windows))]
+pub use sources::database_allowed;

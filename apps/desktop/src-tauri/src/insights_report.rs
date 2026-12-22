@@ -55,6 +55,7 @@ pub(crate) use resources::{ResourceAssessment, ResourceAssessmentScope, UnusedRe
 
 #[cfg(test)]
 pub(crate) use findings::reduce_report_blocking_with_home;
+pub(crate) use findings::reduce_report_with_selection;
 #[cfg(test)]
 pub use findings::{ReportCancelled, reduce_report};
 pub(crate) use findings::{ensure_not_cancelled, publication_findings_in};
@@ -63,7 +64,7 @@ use findings::{
     fair_bounded_selection, list_current_findings_on_snapshot,
     revalidate_current_finding_on_snapshot,
 };
-pub use findings::{is_cancelled, reduce_report_blocking, reduce_report_with_selection};
+pub use findings::{is_cancelled, reduce_report_blocking};
 pub use findings::{list_current_findings, revalidate_current_finding};
 pub(crate) use verification::{
     CurrentDetectorAssessment, RemediationAssessments, has_current_evidence_after,
@@ -176,7 +177,10 @@ fn reduce_with_state_on_snapshot(
     reduce_with_selection_on_snapshot(
         data_dir,
         request,
-        after_denominator,
+        ReportRead {
+            after_denominator,
+            cache: None,
+        },
         cancel,
         turn_probe,
         resource_home,
@@ -184,17 +188,42 @@ fn reduce_with_state_on_snapshot(
     )
 }
 
+/// SQLite data versions only compare on the same connection. Move the reader
+/// with its results and release its snapshot before checking configuration.
+#[derive(Default, Clone)]
+pub(crate) struct ReportCache(Arc<Mutex<Option<CachedReader>>>);
+
+struct CachedReader {
+    connection: rusqlite::Connection,
+    data_dir: PathBuf,
+    version: (i64, u64),
+    turns: token_burn::TurnReductions,
+}
+
+struct ReportRead<'a> {
+    after_denominator: &'a mut dyn FnMut(),
+    cache: Option<&'a ReportCache>,
+}
+
 fn reduce_with_selection_on_snapshot(
     data_dir: &Path,
     request: ReportRequest,
-    after_denominator: &mut dyn FnMut(),
+    read: ReportRead<'_>,
     cancel: &AtomicBool,
     turn_probe: &mut dyn FnMut(),
     resource_home: Option<&Path>,
     enabled_detectors: DetectorSelection,
 ) -> Result<ReducedReport> {
     ensure_not_cancelled(cancel)?;
-    let connection = open_read_only(data_dir, REPORT_BUSY_TIMEOUT)?;
+    let started = std::time::Instant::now();
+    let cached = read
+        .cache
+        .and_then(|cache| cache.0.lock().ok()?.take())
+        .filter(|cached| cached.data_dir == data_dir);
+    let (connection, previous) = match cached {
+        Some(reader) => (reader.connection, Some((reader.version, reader.turns))),
+        None => (open_read_only(data_dir, REPORT_BUSY_TIMEOUT)?, None),
+    };
     let transaction = connection.unchecked_transaction()?;
     let mut coverage = CoverageCounts::default();
     let mut pending_evidence = 0_u64;
@@ -226,13 +255,31 @@ fn reduce_with_selection_on_snapshot(
         "report coverage does not partition"
     );
 
-    after_denominator();
+    let version = (
+        transaction.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?,
+        antiburn_local::analysis::pricing_generation(),
+    );
+    let mut reductions = previous
+        .filter(|(last, _)| *last == version)
+        .map(|(_, turns)| turns)
+        .unwrap_or_default();
+    reductions.hits = 0;
+    (read.after_denominator)();
     ensure_not_cancelled(cancel)?;
 
     let mut accumulator = EfficiencyReportAccumulator::with_catalogs_and_selection(
         ReportCatalogs::default(),
         enabled_detectors.clone(),
     );
+    let resource_detectors = [
+        DetectorId::UnusedMcpServers,
+        DetectorId::UnusedBuiltInTools,
+        DetectorId::UnusedSkills,
+    ];
+    let assess_resources = resource_detectors
+        .iter()
+        .any(|&id| enabled_detectors.contains(id));
+    let resource_home = resource_home.filter(|_| assess_resources);
     let mut resource_builder = resources::ResourceAssessmentBuilder::default();
     if coverage.discovered != coverage.ready {
         resource_builder.mark_window_incomplete();
@@ -240,12 +287,16 @@ fn reduce_with_selection_on_snapshot(
     let policy_generation = read_repository_policy_generation(&transaction)?;
     let granted_dirs = read_granted_dirs_in(&transaction)?;
     let ignored_paths = ignored_repository_paths_in(&transaction)?;
-    let repository_roots = trusted_repository_roots(
-        &transaction,
-        resource_home,
-        &granted_dirs,
-        &mut resource_builder,
-    )?;
+    let repository_roots = if assess_resources {
+        trusted_repository_roots(
+            &transaction,
+            resource_home,
+            &granted_dirs,
+            &mut resource_builder,
+        )?
+    } else {
+        Vec::new()
+    };
     let mut admission_connection = None;
     let mut canonical_cwds = BTreeMap::new();
     let mut project_root_for_cwd = |cwd: &str| {
@@ -311,8 +362,12 @@ fn reduce_with_selection_on_snapshot(
             let published_fence: i64 = row.get(3)?;
             let initial_context_json: Option<String> = row.get(4)?;
             let cwd: Option<String> = row.get(5)?;
-            let agent_kind = crate::agents::kind_from_slug(&agent);
-            let project_root = cwd.as_deref().and_then(&mut project_root_for_cwd);
+            let agent_kind = crate::agents::kind_from_slug(&agent).filter(|agent| {
+                assess_resources && resources::resource_assessment_agents().contains(agent)
+            });
+            let project_root = agent_kind
+                .and(cwd.as_deref())
+                .and_then(&mut project_root_for_cwd);
             let initial_context = initial_context_json
                 .as_deref()
                 .map(serde_json::from_str::<InitialContextBreakdown>)
@@ -323,9 +378,7 @@ fn reduce_with_selection_on_snapshot(
                 depth_cap,
             };
             let mut resource_turn_probe = |context_tokens| {
-                if let Some(agent_kind) = agent_kind
-                    .filter(|agent| resources::resource_assessment_agents().contains(agent))
-                {
+                if let Some(agent_kind) = agent_kind {
                     resource_builder.observe_turn_for_source(
                         agent_kind,
                         evidence.capabilities.source_format,
@@ -339,24 +392,30 @@ fn reduce_with_selection_on_snapshot(
                 turn: turn_probe,
                 resource_turn: &mut resource_turn_probe,
             };
-            let token_evidence = token_burn_evidence(
-                &transaction,
-                TokenBurnSessionKey {
-                    environment_key: &request.environment_key,
-                    agent: &agent,
-                    session_id: &session_id,
-                    published_fence,
-                    cwd: cwd.as_deref(),
-                },
-                initial_context.as_ref(),
-                &evidence,
-                &token_burn_context,
-                cancel,
-                &mut probes,
-            )?;
-            if let Some(agent_kind) =
-                agent_kind.filter(|agent| resources::resource_assessment_agents().contains(agent))
-            {
+            let key = TokenBurnSessionKey {
+                environment_key: &request.environment_key,
+                agent: &agent,
+                session_id: &session_id,
+                published_fence,
+                cwd: cwd.as_deref(),
+            };
+            let scan = |key: TokenBurnSessionKey<'_>, probes: &mut TokenBurnProbes<'_>| {
+                token_burn_evidence(
+                    &transaction,
+                    key,
+                    initial_context.as_ref(),
+                    &evidence,
+                    &token_burn_context,
+                    cancel,
+                    probes,
+                )
+            };
+            let token_evidence = if read.cache.is_some() {
+                reductions.reduce(key, &mut probes, cancel, scan)?
+            } else {
+                scan(key, &mut probes)?
+            };
+            if let Some(agent_kind) = agent_kind {
                 if project_root.is_none() {
                     resource_builder.mark_scan_failed(agent_kind);
                 }
@@ -399,7 +458,7 @@ fn reduce_with_selection_on_snapshot(
 
     // Keep detector-ineligible sessions outside the historical report cohort.
     // Their direct positive uses can prevent a false current-inventory target.
-    {
+    if assess_resources {
         let mut statement = transaction.prepare(RESOURCE_USE_SQL)?;
         let mut rows = statement.query(named_params![
             ":environment_key": request.environment_key,
@@ -461,14 +520,37 @@ fn reduce_with_selection_on_snapshot(
     );
     ensure_not_cancelled(cancel)?;
     drop(transaction);
-    let connection = Arc::new(Mutex::new(connection));
-    let policy_current = move || {
-        connection.lock().is_ok_and(|connection| {
-            read_repository_policy_generation(&connection)
-                .is_ok_and(|generation| generation == policy_generation)
-        })
+    ::tracing::debug!(
+        event = "report_snapshot",
+        elapsed_us = started.elapsed().as_micros(),
+        reused_sessions = reductions.hits
+    );
+    let connection = if let Some(cache) = read.cache {
+        let reader = CachedReader {
+            connection,
+            data_dir: data_dir.to_owned(),
+            version,
+            turns: reductions,
+        };
+        if let Ok(mut slot) = cache.0.lock() {
+            *slot = Some(reader);
+        }
+        None
+    } else {
+        Some(connection)
     };
     if let Some(home) = resource_home {
+        let connection = match connection {
+            Some(connection) => connection,
+            None => open_read_only(data_dir, REPORT_BUSY_TIMEOUT)?,
+        };
+        let connection = Arc::new(Mutex::new(connection));
+        let policy_current = move || {
+            connection.lock().is_ok_and(|connection| {
+                read_repository_policy_generation(&connection)
+                    .is_ok_and(|generation| generation == policy_generation)
+            })
+        };
         let current = policy_current.clone();
         let scan_home = home.to_owned();
         let scan_granted = granted_dirs.clone();
@@ -481,6 +563,7 @@ fn reduce_with_selection_on_snapshot(
                 && protected::project_path_access_in(Some(&scan_home), path, &scan_granted)
                     .is_allowed()
         });
+        let inventory_started = std::time::Instant::now();
         scan_resource_inventories(
             &mut resource_builder,
             home,
@@ -489,6 +572,10 @@ fn reduce_with_selection_on_snapshot(
             inventory_contexts,
             || !cancel.load(Ordering::Acquire) && policy_current(),
             &admission,
+        );
+        ::tracing::debug!(
+            event = "report_inventory",
+            elapsed_us = inventory_started.elapsed().as_micros()
         );
         if !policy_current() {
             resource_builder = resources::ResourceAssessmentBuilder::default();
@@ -504,17 +591,9 @@ fn reduce_with_selection_on_snapshot(
     }
     ensure_not_cancelled(cancel)?;
     let resources = resource_builder.finish_with_selection(&report, &enabled_detectors);
-    debug_assert!(
-        [
-            DetectorId::UnusedMcpServers,
-            DetectorId::UnusedBuiltInTools,
-            DetectorId::UnusedSkills,
-        ]
-        .into_iter()
-        .all(|detector| {
-            !enabled_detectors.contains(detector) || resources.detector(detector).is_some()
-        })
-    );
+    debug_assert!(resource_detectors.into_iter().all(|detector| {
+        !enabled_detectors.contains(detector) || resources.detector(detector).is_some()
+    }));
     Ok(ReducedReport {
         report,
         evidence_settled: pending_evidence == 0,
@@ -608,6 +687,7 @@ fn scan_resource_inventories(
 ) {
     let mut authorities =
         crate::agent_config::opencode_config_authority::CurrentConfigAuthorities::default();
+    let skill_roots = crate::agent_config::ReportSkillRoots::default();
     for ((agent, _), source_format) in sources {
         if !policy_current() {
             return;
@@ -621,11 +701,12 @@ fn scan_resource_inventories(
         context.runtime_override_present = crate::remediation::runtime_override_present(agent);
         context.managed_configuration_present =
             crate::remediation::managed_configuration_present(agent, home);
-        match crate::agent_config::ResourceInventory::discover_with_admission(
+        match crate::agent_config::ResourceInventory::discover_with_skill_roots(
             &context,
             [],
             None,
             Some((admission, &policy_current)),
+            Some(&skill_roots),
         ) {
             Ok(inventory) => builder.observe_inventory_for_source(inventory, None, source_format),
             Err(_) => builder.mark_scan_failed(agent),
@@ -657,11 +738,12 @@ fn scan_resource_inventories(
         if !policy_current() {
             return;
         }
-        match crate::agent_config::ResourceInventory::discover_with_admission(
+        match crate::agent_config::ResourceInventory::discover_with_skill_roots(
             &context,
             [],
             authority,
             Some((admission, &policy_current)),
+            Some(&skill_roots),
         ) {
             Ok(inventory) => {
                 for source_format in formats.into_values() {
@@ -1875,6 +1957,16 @@ pub(crate) mod tests {
             savings.api_equivalent_cost_avoided_usd,
             expected_cache_write_saving
         );
+
+        store
+            .lock()
+            .execute("UPDATE session SET strict_fingerprint_pending = 1", [])
+            .unwrap();
+        let pending =
+            old_model_remediation_evidence(data_dir.path(), &record, &definition, 100_000, None)
+                .unwrap();
+        assert!(pending.observations.is_empty());
+        assert!(pending.replacement_tokens.is_none());
     }
 
     #[cfg(not(windows))]
@@ -3502,6 +3594,39 @@ pub(crate) mod tests {
         use super::*;
 
         #[test]
+        fn reports_share_turn_reductions_until_another_connection_commits() {
+            let data_dir = TempDir::new().unwrap();
+            let store = Store::open(data_dir.path()).unwrap();
+            publish_evidence_with_turns(&store, "ready", 120, PublishedEvidence::Ready, 3);
+            let cache = ReportCache::default();
+            let reduce = || {
+                let mut probes = 0;
+                let report = reduce_with_selection_on_snapshot(
+                    data_dir.path(),
+                    request(),
+                    ReportRead {
+                        after_denominator: &mut || {},
+                        cache: Some(&cache),
+                    },
+                    &AtomicBool::new(false),
+                    &mut || probes += 1,
+                    None,
+                    DetectorSelection::all(),
+                )
+                .unwrap();
+                (report, probes)
+            };
+            let (cold, cold_probes) = reduce();
+            let (warm, warm_probes) = reduce();
+            assert_eq!(cold, warm);
+            assert!(cold_probes > warm_probes);
+            publish_ready(&store, "another", 140);
+            let (changed, probes) = reduce();
+            assert_eq!(changed.report.assessed_sessions, 2);
+            assert!(probes >= cold_probes);
+        }
+
+        #[test]
         fn report_pins_one_snapshot_without_blocking_the_writer() {
             let data_dir = TempDir::new().unwrap();
             let store = Store::open(data_dir.path()).unwrap();
@@ -3743,7 +3868,10 @@ pub(crate) mod tests {
             let reduced = reduce_with_selection_on_snapshot(
                 data_dir.path(),
                 request(),
-                &mut || {},
+                ReportRead {
+                    after_denominator: &mut || {},
+                    cache: None,
+                },
                 &AtomicBool::new(false),
                 &mut || {},
                 Some(&home),
@@ -3774,7 +3902,10 @@ pub(crate) mod tests {
             let reduced = reduce_with_selection_on_snapshot(
                 data_dir.path(),
                 request(),
-                &mut || {},
+                ReportRead {
+                    after_denominator: &mut || {},
+                    cache: None,
+                },
                 &AtomicBool::new(false),
                 &mut || {},
                 None,
@@ -3797,6 +3928,8 @@ pub(crate) mod tests {
     }
 
     mod cancellation;
+
+    mod fingerprint_integration_tests;
 
     mod population;
 

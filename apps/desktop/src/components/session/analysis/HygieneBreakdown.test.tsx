@@ -42,7 +42,7 @@ function view() {
 }
 
 describe("HygieneBreakdown", () => {
-  it.each([true, false])("uses Burn Check marks with inlineGuidance=%s", (inlineGuidance) => {
+  it.each([true, false])("uses burn check marks with inlineGuidance=%s", (inlineGuidance) => {
     render(
       <HygieneBreakdown
         checks={sessionHygieneChecks(PAYLOAD)}
@@ -198,7 +198,7 @@ describe("HygieneBreakdown", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "4/5 passed" }))
     expect(screen.queryByRole("button", { name: "Overpowered subagents details" })).toBeNull()
-    expect(screen.queryByText("couldn't read the whole session log")).toBeNull()
+    expect(screen.queryByText("the session lacks some evidence this check needs")).toBeNull()
   })
 
   it("keeps failing checks visible when the rollup closes", () => {

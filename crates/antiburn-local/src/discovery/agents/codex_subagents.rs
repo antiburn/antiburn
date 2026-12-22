@@ -119,11 +119,18 @@ pub(super) async fn locate_subagent(
 /// The native roster also has an exact SQLite edge. A child can lack the
 /// modern header edge, but cannot declare an internal origin or another parent.
 async fn native_child_matches(path: &Path, sessions: &Path, parent_id: &str) -> bool {
-    if !path.starts_with(sessions) {
+    if !path.strip_prefix(sessions).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    }) || path.extension().is_none_or(|ext| ext != "jsonl")
+        || thread_id_from_rollout_path(path).is_none()
+    {
         return false;
     }
     let child = rollout_origin(path).await;
     !child.internal
+        && (child.subagent || !child.fork_or_side_chat)
         && child.thread_id.as_deref().is_some_and(|id| id != parent_id)
         && child
             .parent_thread_id
@@ -156,7 +163,7 @@ pub(super) async fn subagent_label(path: &Path) -> String {
         return label_from_title(title);
     }
     let title = match thread_id_from_rollout_path(path) {
-        Some(id) => session_title_text(&id).await,
+        Some(id) => session_title_text(path, &id).await,
         None => None,
     };
     label_from_title(title)
@@ -242,6 +249,7 @@ async fn list_subagents_in<F: Future<Output = Vec<PathBuf>>>(
     let mut log_dirs = Vec::new();
     for (child_id, db_path) in rows {
         if let Some(path) = db_path
+            && thread_id_from_rollout_path(&path).as_deref() == Some(child_id.as_str())
             && crate::discovery::source_fs::asynchronous::try_exists(&path)
                 .await
                 .unwrap_or(false)
@@ -252,7 +260,9 @@ async fn list_subagents_in<F: Future<Output = Vec<PathBuf>>>(
         if let Some(discover) = discover_log_dirs.take() {
             log_dirs = discover().await;
         }
-        if let Some(path) = find_session_file_by_id(&log_dirs, &child_id).await {
+        if let Some(path) = find_session_file_by_id(&log_dirs, &child_id).await
+            && thread_id_from_rollout_path(&path).as_deref() == Some(child_id.as_str())
+        {
             out.push(path);
         }
     }
@@ -836,6 +846,9 @@ mod tests {
         assert_eq!(label.chars().count(), SUBAGENT_LABEL_MAX_CHARS + 1); // + ellipsis
         assert!(label.ends_with('…'));
     }
+
+    #[path = "roster_integration_tests.rs"]
+    mod roster_integration_tests;
 
     #[tokio::test]
     async fn list_subagents_walks_once_for_missing_and_unrecorded_paths() {

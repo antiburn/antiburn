@@ -4,7 +4,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, ffi::OsStr, io::Read, time::Duration};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    io::Read,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use url::Url;
 
 #[cfg(windows)]
@@ -111,12 +117,38 @@ pub struct Config {
     pub token: Url,
     pub session: Url,
     pub workspaces: Url,
+    workspace_client: Arc<Mutex<Option<WorkspaceClient>>>,
     pub revocation: Url,
     /// Canonical browser dashboard origin. Never send device proof to it.
     pub dashboard: Option<Url>,
 }
 
+struct WorkspaceClient {
+    endpoint: Url,
+    client: reqwest::blocking::Client,
+}
+
 impl Config {
+    /// Share connections across access requests. Only the request owns the bearer.
+    /// A different endpoint must pass the URL and proxy checks again.
+    fn workspace_client(&self) -> Result<reqwest::blocking::Client, Failure> {
+        let mut cached = self
+            .workspace_client
+            .lock()
+            .map_err(|_| Failure::Unavailable)?;
+        if let Some(pool) = cached.as_ref()
+            && pool.endpoint == self.workspaces
+        {
+            return Ok(pool.client.clone());
+        }
+        let client = client(&self.workspaces)?;
+        *cached = Some(WorkspaceClient {
+            endpoint: self.workspaces.clone(),
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
     /// Default both origins to localhost in debug and to Antiburn in release.
     /// Partial or invalid overrides disable authentication.
     pub fn from_build() -> Option<Self> {
@@ -156,6 +188,7 @@ impl Config {
             revocation: resource_url.join("v1/devices/grants/current/revoke").ok()?,
             session: resource_url.join("v1/devices/grants/current").ok()?,
             workspaces: resource_url.join("v1/captures/destinations").ok()?,
+            workspace_client: Default::default(),
             dashboard: None,
         })
     }
@@ -192,13 +225,14 @@ fn debug_loopback_http(url: &Url) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     Offline,
-    /// HTTP dispatch occurred. Only a replay-safe operation can use this delay.
+    /// HTTP dispatch occurred. A replay-safe operation can use this delay. A
+    /// refresh also uses it; see [`Failure::permits_refresh_retry`].
     Temporary {
         status: u16,
         retry_after: Option<i64>,
     },
     /// Token exchange failed during connection setup before sending HTTP proof.
-    /// Timeouts and failures after dispatch cannot use this retry-safe outcome.
+    /// Timeouts and failures after dispatch cannot claim that the proof is unused.
     OfflineBeforeSend,
     Rejected,
     InvalidResponse,
@@ -206,6 +240,21 @@ pub enum Failure {
     Cancelled,
     Unavailable,
     ReauthRequired,
+}
+
+impl Failure {
+    /// Report whether a refresh can send the same request again after a delay.
+    ///
+    /// These failures do not show whether the service processed the request. The
+    /// service accepts a repeat only with the same saved proof and successor. Any
+    /// other token request with a spent proof revokes the grant. An authorization
+    /// code exchange must not use this rule.
+    pub(super) fn permits_refresh_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Offline | Self::OfflineBeforeSend | Self::Temporary { .. } | Self::Unavailable
+        )
+    }
 }
 
 /// Internal account binding plus display metadata; the display name never binds a grant.
@@ -637,6 +686,13 @@ pub struct Credential {
     pub issuer: String,
     pub resource: String,
     pub refresh_token: String,
+    /// The successor that Desktop chose for a refresh of `refresh_token`. Save it
+    /// before the request, and send the same pair until the service gives a result.
+    /// `None` means that no refresh is in progress, or that the grant is closed and
+    /// Desktop does not send this proof again. Older app versions cannot read a
+    /// record that contains this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_refresh_token: Option<String>,
     pub session: Session,
     /// Keep the previous credential intact until the new epoch is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -682,6 +738,9 @@ impl Credential {
             std::mem::swap(&mut self.epoch, &mut other.epoch);
             std::mem::swap(&mut self.refresh_token, &mut other.refresh_token);
             std::mem::swap(&mut self.session, &mut other.session);
+            // The successor belongs to the other grant. That grant is now only for
+            // logout, which accepts its spent or unspent proof.
+            self.next_refresh_token = None;
         }
     }
 }
@@ -779,6 +838,10 @@ impl Vault for KeyringVault {
         if credential.version != 1
             || !bounded(&credential.refresh_token, 16_384)
             || credential
+                .next_refresh_token
+                .as_ref()
+                .is_some_and(|next| !bounded(next, 16_384) || *next == credential.refresh_token)
+            || credential
                 .replacement
                 .as_ref()
                 .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
@@ -818,8 +881,11 @@ pub enum TokenRequest<'a> {
         code: &'a str,
         code_verifier: &'a str,
     },
+    /// The service makes `next_refresh_token` the successor. It accepts the
+    /// identical pair again, so a lost reply does not lose the grant.
     RefreshToken {
         refresh_token: &'a str,
+        next_refresh_token: &'a str,
     },
 }
 
@@ -870,7 +936,8 @@ pub trait Transport: Send + Sync {
     /// Return decoded tokens with a bounded refresh proof, even when other fields
     /// are invalid. The engine validates authority and saves rejected proof for
     /// logout. Return `OfflineBeforeSend` only when no HTTP proof was sent.
-    /// An uncertain exchange must not retry the predecessor.
+    /// Send one request per call. The engine schedules another refresh after an
+    /// uncertain result and never repeats an authorization code.
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure>;
     /// Report safe transport detail when available without changing retry decisions.
     fn exchange_diagnosed(
@@ -1026,7 +1093,7 @@ fn exchange_cause(timeout: bool, connect: bool) -> ExchangeCause {
     }
 }
 
-/// Permit a later exchange only when connection setup failed before HTTP dispatch.
+/// Report an unused proof only when connection setup failed before HTTP dispatch.
 /// Keep timeouts uncertain even when the connector reports them.
 /// The transport must keep retries and redirects disabled.
 fn exchange_failure(error: reqwest::Error) -> Failure {
@@ -1116,7 +1183,8 @@ impl Transport for HttpTransport {
         Ok(session)
     }
     fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
-        let response = client(&config.workspaces)?
+        let response = config
+            .workspace_client()?
             .get(config.workspaces.clone())
             .bearer_auth(access)
             .send()

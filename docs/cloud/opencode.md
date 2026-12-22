@@ -110,6 +110,9 @@ Schedules, the verified `automation` layout, and retained V1 `session`,
 to them. An automation stores independent scheduler state. Its optional
 `session_id` names the creator and does not grant access to the automation.
 The original layout and its `event_position` extension qualify for exclusion.
+The observed 2.6.6 layout also has `timeout`. For this layout both fields
+must be nullable `TEXT` with no default or key, and the table must have no
+foreign keys.
 Other `automation` layouts are unsupported. Discovery checks only its schema,
 and capture does not read, select, or export its rows.
 

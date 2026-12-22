@@ -261,6 +261,7 @@ async fn prepare(
         candidate,
         project,
         activity,
+        relationship,
         pi_routing,
         file_generation,
         title_fingerprint,
@@ -352,6 +353,13 @@ async fn prepare(
         folder_proofs: folder_proofs.into_iter().collect(),
         pi_origin_cwd,
     };
+    if observation.bind_relationship(&relationship).is_err() {
+        queue
+            .abandon_observation(observation.fence)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        return Err(CoverageGap::IncompleteEvidence);
+    }
     let indexed = binding.clone();
     if measure
         && queue

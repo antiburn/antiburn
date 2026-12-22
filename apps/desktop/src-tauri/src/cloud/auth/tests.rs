@@ -383,6 +383,7 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
             assert_eq!(engine.session().unwrap().workspace, initial.workspace);
             assert_eq!(engine.vault.read().unwrap().unwrap().version, 1);
             *script.eligible.lock().unwrap() = Ok(vec![changed.clone()]);
+            engine = engine.with_refresh_tokens(|| Ok("synthetic-refresh-1".into()));
             assert_eq!(engine.refresh(131, || true), Err(Failure::ReauthRequired));
             engine.wait_remote_logout();
             assert_eq!(*script.revoked.lock().unwrap(), ["synthetic-refresh-1"]);
@@ -476,7 +477,8 @@ fn cloud_auth_transport_checks_every_url_before_sending_proof() {
             HttpTransport.exchange(
                 &config,
                 &TokenRequest::RefreshToken {
-                    refresh_token: "synthetic-refresh"
+                    refresh_token: "synthetic-refresh",
+                    next_refresh_token: "synthetic-next",
                 }
             ),
             Err(Failure::Unavailable)
@@ -511,7 +513,8 @@ fn cloud_auth_release_disables_loopback_http_transport() {
             HttpTransport.exchange(
                 &config,
                 &TokenRequest::RefreshToken {
-                    refresh_token: "synthetic-refresh"
+                    refresh_token: "synthetic-refresh",
+                    next_refresh_token: "synthetic-next",
                 }
             ),
             Err(Failure::Unavailable)
@@ -674,6 +677,7 @@ mod debug_http {
             issuer: old.issuer.clone(),
             resource: old.resource.clone(),
             refresh_token: "synthetic-refresh".into(),
+            next_refresh_token: None,
             session,
             replacement: None,
             logout_only: false,
@@ -901,6 +905,7 @@ mod debug_http {
                         &config,
                         &TokenRequest::RefreshToken {
                             refresh_token: "synthetic-refresh",
+                            next_refresh_token: "synthetic-next",
                         },
                     )
                     .map(|_| ()),

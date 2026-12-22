@@ -6,6 +6,40 @@
 use super::*;
 use antiburn_local::analysis::SourceFormat;
 
+const V2_HASH_UPGRADE: &str = "internal:openCodeV2AnalysisInputs2";
+
+/// Both inline and split sessions need new accounting. Block evidence claims
+/// until the bounded worker replaces each hash. Keep the admission cursor and
+/// the last publication intact.
+fn schedule_v2_hash_upgrade(connection: &mut Connection) -> Result<()> {
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM setting WHERE key=?1)",
+        [V2_HASH_UPGRADE],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO setting(key,value) VALUES (?1,'true')",
+        [V2_HASH_UPGRADE],
+    )? == 1
+    {
+        tx.execute(
+            "UPDATE session SET strict_fingerprint_pending=1,
+                     fingerprint_next_attempt_at_epoch=NULL, fingerprint_retry_count=0,
+                     fingerprint_checked_at_epoch=NULL
+                 WHERE environment_key='native' AND agent='opencode' AND source_kind='providerDb'
+                   AND source_format='\"open_code_v2_sqlite\"'
+                   AND admission_revision IS NOT NULL AND fingerprint_source_path IS NOT NULL
+                   AND source_fingerprint IS NOT NULL AND strict_fingerprint_pending=0",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 // A payload repair can leave the admission revision unchanged. Check a size
 // failure once a day, without keeping the evidence queue active between checks.
 const DUE_EPOCH: &str = "CASE WHEN fingerprint_next_attempt_at_epoch = 9223372036854775807
@@ -146,11 +180,12 @@ impl Store {
                 AND incarnation = ?4 AND source_generation = ?5 AND source_label = ?6
                 AND source_kind = 'providerDb'
                 AND admission_revision = ?7 AND source_fingerprint IS ?9
+                AND fingerprint_source_path IS ?12
                 AND EXISTS (SELECT 1 FROM current_session
                     WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
             params![pending.key.environment_key, pending.key.agent, pending.key.session_id,
                 pending.incarnation, pending.generation, pending.source_label,
-                pending.admission_revision, fingerprint, pending.fingerprint, now, next_attempt],
+                pending.admission_revision, fingerprint, pending.fingerprint, now, next_attempt,pending.source_path],
         )? == 1;
         if changed
             && (pending.oversized
@@ -158,9 +193,15 @@ impl Store {
                     .fingerprint
                     .as_deref()
                     .is_some_and(|old| old != fingerprint)
-                || evidence_source_missing_in(&transaction, &pending.key)?)
+                || evidence_source_failure_in(&transaction, &pending.key, true)?)
         {
-            enroll_evidence_after_source_update_in(&transaction, &pending.key, now, true)?;
+            enroll_evidence_after_source_update_in(
+                &transaction,
+                &pending.key,
+                now,
+                true,
+                pending.source_format == SourceFormat::OpenCodeSqliteV2,
+            )?;
         }
         transaction.commit()?;
         Ok(changed)
@@ -241,10 +282,11 @@ impl Store {
         &self,
         is_current_owner: impl FnOnce() -> bool,
     ) -> Result<()> {
-        let connection = self.lock();
+        let mut connection = self.lock();
         if !is_current_owner() {
             return Ok(());
         }
+        schedule_v2_hash_upgrade(&mut connection)?;
         let has_claims = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session WHERE fingerprint_in_flight = 1)",
             [],

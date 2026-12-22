@@ -4,14 +4,15 @@ use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[path = "opencode_v2_tools.rs"]
 mod tools;
 pub(crate) use tools::tool_category as opencode_v2_tool_category;
 
 use super::opencode_v2_snapshot::{
-    MAX_SNAPSHOT_ROWS, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotMessage, SnapshotSession,
-    session_cluster_ids, visit_snapshot_connection,
+    MAX_SNAPSHOT_ROWS, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotMessage, SnapshotSchema, SnapshotSession,
+    session_cluster_ids,
 };
 use crate::analysis::jev::JevInputField;
 use crate::analysis::jev_evidence::{
@@ -35,6 +36,98 @@ const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER_MESSAGES: usize = 100_000;
 
 pub struct OpenCodeV2SessionReader;
+
+/// Identity of the whole family read in one SQLite transaction. This
+/// observation alone does not authorize publication against a prior claim.
+pub struct OpenCodeV2Observation {
+    pub fingerprint: String,
+    pub scope: String,
+    connection: std::sync::Mutex<Connection>,
+    version: i64,
+}
+
+impl OpenCodeV2Observation {
+    /// SQLite data versions are comparable only on the same connection.
+    /// The read transaction has ended, so this check also sees WAL commits.
+    pub fn unchanged(&self) -> bool {
+        self.connection.lock().is_ok_and(|connection| {
+            connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .is_ok_and(|version| version == self.version)
+        })
+    }
+}
+
+/// Read a mutable V2 family for a local assessment. Discard the sink on
+/// error. Only an exact match to the current claim can publish its rows.
+pub fn observe_opencode_v2(
+    input: &SessionInput,
+    expected_identity: &str,
+    cancel: &dyn Fn() -> bool,
+    sink: &mut dyn RecordSink,
+) -> anyhow::Result<OpenCodeV2Observation> {
+    use crate::analysis::OpenCodeV2SnapshotError;
+    use crate::discovery::agents::opencode::{
+        DbFingerprintAttempt, db_session_admission_revision_connection_with_identity,
+        db_session_source_format_connection, fingerprint_attempt,
+    };
+    let (SourceFormat::OpenCodeSqliteV2, RawSource::Sqlite(path)) =
+        (input.source_format, &input.source)
+    else {
+        return Err(OpenCodeV2SnapshotError::UnsupportedSource.into());
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let stopped = || cancel() || Instant::now() >= deadline;
+    if stopped() {
+        return Err(OpenCodeV2SnapshotError::Cancelled.into());
+    }
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::from_millis(250))?;
+    let version = connection.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+    connection.progress_handler(10_000, Some(move || Instant::now() >= deadline));
+    let snapshot = connection.unchecked_transaction()?;
+    if verify_database_identity(&snapshot, expected_identity).is_none()
+        || db_session_source_format_connection(&snapshot, &input.session_id)
+            != Some(input.source_format)
+    {
+        return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+    }
+    let scope = db_session_admission_revision_connection_with_identity(
+        &snapshot,
+        &input.session_id,
+        expected_identity,
+    )
+    .context("reading OpenCode V2 family")?;
+    let fingerprint =
+        match fingerprint_attempt(&snapshot, &input.session_id, expected_identity, &stopped)
+            .context("reading OpenCode V2 fingerprint")?
+        {
+            DbFingerprintAttempt::TooLarge => {
+                return Err(OpenCodeV2SnapshotError::SourceLimit.into());
+            }
+            DbFingerprintAttempt::Complete((hash, rows)) => {
+                crate::discovery::source_version::provider_db_fingerprint(hash, rows)
+            }
+        };
+    // The hash installs and removes its own SQLite instruction budget.
+    snapshot.progress_handler(10_000, Some(move || Instant::now() >= deadline));
+    let state = visit_family(&snapshot, input, &stopped, sink)?;
+    if verify_database_identity(&snapshot, expected_identity).is_none() || stopped() {
+        return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+    }
+    snapshot.commit()?;
+    sink.tool_result_gap();
+    sink.finish(state.finish());
+    Ok(OpenCodeV2Observation {
+        fingerprint,
+        scope,
+        connection: std::sync::Mutex::new(connection),
+        version,
+    })
+}
 
 impl SessionReader for OpenCodeV2SessionReader {
     fn agent(&self) -> &'static str {
@@ -119,10 +212,33 @@ fn visit_database(
             ));
         }
     }
+    let state = visit_family(&connection, input, cancel, sink)?;
+    if verify_database_identity(&connection, &database_identity).is_none() {
+        return Ok(VisitOutcome::SourceChanged(
+            SourceChangedReason::FingerprintMismatch,
+        ));
+    }
+    connection.execute_batch("COMMIT")?;
+    sink.tool_result_gap();
+    sink.finish(state.finish());
+    Ok(if claimed.is_some() {
+        VisitOutcome::AcceptedFull
+    } else {
+        VisitOutcome::Unvalidated
+    })
+}
+
+fn visit_family(
+    connection: &Connection,
+    input: &SessionInput,
+    cancel: &dyn Fn() -> bool,
+    sink: &mut dyn RecordSink,
+) -> anyhow::Result<ReaderState> {
     let mut state = ReaderState::default();
     let mut rows_remaining = MAX_SNAPSHOT_ROWS;
     let mut bytes_remaining = MAX_SNAPSHOT_TOTAL_BYTES;
-    for id in session_cluster_ids(&connection, &input.session_id)? {
+    let schema = SnapshotSchema::read(connection)?;
+    for id in session_cluster_ids(connection, &input.session_id)? {
         if cancel() {
             anyhow::bail!("OpenCode V2 snapshot read was cancelled");
         }
@@ -153,18 +269,19 @@ fn visit_database(
             sink.source_member(&id, label.unwrap_or(&id));
         }
         sink.begin_source(&id);
-        let snapshot = visit_snapshot_connection(
-            &connection,
-            &id,
-            cancel,
-            &mut |message| {
-                source_state.observe(message, sink);
-                Ok(())
-            },
-            rows_remaining,
-            bytes_remaining,
-        )
-        .context("reading OpenCode V2 session snapshot")?;
+        let snapshot = schema
+            .visit(
+                connection,
+                &id,
+                cancel,
+                &mut |message| {
+                    source_state.observe(message, sink);
+                    Ok(())
+                },
+                rows_remaining,
+                bytes_remaining,
+            )
+            .context("reading OpenCode V2 session snapshot")?;
         rows_remaining = rows_remaining.saturating_sub(snapshot.rows_seen);
         bytes_remaining = bytes_remaining.saturating_sub(snapshot.bytes_visited);
         if snapshot.is_partial() {
@@ -188,19 +305,7 @@ fn visit_database(
     if cancel() {
         anyhow::bail!("OpenCode V2 snapshot read was cancelled");
     }
-    if verify_database_identity(&connection, &database_identity).is_none() {
-        return Ok(VisitOutcome::SourceChanged(
-            SourceChangedReason::FingerprintMismatch,
-        ));
-    }
-    connection.execute_batch("COMMIT")?;
-    sink.tool_result_gap();
-    sink.finish(state.finish());
-    Ok(if claimed.is_some() {
-        VisitOutcome::AcceptedFull
-    } else {
-        VisitOutcome::Unvalidated
-    })
+    Ok(state)
 }
 
 fn visit_with_cancel(
@@ -282,6 +387,7 @@ fn visit_transfer(
         }
         state.observe(
             SnapshotMessage {
+                split_ordinals: Vec::new(),
                 session_id: input.session_id.clone(),
                 seq: index as i64,
                 value: message,
@@ -307,6 +413,7 @@ struct ReaderState {
     included_sources: usize,
     delegated: bool,
     launched_children: std::collections::HashSet<String>,
+    unresolved_launch: bool,
 }
 
 impl Default for ReaderState {
@@ -321,6 +428,7 @@ impl Default for ReaderState {
             included_sources: 0,
             delegated: false,
             launched_children: std::collections::HashSet::new(),
+            unresolved_launch: false,
         }
     }
 }
@@ -337,6 +445,7 @@ impl ReaderState {
             .assistant_messages
             .saturating_add(source.assistant_messages);
         self.cache_write_complete &= source.cache_write_complete;
+        self.unresolved_launch |= source.unresolved_launch;
         if !source.delegated {
             self.model.clone_from(&source.model);
         }
@@ -441,7 +550,10 @@ impl ReaderState {
                 Some(crate::analysis::interface::UserTextOrigin::AcceptedUserSlot);
         }
         match value.get("files") {
-            Some(Value::Array(files)) if !files.is_empty() => {
+            Some(Value::Array(files)) if files.len() > MAX_USER_MESSAGE_PARTS => {
+                self.partial(PartialReason::CapacityExceeded, sink);
+            }
+            Some(Value::Array(files)) if !files.iter().all(known_attachment) => {
                 self.partial(PartialReason::UnrecognizedRecordType, sink);
             }
             Some(Value::Array(_)) | None => {}
@@ -537,8 +649,24 @@ impl ReaderState {
         for (index, content) in contents.iter().take(MAX_USER_MESSAGE_PARTS).enumerate() {
             match content.get("type").and_then(Value::as_str) {
                 Some("text") => {
-                    if !capture_assistant_text(content, &mut captured) {
+                    let Some(text) = content["text"].as_str() else {
                         self.partial(PartialReason::MalformedRecord, sink);
+                        continue;
+                    };
+                    let first = captured.parts.len();
+                    captured.push(ContentKind::AssistantText, text, None, None);
+                    if let Some(ordinal) = message.split_ordinals.get(index)
+                        && let Some(part) = captured.parts.get_mut(first)
+                        && !part.truncated
+                    {
+                        part.metadata.bindings.push(JevNativeFieldRange {
+                            native_record_id: Some(format!("{message_id}:{ordinal}")),
+                            field: JevInputField::AssistantMessage,
+                            container: JevNativeFieldContainer::Part,
+                            pointer: "/text".into(),
+                            start: 0,
+                            end: text.len(),
+                        });
                     }
                 }
                 Some("reasoning") => {
@@ -567,7 +695,8 @@ impl ReaderState {
         if captured.omitted_non_text {
             self.partial(PartialReason::UnrecognizedRecordType, sink);
         }
-        tools::observe_tool_relations(&message, &mut event, &mut self.launched_children, sink);
+        self.unresolved_launch |=
+            !tools::observe_tool_relations(&message, &mut event, &mut self.launched_children, sink);
         self.emit(event, captured, sink);
     }
 
@@ -653,6 +782,9 @@ impl ReaderState {
                 Some(cost) => self.accounting.aggregate_calculated_cost = Some(cost),
                 None => self.partial(PartialReason::MalformedRecord, sink),
             }
+        }
+        if self.accounting.has_unallocated_request_usage() {
+            return;
         }
         if matches!(
             self.accounting.token_reconciliation(),
@@ -779,7 +911,7 @@ impl ReaderState {
             self.partial(PartialReason::Oversized, sink);
         }
         if captured.incomplete {
-            self.partial(PartialReason::IncompleteTail, sink);
+            self.partial(PartialReason::AttributionIncomplete, sink);
         }
         self.record_event(event, sink);
         if !captured.parts.is_empty() {
@@ -790,11 +922,18 @@ impl ReaderState {
     }
 
     fn finish(&self) -> SessionSummary {
+        // Record loss also emits Unusable. A summary-only attribution gap
+        // means a launch lacks proof, while the request itself is readable.
+        let mut coverage_gaps = self.coverage_gaps.clone();
+        if self.unresolved_launch && !coverage_gaps.contains(&PartialReason::AttributionIncomplete)
+        {
+            coverage_gaps.push(PartialReason::AttributionIncomplete);
+        }
         SessionSummary {
             accounting: Some(self.accounting),
             cache_write_tokens_available: self.assistant_messages > 0 && self.cache_write_complete,
             model: self.model.clone(),
-            coverage_gaps: self.coverage_gaps.clone(),
+            coverage_gaps,
             provider_hints: self.provider_hints.clone(),
             ..SessionSummary::default()
         }
@@ -968,12 +1107,66 @@ impl CapturedContent {
     }
 }
 
-fn capture_assistant_text(value: &Value, output: &mut CapturedContent) -> bool {
-    let Some(text) = value.get("text").and_then(Value::as_str) else {
-        return false;
+/// Check OpenCode 2.6.6 Prompt attachment metadata without resolving the source.
+fn known_attachment(file: &Value) -> bool {
+    let source = &file["source"];
+    let known_source = match source["type"].as_str() {
+        Some("inline") => source.get("uri").is_none(),
+        Some("uri") => source["uri"].is_string(),
+        _ => false,
     };
-    output.push(ContentKind::AssistantText, text, None, None);
-    true
+    let known_payload = match (file.get("data"), file.get("uri")) {
+        (Some(Value::String(data)), None) => {
+            let unpadded = data.trim_end_matches('=');
+            data.len().is_multiple_of(4)
+                && data.len() - unpadded.len() <= 2
+                && unpadded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        }
+        (None, Some(Value::String(uri))) => {
+            uri.strip_prefix("media:").is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) && ["bytes", "width", "height"]
+                .iter()
+                .all(|key| file.get(*key).is_none_or(Value::is_u64))
+        }
+        _ => false,
+    };
+    known_source
+        && known_payload
+        && file.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "mime"
+                        | "source"
+                        | "name"
+                        | "description"
+                        | "mention"
+                        | "data"
+                        | "uri"
+                        | "bytes"
+                        | "width"
+                        | "height"
+                )
+            })
+        })
+        && source.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "type" | "uri"))
+        })
+        && file["mime"].is_string()
+        && ["name", "description"]
+            .iter()
+            .all(|key| file.get(*key).is_none_or(Value::is_string))
+        && file
+            .get("mention")
+            .is_none_or(|m| m["start"].is_number() && m["end"].is_number() && m["text"].is_string())
 }
 
 #[cfg(test)]
@@ -1000,6 +1193,7 @@ mod user_origin_tests {
         for transfer in [false, true] {
             let mut sink = ContentSink::default();
             ReaderState::default().observe_user(SnapshotMessage {
+                split_ordinals: Vec::new(),
                 session_id: "session".into(),
                 seq: 1,
                 value: json!({"type": "user", "time": {"created": 1},

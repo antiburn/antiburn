@@ -141,17 +141,19 @@ pub fn normalize_read_evidence(source: SourceFormat, actions: &mut [ContentActio
         }
         let key = call_key(action);
         if action.kind == "tool_input" {
-            action.metadata.read_request = native_request
-                .or_else(|| {
-                    action
-                        .normalized_fields
-                        .as_ref()
-                        .and_then(|fields| fields.values.get(&JevInputField::ReadFileRequest))
-                        .and_then(|text| serde_json::from_str::<JevReadRequest>(text).ok())
-                })
+            let request = native_request.or_else(|| {
+                action
+                    .normalized_fields
+                    .as_ref()
+                    .and_then(|fields| fields.values.get(&JevInputField::ReadFileRequest))
+                    .and_then(|text| serde_json::from_str::<JevReadRequest>(text).ok())
+            });
+            let input_binding = request
+                .as_ref()
+                .and_then(|request| opencode_v2_input_binding(source, action, request));
+            action.metadata.read_request = request
                 .filter(|request| {
-                    valid_codex_request(source, action, request)
-                        || valid_opencode_v2_request(source, action, request)
+                    valid_codex_request(source, action, request) || input_binding.is_some()
                 })
                 .map(|mut request| {
                     request.reference_id = action.reference.id.clone();
@@ -167,7 +169,7 @@ pub fn normalize_read_evidence(source: SourceFormat, actions: &mut [ContentActio
                     tool_name: name.to_owned(),
                     state: action.metadata.state,
                     native_record_id: action.reference.native_record_id.clone(),
-                    input_pointer: opencode_v2_input_pointer(action),
+                    input_binding,
                     request: action.metadata.read_request.clone(),
                 });
             }
@@ -253,7 +255,7 @@ struct RecordedReadCall {
     tool_name: String,
     state: super::JevOperationState,
     native_record_id: Option<String>,
-    input_pointer: Option<String>,
+    input_binding: Option<OpenCodeReadBinding>,
     request: Option<JevReadRequest>,
 }
 
@@ -349,17 +351,38 @@ fn valid_codex_request(
         )
 }
 
-fn opencode_v2_input_pointer(action: &ContentAction) -> Option<String> {
+struct OpenCodeReadBinding {
+    key: String,
+    container: super::JevNativeFieldContainer,
+    state: String,
+}
+
+fn opencode_v2_input_binding(
+    source: SourceFormat,
+    action: &ContentAction,
+    request: &JevReadRequest,
+) -> Option<OpenCodeReadBinding> {
+    if !valid_opencode_v2_request(source, action, request) {
+        return None;
+    }
+    let path = request.paths.first()?;
+    let message = action.reference.native_record_id.as_deref()?;
     action.metadata.bindings.iter().find_map(|binding| {
-        let index = binding
-            .pointer
-            .strip_prefix("/content/")?
-            .strip_suffix("/state/input/path")?;
-        (matches!(
+        if !matches!(
             binding.field,
             JevInputField::ReadFilePath | JevInputField::ReadFileRequest
-        ) && super::skill_metadata::opencode_v2_index(index))
-        .then(|| format!("/content/{index}/state"))
+        ) || binding.start != 0
+            || binding.end != path.len()
+        {
+            return None;
+        }
+        let state =
+            super::skill_metadata::opencode_v2_tool_state(source, message, binding, "/input/path")?;
+        Some(OpenCodeReadBinding {
+            key: binding.native_record_id.clone()?,
+            container: binding.container,
+            state: state.to_owned(),
+        })
     })
 }
 
@@ -400,23 +423,7 @@ fn valid_opencode_v2_request(
         return false;
     }
     let path = &request.paths[0];
-    let Some(pointer) = opencode_v2_input_pointer(action) else {
-        return false;
-    };
-    if path.is_empty()
-        || path.len() > 4096
-        || path.chars().any(char::is_control)
-        || ![JevInputField::ReadFilePath, JevInputField::ReadFileRequest]
-            .iter()
-            .any(|field| {
-                native_binding(
-                    action,
-                    *field,
-                    &format!("{pointer}/input/path"),
-                    path.len() as u64,
-                )
-            })
-    {
+    if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
         return false;
     }
     if !action.text.is_empty() {
@@ -574,21 +581,20 @@ fn valid_opencode_v2_result(
     {
         return false;
     }
-    let Some(pointer) = &call.input_pointer else {
+    let Some(input) = &call.input_binding else {
         return false;
     };
     let bound = action.metadata.bindings.iter().any(|binding| {
-        binding
-            .pointer
-            .strip_prefix(&format!("{pointer}/content/"))
-            .and_then(|rest| rest.strip_suffix("/text"))
-            .is_some_and(super::skill_metadata::opencode_v2_index)
-            && native_binding(
-                action,
-                JevInputField::ReadFileResult,
-                &binding.pointer,
-                result.recorded_output_bytes,
-            )
+        binding.field == JevInputField::ReadFileResult
+            && binding.native_record_id.as_ref() == Some(&input.key)
+            && binding.container == input.container
+            && binding.start == 0
+            && binding.end == action.text.len()
+            && binding
+                .pointer
+                .strip_prefix(&format!("{}/content/", input.state))
+                .and_then(|rest| rest.strip_suffix("/text"))
+                .is_some_and(super::skill_metadata::opencode_v2_index)
     });
     let status = match action.metadata.state {
         super::JevOperationState::Completed => JevReadStatus::Success,

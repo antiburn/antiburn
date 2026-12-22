@@ -312,7 +312,141 @@ pub struct CaptureMetadata {
     pub sections: MetadataSections,
 }
 
+pub(crate) const CLAUDE_LAUNCH_SECTION: &str = "claude.launch_conflict";
+
+/// Missing IDs are valid in older companions. Explicit nulls cannot identify a source.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClaudeCompanion {
+    #[serde(default, deserialize_with = "present_id")]
+    session_id: Option<String>,
+    #[serde(default, deserialize_with = "present_id")]
+    agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) is_fork: bool,
+    #[serde(default, deserialize_with = "present_id")]
+    pub(crate) parent_agent_id: Option<String>,
+    #[serde(default, deserialize_with = "present_id")]
+    pub(crate) tool_use_id: Option<String>,
+}
+
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+impl ClaudeCompanion {
+    /// Check identity against the admitted path before using any launch fields.
+    pub(crate) fn parse(bytes: &[u8], session: &str, agent: &str) -> Option<Self> {
+        let meta = crate::header_file::parse_object::<Self>(std::str::from_utf8(bytes).ok()?)?;
+        (meta.session_id.as_deref().is_none_or(|id| id == session)
+            && meta.agent_id.as_deref().is_none_or(|id| id == agent))
+        .then_some(meta)
+    }
+}
+
+/// The scoped edge and its stable lookup digest. Pi also binds the launch,
+/// result, run, inherited prefix and saved file to the selected edge. Claude
+/// binds the observed claim state and a valid launch ID even when its owner is unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationshipProof {
+    edge: Relationship,
+    digest: Option<String>,
+}
+
+impl RelationshipProof {
+    /// Use the same companion fields as `child_relationship`. A valid call ID
+    /// distinguishes two unresolved launches without asserting a parent.
+    pub(crate) fn from_claude(metadata: &CaptureMetadata, companion: &[u8]) -> Result<Self> {
+        if metadata.sections.contains_key(CLAUDE_LAUNCH_SECTION) {
+            return metadata.relationship_proof();
+        }
+        let edge = &metadata.relationship;
+        if !matches!(edge, Relationship::Fork { .. })
+            && let Some(agent) = metadata.native_agent_id.as_deref()
+            && let Some(launch) =
+                ClaudeCompanion::parse(companion, &metadata.native_session_id, agent)
+            && !launch.is_fork
+            && launch.parent_agent_id.as_deref().is_none_or(safe_id)
+            && let Some(id) = launch.tool_use_id
+            && safe_id(&id)
+        {
+            let bytes = encode_bounded(
+                &("claude-tool-use-v1", edge, digest(id.as_bytes())),
+                METADATA_BYTES,
+            )?;
+            return Ok(Self {
+                edge: edge.clone(),
+                digest: Some(digest(&bytes)),
+            });
+        }
+        Self::from_parts(edge, &MetadataSections::new())
+    }
+
+    pub(crate) fn from_parts(edge: &Relationship, sections: &MetadataSections) -> Result<Self> {
+        let bytes = match edge {
+            Relationship::Unknown => None,
+            Relationship::Child { proof, .. } if proof == "pi-subagents-v1" => {
+                let section = sections
+                    .get("pi.subagent")
+                    .filter(|section| section.schema == *proof)
+                    .ok_or(Error::InvalidMetadata)?;
+                let mut data = section.data.clone();
+                let fields = data.as_object().ok_or(Error::InvalidMetadata)?;
+                if ![
+                    "launch_entry_id",
+                    "result_entry_id",
+                    "run_id",
+                    "inherited_entries",
+                    "session_file_sha256",
+                ]
+                .iter()
+                .all(|name| fields.contains_key(*name))
+                {
+                    return Err(Error::InvalidMetadata);
+                }
+                data.sort_all_objects();
+                Some(encode_bounded(&(edge, data), METADATA_BYTES)?)
+            }
+            _ => Some(encode_bounded(edge, METADATA_BYTES)?),
+        };
+        Ok(Self {
+            edge: edge.clone(),
+            digest: bytes.as_deref().map(digest),
+        })
+    }
+
+    /// Return the provider's direct edge. This grants no source access.
+    pub fn relationship(&self) -> &Relationship {
+        &self.edge
+    }
+
+    /// Keep the original activity key when neither an edge nor a call ID is known.
+    pub fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
+    }
+}
+
 impl CaptureMetadata {
+    /// Unresolved Claude launches can have a call ID only in the companion.
+    /// Use `Candidate::activity_with_proof` for selection.
+    pub fn relationship_proof(&self) -> Result<RelationshipProof> {
+        if self.source_format == "ClaudeJsonl"
+            && let Some(section) = self.sections.get(CLAUDE_LAUNCH_SECTION)
+        {
+            let mut data = section.data.clone();
+            data.sort_all_objects();
+            let bytes =
+                encode_bounded(&(&section.schema, &self.relationship, data), METADATA_BYTES)?;
+            return Ok(RelationshipProof {
+                edge: self.relationship.clone(),
+                digest: Some(digest(&bytes)),
+            });
+        }
+        RelationshipProof::from_parts(&self.relationship, &self.sections)
+    }
+
     /// Hash sorted-key metadata after removing only `ObservedAt` envelope times.
     ///
     /// Evidence, unknown fields, and data fields named `unix_millis` remain in the

@@ -1,6 +1,6 @@
 [package]
 name = "antiburn"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.97"
 description = "antiburn desktop application: a tray/menu-bar shell over the local antiburn engine."
@@ -196,13 +196,7 @@ security-framework = { version = "3.7.0", default-features = false }
 # macOS 13+ login-item registration for the main application. Unlike the
 # cross-platform plugin, this uses Apple's current System Settings-visible API.
 smappservice-rs = "0.1"
-# Three pieces of AppKit the shell reaches for directly: the menu-bar
-# free-space readout (`src/tray_title.rs`, `src/disk_monitor.rs`) — an
-# attributed-string title on the status item's button, and the startup volume's
-# available capacity as Finder reports it; the persistent highlight on that same
-# button (`src/tray.rs`); and the global click monitor that dismisses the
-# popover (`src/global_click.rs`). Feature lists are the exact set those files
-# touch.
+# The shell uses AppKit for the tray button and global click monitor.
 objc2 = "0.6"
 # Block construction for the global monitor and the activation observers
 # (the `block2` features below).
@@ -216,10 +210,6 @@ objc2-app-kit = { version = "0.3", features = [
   "NSControl",
   "NSView",
   "NSResponder",
-  "NSColor",
-  "NSFont",
-  "NSFontDescriptor",
-  "NSAttributedString",
   "NSEvent",
   "block2",
 ] }
@@ -228,12 +218,7 @@ objc2-foundation = { version = "0.3", features = [
   "NSArray",
   "NSAppleEventDescriptor",
   "NSAppleEventManager",
-  "NSAttributedString",
-  "NSDictionary",
-  "NSValue",
   "NSObject",
-  "NSURL",
-  "NSError",
   "NSNotification",
   "NSOperation",
   "block2",

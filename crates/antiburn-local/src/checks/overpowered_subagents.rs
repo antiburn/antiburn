@@ -26,9 +26,12 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
         let parent = child
             .parent_model
             .as_deref()
-            .and_then(|model| premium_verdict(model, catalogs));
+            .and_then(|model| session_premium_verdict(evidence, model, catalogs, false));
         for model in &child.observed_child_models {
-            match (parent, premium_verdict(model, catalogs)) {
+            match (
+                parent,
+                session_premium_verdict(evidence, model, catalogs, true),
+            ) {
                 (Some(true), Some(true)) => return Observation::Finding,
                 (Some(_), Some(_)) => {}
                 _ => incomplete = true,
@@ -61,11 +64,11 @@ pub(super) fn finding_causes(
         let Some(parent_model) = child.parent_model.as_ref() else {
             continue;
         };
-        if premium_verdict(parent_model, catalogs) != Some(true) {
+        if session_premium_verdict(evidence, parent_model, catalogs, false) != Some(true) {
             continue;
         }
         for worker_model in &child.observed_child_models {
-            if premium_verdict(worker_model, catalogs) == Some(true) {
+            if session_premium_verdict(evidence, worker_model, catalogs, true) == Some(true) {
                 causes.push(FindingCause::OverpoweredSubagents {
                     parent_model: parent_model.clone(),
                     worker_model: worker_model.clone(),
@@ -89,6 +92,40 @@ pub(super) fn finding_causes(
         }
     }
     causes
+}
+
+/// V2 binds a unique direct route per model family before aggregation.
+/// Other providers for the same model belong to unrelated requests.
+/// A delegated request can launch another worker.
+fn session_premium_verdict(
+    evidence: &SessionEvidence,
+    model: &str,
+    catalogs: &ReportCatalogs,
+    worker: bool,
+) -> Option<bool> {
+    if evidence.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2 {
+        let models = observed(&evidence.models)?;
+        if evidence.provenance.analyzer_revision < 26 {
+            return None;
+        }
+        let mut controls = models
+            .control_observations
+            .iter()
+            .filter(|control| {
+                control.model == model
+                    && (control.turns.delegated > 0 || (!worker && control.turns.main_loop > 0))
+                    && crate::model_catalog::opencode_launch_route(
+                        control.provider.as_deref(),
+                        model,
+                    )
+            })
+            .peekable();
+        controls.peek()?;
+        if !controls.all(|control| super::old_model_usage::reviewed_v2_route(control, catalogs)) {
+            return None;
+        }
+    }
+    premium_verdict(model, catalogs)
 }
 
 /// One model's premium verdict under its family's reviewed policy.

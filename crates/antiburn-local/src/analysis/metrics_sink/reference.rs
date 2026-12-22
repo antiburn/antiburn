@@ -110,7 +110,10 @@ impl OnlineTallies {
             .billable_cache_creation_tokens
             .saturating_add(turn.usage.cache_creation_tokens);
         if source == EventSource::Parent {
-            self.peak_context_tokens = self.peak_context_tokens.max(turn.usage.context_tokens());
+            if !turn.native_accounting || turn.role == Role::Assistant {
+                self.peak_context_tokens =
+                    self.peak_context_tokens.max(turn.usage.context_tokens());
+            }
             self.compaction_count = self
                 .compaction_count
                 .saturating_add(u64::from(turn.is_compaction_boundary));
@@ -511,7 +514,7 @@ struct ReferenceEfficiencyTurn<'a> {
     ts: i64,
     source: EventSource,
     model: Option<&'a str>,
-    speed: Option<&'a str>,
+    tier: usize,
     usage: Usage,
 }
 
@@ -554,13 +557,14 @@ struct ReferenceRewrite {
 /// with itself. It still folds turns in the reducer's canonical order. A
 /// turn with a known model prices and adds to the totals right away, in
 /// fold (timestamp) order. A turn with no model of its own — `model` is
-/// `None`, not an empty or unpriceable string — joins one fallback
+/// `None`, not an empty or unpriceable string — joins its tier's fallback
 /// aggregate instead. That aggregate prices once, under the session
 /// fallback model, after every priced turn above has already summed.
 fn reference_efficiency(
     turns: &[(EventSource, &MetricTurn)],
     fallback_model: Option<&str>,
 ) -> (EfficiencyTotals, Vec<ReferenceRewrite>) {
+    let speeds = [None, Some("fast"), Some("ultrafast")];
     let mut merged = Vec::new();
     let mut index_by_id = HashMap::new();
     let mut last_ts = i64::MIN;
@@ -571,6 +575,11 @@ fn reference_efficiency(
         if event.role != Role::Assistant {
             continue;
         }
+        let tier = match event.speed.as_deref() {
+            Some(s) if s.trim().eq_ignore_ascii_case("ultrafast") => 2,
+            Some(s) if crate::model_catalog::is_fast_service_tier(s) => 1,
+            _ => 0,
+        };
         if let Some(&index) = event
             .message_id
             .as_deref()
@@ -581,9 +590,7 @@ fn reference_efficiency(
             if current.model.is_none() {
                 current.model = event.model.as_deref();
             }
-            if event.speed.is_some() {
-                current.speed = event.speed.as_deref();
-            }
+            current.tier = current.tier.max(tier);
             continue;
         }
         if let Some(id) = event.message_id.as_deref() {
@@ -594,7 +601,7 @@ fn reference_efficiency(
             ts: last_ts,
             source: *source,
             model: event.model.as_deref(),
-            speed: event.speed.as_deref(),
+            tier,
             usage: event.usage,
         });
     }
@@ -603,6 +610,7 @@ fn reference_efficiency(
 
     let mut totals = EfficiencyTotals::default();
     let mut fallback = [
+        ReferenceFallbackAggregate::default(),
         ReferenceFallbackAggregate::default(),
         ReferenceFallbackAggregate::default(),
     ];
@@ -629,10 +637,7 @@ fn reference_efficiency(
         }
 
         let Some(model) = turn.model else {
-            let fast = turn
-                .speed
-                .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"));
-            let fallback = &mut fallback[usize::from(fast)];
+            let fallback = &mut fallback[turn.tier];
             let fresh = usage
                 .input_tokens
                 .saturating_add(usage.cache_creation_tokens);
@@ -672,7 +677,7 @@ fn reference_efficiency(
             totals.unpriced_turns = totals.unpriced_turns.saturating_add(1);
             continue;
         }
-        let Some(price) = lookup_turn_pricing(model, turn.speed) else {
+        let Some(price) = lookup_turn_pricing(model, speeds[turn.tier]) else {
             totals.unpriced_turns = totals.unpriced_turns.saturating_add(1);
             continue;
         };
@@ -708,11 +713,11 @@ fn reference_efficiency(
 
     // The fallback aggregate prices once, after every priced turn above has
     // already summed. This matches `EfficiencyReducer::finish`'s order.
-    for (fast, fallback) in fallback.into_iter().enumerate() {
+    for (speed, fallback) in speeds.into_iter().zip(fallback) {
         let priced_fallback = fallback_model
             .map(|name| strip_window_tag(name).trim())
             .filter(|name| !name.is_empty())
-            .and_then(|model| lookup_turn_pricing(model, (fast == 1).then_some("fast")));
+            .and_then(|model| lookup_turn_pricing(model, speed));
         match priced_fallback {
             None => {
                 totals.unpriced_turns = totals.unpriced_turns.saturating_add(fallback.turns);

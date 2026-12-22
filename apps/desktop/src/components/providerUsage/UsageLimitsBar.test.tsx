@@ -449,7 +449,7 @@ describe("UsageLimitsBar — the live sweep", () => {
 })
 
 describe("UsageLimitsBar — the disclosure", () => {
-  it("keeps the compact spacing above the Burn Checks summary", () => {
+  it("keeps the compact spacing above the burn checks summary", () => {
     const { rerender } = bar()
     expect(screen.getByTestId("usage-limits-bar").firstElementChild).toHaveClass(
       "pt-2.5",

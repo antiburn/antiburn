@@ -124,6 +124,16 @@ pub const MIGRATIONS: &[&str] = &[
     V106,
     include_str!("selected_source_alias.sql"),
     "ALTER TABLE analytics_identity ADD COLUMN user_id TEXT;",
+    // Earlier Pi readers could lose the active branch at an accounting entry.
+    // Reconcile only these projections. Keep the live delivery cursors intact.
+    "UPDATE session_evidence SET parser_revision = NULL
+       WHERE agent IN ('pi', 'omp') AND status IN ('ready', 'failed', 'unsupported')
+         AND parser_revision = 68;",
+    // Read the header once more for unnamed Claude transcripts. Older scans
+    // discarded command names. Keep retry markers and live delivery cursors.
+    "UPDATE session SET activity_cursor = ''
+       WHERE agent = 'claude-code' AND source_kind = 'file'
+         AND title IS NULL AND activity_cursor LIKE '[%';",
 ];
 
 /// Older rows without a checkout need one scan with the current grouping rules.

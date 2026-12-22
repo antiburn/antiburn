@@ -66,9 +66,11 @@ fn parser_65_saved_live_cursor_keeps_progress_public_baseline_and_frozen_context
 }
 
 #[test]
-fn parser_66_and_67_saved_live_cursors_keep_progress_public_baseline_and_frozen_context() {
+fn parser_66_through_69_saved_live_cursors_keep_progress_public_baseline_and_frozen_context() {
     compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(66);
     compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(67);
+    compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(68);
+    compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(69);
 }
 
 fn compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(parser_revision: i64) {
@@ -219,9 +221,11 @@ fn compatible_parser_revisions_require_the_current_journal_layout() {
 }
 
 #[test]
-fn parser_66_and_67_cold_retries_keep_their_original_digest_and_frontier() {
+fn parser_66_through_69_cold_retries_keep_their_original_digest_and_frontier() {
     check_cold_retry(66);
     check_cold_retry(67);
+    check_cold_retry(68);
+    check_cold_retry(69);
 }
 
 fn check_cold_retry(parser_revision: i64) {
@@ -274,9 +278,11 @@ fn parser_65_strict_cursor_continues_after_its_existing_frontier() {
 }
 
 #[test]
-fn parser_66_and_67_strict_cursors_continue_after_their_existing_frontier() {
+fn parser_66_through_69_strict_cursors_continue_after_their_existing_frontier() {
     compatible_strict_cursor_continues_after_its_existing_frontier(66);
     compatible_strict_cursor_continues_after_its_existing_frontier(67);
+    compatible_strict_cursor_continues_after_its_existing_frontier(68);
+    compatible_strict_cursor_continues_after_its_existing_frontier(69);
 }
 
 fn compatible_strict_cursor_continues_after_its_existing_frontier(parser_revision: i64) {

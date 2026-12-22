@@ -384,6 +384,28 @@ mod tests {
     }
 
     #[test]
+    fn astra_prices_keep_standard_and_fast_context_bands_separate() {
+        let model = "gpt-6.3-astra";
+        for (tier, context, input, output) in [
+            ("default", 272_000, 8.0, 40.0),
+            ("standard", 272_001, 16.0, 60.0),
+            ("priority", 272_000, 16.0, 80.0),
+            ("fast", 272_001, 32.0, 120.0),
+        ] {
+            let key = request_rate(model, Some(tier), context, None).key(model, 0);
+            let price = lookup_pricing(&key).unwrap();
+            assert!(
+                (price.input_cost_per_token * 1e6 - input).abs() < 1e-9,
+                "{key}"
+            );
+            assert!(
+                (price.output_cost_per_token * 1e6 - output).abs() < 1e-9,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn fast_pricing_keys_preserve_namespaces_and_avoid_double_suffixes() {
         assert_eq!(
             turn_pricing_key("openai/gpt-6-astra-20260901[272k]", Some(" FAST ")),

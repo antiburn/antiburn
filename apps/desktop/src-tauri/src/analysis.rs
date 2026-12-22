@@ -59,6 +59,85 @@ use crate::store::{
 
 mod grouped_source;
 
+/// Pi stores worker IDs in the files. Keep the parent and every worker at
+/// the same generation through launch verification and parsing.
+#[derive(Default)]
+pub(crate) struct PiRoster {
+    files: Vec<(std::path::PathBuf, SourceStat)>,
+}
+
+impl PiRoster {
+    fn generation(path: &std::path::Path) -> Option<SourceStat> {
+        if !antiburn_local::discovery::source_path_access(path).is_allowed()
+            || !std::fs::symlink_metadata(path).ok()?.is_file()
+        {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        SourceStat::from_open_std_file(&file).filter(|stat| stat.identity.is_some())
+    }
+
+    pub(crate) async fn unchanged(&self) -> bool {
+        if self.files.is_empty() {
+            return true;
+        }
+        let files = self.files.clone();
+        tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .rev()
+                .all(|(path, stat)| Self::generation(path).as_ref() == Some(stat))
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// Resolve sorted paths for local analysis and the HUD. Pi discovery returns
+/// paths alone, so repeat the full launch and branch checks after reading IDs.
+pub(crate) async fn identify_subagents(
+    agent: AgentKind,
+    source: &SessionSource,
+    mut paths: Vec<std::path::PathBuf>,
+) -> Option<(Vec<(String, std::path::PathBuf)>, PiRoster)> {
+    paths.sort();
+    if agent != AgentKind::Pi || paths.is_empty() {
+        let children = paths
+            .into_iter()
+            .filter_map(|path| Some((Explorers::DISK.subagent_id(&agent, &path)?, path)))
+            .collect();
+        return Some((children, PiRoster::default()));
+    }
+    let SessionSource::File(parent) = source else {
+        return None;
+    };
+    let root = parent.clone();
+    let (children, roster) = tokio::task::spawn_blocking(move || {
+        let mut roster = PiRoster::default();
+        roster
+            .files
+            .push((root.clone(), PiRoster::generation(&root)?));
+        let mut children = Vec::with_capacity(paths.len());
+        for path in paths {
+            roster
+                .files
+                .push((path.clone(), PiRoster::generation(&path)?));
+            children.push((Explorers::DISK.subagent_id(&agent, &path)?, path));
+        }
+        Some((children, roster))
+    })
+    .await
+    .ok()??;
+    let mut verified = Explorers::DISK
+        .list_subagents_for_transcript(&agent, parent)
+        .await;
+    verified.sort();
+    if verified.iter().ne(children.iter().map(|(_, path)| path)) || !roster.unchanged().await {
+        return None;
+    }
+    Some((children, roster))
+}
+
 /// Minimum sub-agents before a session reads as an orchestrator. One delegated
 /// task is ordinary; two or more is genuine fan-out. Mirrors the webview's
 /// `MIN_ORCHESTRATED_SUBAGENTS`.
@@ -103,7 +182,16 @@ pub struct PassSignal {
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     journal_delivery: bool,
+    pub(crate) snapshot: Option<Arc<V2Snapshot>>,
     parsers: Arc<Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>>,
+}
+
+/// Only the evidence worker can request an observation independent of the
+/// last strict hash. The worker must validate the result before publication.
+pub(crate) struct V2Snapshot {
+    pub binding: OpenCodeDatabaseBinding,
+    pub observation: std::sync::OnceLock<antiburn_local::analysis::OpenCodeV2Observation>,
+    pub limited: AtomicBool,
 }
 
 impl PassSignal {
@@ -112,6 +200,7 @@ impl PassSignal {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(AtomicU64::new(0)),
             journal_delivery: false,
+            snapshot: None,
             parsers: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -922,6 +1011,32 @@ pub(crate) async fn locate_indexed_session_source(
     locate(agent, &record.key.session_id, record.wsl_distro.as_deref()).await
 }
 
+/// Reopen the selected local Cursor source. The access checks use SQLite,
+/// so run them on a blocking worker, including checks during path decoding.
+pub(crate) async fn locate_cursor_claim(
+    store: crate::store::Store,
+    label: String,
+    session_id: String,
+    parent: Option<String>,
+) -> Result<SessionSource, antiburn_local::discovery::agents::cursor::ClaimError> {
+    use antiburn_local::discovery::agents::cursor::{ClaimError, try_claimed_source};
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let policy = store
+            .repository_policy_snapshot()
+            .map_err(|_| ClaimError::Missing)?;
+        let access = crate::scan::project_access_snapshot(&store, &policy);
+        runtime.block_on(try_claimed_source(
+            &label,
+            &session_id,
+            &access,
+            parent.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|_| ClaimError::Missing)?
+}
+
 /// Resolve a native OpenCode session in the admitted database. A missing or
 /// replaced database must not redirect a read to another profile with the same ID.
 /// An older row without a database binding can still show its cached history.
@@ -1361,11 +1476,7 @@ fn bootstrap_snapshot(
     });
     Some(StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: antiburn_local::discovery::source_version::head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: adapter_state,
         metrics: SessionMetricsAccumulator::new(agent, session_id),
         evidence: EvidenceSnapshot {
@@ -1557,7 +1668,7 @@ fn stream_vendor_with_hooks(
         database_claim,
         None,
         turn_row_store,
-        false,
+        None,
     )
 }
 
@@ -1610,8 +1721,9 @@ fn stream_vendor_with_delivery(
     database_claim: Option<&str>,
     indexed_parent_fingerprint: Option<&str>,
     turn_row_store: Option<Arc<dyn TurnRowStore>>,
-    journal_delivery: bool,
+    signal: Option<&PassSignal>,
 ) -> StreamOutcome {
+    let journal_delivery = signal.is_some_and(|signal| signal.journal_delivery);
     let sidecars = inputs
         .iter()
         .skip(1)
@@ -1888,11 +2000,34 @@ fn stream_vendor_with_delivery(
                         kind,
                         turn_row_store.clone(),
                     );
-                    let outcome = match database_claim {
-                        Some(fingerprint) => {
-                            adapter.visit_db_claimed(input, fingerprint, cancelled, &mut grouped)
-                        }
-                        None => adapter.visit(input, &mut grouped),
+                    let outcome = if let Some(snapshot) =
+                        signal.and_then(|signal| signal.snapshot.as_ref())
+                    {
+                        antiburn_local::analysis::observe_opencode_v2(
+                            input,
+                            &snapshot.binding.file_identity,
+                            cancelled,
+                            &mut grouped,
+                        )
+                        .inspect_err(|error| {
+                            if error
+                                .downcast_ref::<antiburn_local::analysis::OpenCodeV2SnapshotError>()
+                                == Some(
+                                    &antiburn_local::analysis::OpenCodeV2SnapshotError::SourceLimit,
+                                )
+                            {
+                                snapshot.limited.store(true, Ordering::Release);
+                            }
+                        })
+                        .map(|observation| {
+                            parent_fingerprint = Some(observation.fingerprint.clone());
+                            let _ = snapshot.observation.set(observation);
+                            VisitOutcome::AcceptedFull
+                        })
+                    } else if let Some(fingerprint) = database_claim {
+                        adapter.visit_db_claimed(input, fingerprint, cancelled, &mut grouped)
+                    } else {
+                        adapter.visit(input, &mut grouped)
                     };
                     let grouped = grouped.into_parts();
                     accumulator = grouped.parent;
@@ -1920,7 +2055,7 @@ fn stream_vendor_with_delivery(
                         (_, None, _) => adapter.visit(input, &mut accumulator),
                     }
                 };
-                if database_claim.is_some() {
+                if parent_fingerprint.is_none() {
                     parent_fingerprint = database_claim.map(str::to_owned);
                 }
                 outcome
@@ -2208,6 +2343,7 @@ fn stream_vendor_with_delivery(
             // too. It replays both with `evidence_from_facts`. A resumed
             // pass with no live fold needs the same rebuild, so the worker
             // exercises it on every publish.
+            let aggregation_started = std::time::Instant::now();
             let evidence = match folded_residual {
                 Some(residual) => {
                     let record = residual.coverage_record();
@@ -2252,6 +2388,10 @@ fn stream_vendor_with_delivery(
                     return StreamOutcome::ParentUnreadable(UnreadableReason::RowsReadbackFailed);
                 }
             };
+            ::tracing::debug!(
+                event = "evidence_aggregation",
+                elapsed_us = aggregation_started.elapsed().as_micros()
+            );
             (
                 evidence,
                 Some(RowProjections {
@@ -2357,7 +2497,7 @@ pub async fn analyze_for_evidence(
             source
         }
     };
-    let mut paths = match &claimed.path {
+    let paths = match &claimed.path {
         Some(path) => {
             Explorers::DISK
                 .list_subagents_for_transcript(&agent, path)
@@ -2369,15 +2509,15 @@ pub async fn analyze_for_evidence(
                 .await
         }
     };
-    paths.sort();
+    let Some((identified, roster)) = identify_subagents(agent, &source, paths).await else {
+        return unavailable_evidence_pass(PassOutcome::SourceChanged, source_path(&source), None);
+    };
     let mut children = Vec::new();
-    for path in paths {
-        if let Some(id) = Explorers::DISK.subagent_id(&agent, &path) {
-            let label = Explorers::DISK.subagent_label(&agent, &path).await;
-            children.push((id, label, path));
-        }
+    for (id, path) in identified {
+        let label = Explorers::DISK.subagent_label(&agent, &path).await;
+        children.push((id, label, path));
     }
-    analyze_located_for_evidence(
+    let pass = analyze_located_for_evidence(
         agent,
         session_id,
         claimed,
@@ -2386,7 +2526,15 @@ pub async fn analyze_for_evidence(
         fork_parent_session_id,
         LocatedTranscripts { source, children },
     )
-    .await
+    .await;
+    if pass.outcome == PassOutcome::Published && !roster.unchanged().await {
+        return unavailable_evidence_pass(
+            PassOutcome::SourceChanged,
+            pass.analysis.source_path,
+            None,
+        );
+    }
+    pass
 }
 
 /// The lookup that finds the source for a claim that has no file path.
@@ -2549,7 +2697,7 @@ pub async fn analyze_located_for_evidence(
             database_claim.as_deref(),
             indexed_parent_fingerprint.as_deref(),
             turn_row_store,
-            signal_for_pass.journal_delivery,
+            Some(&signal_for_pass),
         );
         let verified_bundle = indexed_bundle.filter(|(expected, version)| *expected == version);
         if matches!(&streamed, StreamOutcome::Published { .. })
@@ -2687,10 +2835,15 @@ pub async fn analyze_located_for_evidence(
             );
         }
     };
-    if claimed
-        .fingerprint
-        .as_deref()
-        .is_some_and(|expected| parent_fingerprint.as_deref() != Some(expected))
+    let observed = signal
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.observation.get());
+    if observed.is_none()
+        && claimed
+            .fingerprint
+            .as_deref()
+            .is_some_and(|expected| parent_fingerprint.as_deref() != Some(expected))
     {
         log_source_changed("claimed_source_fingerprint", "fingerprint-mismatch");
         return EvidencePass {
@@ -2710,6 +2863,9 @@ pub async fn analyze_located_for_evidence(
         };
     }
     let analyzed_generation = attributed_generation(&claimed, parent_fingerprint.as_deref());
+    let fingerprint = observed
+        .map(|snapshot| snapshot.fingerprint.clone())
+        .unwrap_or(fingerprint);
     let by_id: HashMap<String, (SessionMetrics, Option<i64>)> = subagents
         .into_iter()
         .map(|(metrics, started_at_epoch)| {
@@ -3547,40 +3703,30 @@ pub fn is_active(updated_at_epoch: Option<i64>, now: i64) -> bool {
     updated_at_epoch.is_some_and(|updated| now.saturating_sub(updated) < ACTIVE_SESSION_WINDOW_SECS)
 }
 
-/// Re-price a cached model breakdown against the current pricing table.
-pub fn price_cached_breakdown(
+/// Decode the display breakdown once. Invalid pricing still permits token totals.
+pub(crate) fn cached_activity_metrics(
     model_breakdown_json: &str,
     pricing_breakdown_json: &str,
-) -> (Option<SessionCost>, Vec<String>) {
+) -> (Option<SessionCost>, Vec<String>, u64) {
     let Ok(models) = serde_json::from_str::<HashMap<String, ModelTokens>>(model_breakdown_json)
     else {
-        return (None, Vec::new());
+        return (None, Vec::new(), 0);
     };
-    let Ok(pricing) = serde_json::from_str::<HashMap<String, ModelTokens>>(pricing_breakdown_json)
-    else {
-        return (None, sorted_models(&models));
+    let cost = if pricing_breakdown_json == model_breakdown_json {
+        price_breakdown(&models)
+    } else {
+        serde_json::from_str::<HashMap<String, ModelTokens>>(pricing_breakdown_json)
+            .ok()
+            .and_then(|pricing| price_breakdown(&pricing))
     };
-    (price_breakdown(&pricing), sorted_models(&models))
-}
-
-/// Sum input, cache-creation, output, and cache-read tokens across every
-/// model in a cached breakdown.
-///
-/// The breakdown covers the parent transcript and every sub-agent. Unparseable
-/// JSON reads as zero, the same "no evidence yet" reading the rest of this
-/// cache uses.
-pub fn cached_total_tokens(model_breakdown_json: &str) -> u64 {
-    let Ok(models) = serde_json::from_str::<HashMap<String, ModelTokens>>(model_breakdown_json)
-    else {
-        return 0;
-    };
-    models.values().fold(0u64, |total, tokens| {
+    let tokens = models.values().fold(0u64, |total, tokens| {
         total
             .saturating_add(tokens.input_tokens)
             .saturating_add(tokens.cache_creation_tokens)
             .saturating_add(tokens.output_tokens)
             .saturating_add(tokens.cache_read_tokens)
-    })
+    });
+    (cost, sorted_models(&models), tokens)
 }
 
 #[cfg(test)]

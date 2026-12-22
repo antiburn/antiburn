@@ -24,15 +24,9 @@
 //!   nor `standard` blocks clean with a contract gap: the policy has
 //!   not classified the label, so absence is never provable. A finding
 //!   still wins over this gap.
-//! - A finding still wins when no turn reports a speed value.
-//!   Otherwise the rule assesses only the turns that do report a
-//!   value. A turn without the signal is not negative evidence.
-//!   Claude Code writes `speed` on every main-loop turn. It omits
-//!   `speed` on most delegated turns. A full-coverage rule never
-//!   clears a session with subagent work. A missing signal is not
-//!   negative evidence because delegated turns often omit this field.
-//!   The rule skips each no-signal turn and reports the signal as
-//!   missing only when no turn carries a speed value.
+//! - A finding takes precedence over missing speed on other turns.
+//!   A pass requires an explicit speed on every eligible turn, including
+//!   delegated work, and at least one eligible turn.
 
 use crate::analysis::{FAST_SPEED_KEY, SessionEvidence};
 use crate::model_catalog::{
@@ -52,6 +46,14 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
         return Observation::ContractIncomplete;
     }
     if let Some(models) = observed(&evidence.models) {
+        // Rollout rows carry scoped settings even when a child has no matching
+        // launch. Only the joined controls can prove delegated Codex speed.
+        if evidence.capabilities.source_format == crate::analysis::SourceFormat::CodexRolloutJsonl
+            && models.control_observations.is_empty()
+            && models.fast_modes.values().any(|turns| turns.delegated > 0)
+        {
+            return Observation::SignalMissing;
+        }
         let catalog = ReviewedModelCatalog::new(catalogs);
         let mut contract_incomplete = false;
         let mut delegated_fast_turns = 0_u64;
@@ -166,11 +168,6 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
         if contract_incomplete {
             return Observation::ContractIncomplete;
         }
-        // A turn without a speed value is not negative evidence. The
-        // rule assesses only the turns that report one. The rule
-        // reports the signal as missing only when no turn reports one.
-        // This rule also covers zero eligible turns, because
-        // `present_turns` is then zero too.
         let coverage = models.speed_signal;
         if coverage.present_turns == 0 || coverage.present_turns < coverage.eligible_turns {
             return Observation::SignalMissing;

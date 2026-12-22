@@ -92,7 +92,11 @@ impl OnlineTallies {
             .billable_cache_creation_tokens
             .saturating_add(event.usage.cache_creation_tokens);
         if event.source == EventSource::Parent {
-            self.peak_context_tokens = self.peak_context_tokens.max(event.usage.context_tokens());
+            // OpenCode also records usage on system compactions.
+            if event.accounting.is_none() || event.role == crate::analysis::Role::Assistant {
+                self.peak_context_tokens =
+                    self.peak_context_tokens.max(event.usage.context_tokens());
+            }
             self.compaction_count = self
                 .compaction_count
                 .saturating_add(u64::from(event.is_compaction_boundary));

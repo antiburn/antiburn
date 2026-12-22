@@ -57,7 +57,7 @@ const presentation: ChecksPresentation = {
 }
 
 describe("Checks", () => {
-  it("opens the Burn checks companion on hover and focus", () => {
+  it("opens the burn checks companion on hover and focus", () => {
     const onPreview = vi.fn()
     render(
       <ChecksSummary
@@ -96,7 +96,7 @@ describe("Checks", () => {
         onOpen={onOpen}
       />,
     )
-    const trigger = screen.getByRole("button", { name: /Burn Checks/i })
+    const trigger = screen.getByRole("button", { name: /burn checks/i })
     const meter = screen.getByRole("meter")
     expect(trigger).not.toContainElement(meter)
     fireEvent.click(meter)
@@ -344,7 +344,7 @@ describe("Checks", () => {
         onLeave={vi.fn()}
       />,
     )
-    const summary = screen.getByText("Running Burn Checks…").closest("[aria-busy]")
+    const summary = screen.getByText("Loading burn checks…").closest("[aria-busy]")
     expect(summary).toBeDisabled()
     expect(screen.queryByRole("meter")).not.toBeInTheDocument()
   })
@@ -359,10 +359,10 @@ describe("Checks", () => {
         onLeave={vi.fn()}
       />,
     )
-    const headline = screen.getByText("Burn Checks unavailable")
+    const headline = screen.getByText("Burn checks unavailable")
     expect(headline).toBeInTheDocument()
     expect(headline.closest("button")).toBeDisabled()
-    expect(screen.queryByText("Running Burn Checks…")).not.toBeInTheDocument()
+    expect(screen.queryByText("Loading burn checks…")).not.toBeInTheDocument()
   })
 
   it("shows floored token burn estimates and every confirmed pass in preview mode", () => {
@@ -396,10 +396,10 @@ describe("Checks", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 
-  it("shows the queued check count below the hero", () => {
+  it("shows the pending session count below the hero", () => {
     render(<ChecksPeek presentation={presentation} pendingEvidence={12} />)
 
-    expect(screen.getByRole("status")).toHaveTextContent("12 sessions processing")
+    expect(screen.getByRole("status")).toHaveTextContent("12 sessions pending")
   })
 
   it("renders every shared per-check metric in the anchored companion", () => {

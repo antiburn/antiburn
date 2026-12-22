@@ -673,15 +673,6 @@ fn apply_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sav
         crate::usage_alerts::republish_after_settings_change(app);
     }
 
-    // The menu-bar free-space number follows its display preference on the
-    // next poll tick; repainting here makes the toggle feel wired rather than
-    // eventually-consistent.
-    if saved.disk_space_display != previous.disk_space_display
-        || saved.disk_space_threshold_gb != previous.disk_space_threshold_gb
-    {
-        crate::disk_monitor::refresh_title(app);
-    }
-
     // On macOS, the Focus-status authorization waits for a completed setup,
     // the master notification switch, and the Do Not Disturb opt-in. The
     // function checks all three itself, and repeat calls are free (the gate
@@ -757,7 +748,7 @@ fn record_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sa
 /// without writing a setting first.
 ///
 /// The list reads through [`crate::UiReadStore`], so long writer transactions
-/// do not delay it. It takes the connection lock about twice per row.
+/// do not delay it. Enrichment takes the reader lock once per page.
 #[tauri::command]
 pub async fn list_recent_sessions(
     app: tauri::AppHandle,
@@ -811,10 +802,15 @@ pub(crate) fn recent_activity_entries(
         store.recent_sessions_excluding(since, MAX_ACTIVITY_ROWS, &settings.disabled_agents)
     }?;
     let repositories = store.repositories()?;
-    sessions
-        .into_iter()
-        .map(|session| activity_entry(store, &repositories, session, None, now))
-        .collect()
+    activity_entries(
+        store,
+        &repositories,
+        &sessions
+            .into_iter()
+            .map(|row| (row, None))
+            .collect::<Vec<_>>(),
+        now,
+    )
 }
 
 /// Upper bound on rows one list request returns. Well past what any window can
@@ -826,57 +822,81 @@ pub(crate) fn activity_entry(
     store: &Store,
     repositories: &[RepositoryRecord],
     session: SessionRecord,
-    _source_incarnation: Option<i64>,
+    source_incarnation: Option<i64>,
     now: i64,
 ) -> anyhow::Result<ActivityEntry> {
-    let analysis = store.analysis(&session.key)?;
-    let (cost, models) = analysis
-        .as_ref()
-        .map(|record| {
-            analysis::price_cached_breakdown(
-                &record.model_breakdown_json,
-                &record.pricing_breakdown_json,
-            )
-        })
-        .unwrap_or((None, Vec::new()));
-    let model_runs = analysis
-        .as_ref()
-        .map(|record| analysis::cached_inclusive_model_runs(&record.inclusive_models_json))
-        .unwrap_or_default();
-    let total_tokens = analysis
-        .as_ref()
-        .map(|record| analysis::cached_total_tokens(&record.model_breakdown_json))
-        .unwrap_or(0);
+    activity_entries(store, repositories, &[(session, source_incarnation)], now)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing activity row"))
+}
 
-    Ok(ActivityEntry {
-        agent: session.key.agent.clone(),
-        session_id: session.key.session_id.clone(),
-        repo: repository_label(
-            if session.key.remote_host_id().is_some() {
-                &[]
-            } else {
-                repositories
-            },
-            session.project_root.as_deref().or(session.cwd.as_deref()),
-        ),
-        timestamp: iso_from_epoch(session.updated_at_epoch),
-        is_active: session.key.remote_host_id().is_none()
-            && analysis::is_active(session.updated_at_epoch, now),
-        surface: session.surface.clone(),
-        wsl_distro: session.wsl_distro.clone(),
-        remote_host_id: session.key.remote_host_id().map(str::to_owned),
-        #[cfg(feature = "cloud")]
-        source_revision: _source_incarnation.and_then(|incarnation| {
-            crate::cloud::session_sync::activity_source_revision(&session, incarnation)
-        }),
-        title: session.title.clone(),
-        has_fork_parent: session.fork_parent_session_id.is_some(),
-        fork_child_count: store.fork_children(&session.key)?.len() as u32,
-        cost,
-        total_tokens,
-        models,
-        model_runs,
-    })
+/// Keep the cursor order and pair each row with its original incarnation.
+fn activity_entries(
+    store: &Store,
+    repositories: &[RepositoryRecord],
+    sessions: &[(SessionRecord, Option<i64>)],
+    now: i64,
+) -> anyhow::Result<Vec<ActivityEntry>> {
+    let started = Instant::now();
+    let keys = sessions
+        .iter()
+        .map(|(row, _)| row.key.clone())
+        .collect::<Vec<_>>();
+    let details = store.activity_details(&keys)?;
+    let entries = sessions
+        .iter()
+        .zip(details)
+        .map(|((session, _source_incarnation), details)| {
+            let (cost, models, total_tokens, model_runs) = details
+                .breakdowns
+                .map(|(models, pricing, runs)| {
+                    let (cost, models, tokens) =
+                        analysis::cached_activity_metrics(&models, &pricing);
+                    (
+                        cost,
+                        models,
+                        tokens,
+                        analysis::cached_inclusive_model_runs(&runs),
+                    )
+                })
+                .unwrap_or_default();
+            ActivityEntry {
+                agent: session.key.agent.clone(),
+                session_id: session.key.session_id.clone(),
+                repo: repository_label(
+                    if session.key.remote_host_id().is_some() {
+                        &[]
+                    } else {
+                        repositories
+                    },
+                    session.project_root.as_deref().or(session.cwd.as_deref()),
+                ),
+                timestamp: iso_from_epoch(session.updated_at_epoch),
+                is_active: session.key.remote_host_id().is_none()
+                    && analysis::is_active(session.updated_at_epoch, now),
+                surface: session.surface.clone(),
+                wsl_distro: session.wsl_distro.clone(),
+                remote_host_id: session.key.remote_host_id().map(str::to_owned),
+                #[cfg(feature = "cloud")]
+                source_revision: _source_incarnation.and_then(|incarnation| {
+                    crate::cloud::session_sync::activity_source_revision(session, incarnation)
+                }),
+                title: session.title.clone(),
+                has_fork_parent: session.fork_parent_session_id.is_some(),
+                fork_child_count: details.fork_child_count,
+                cost,
+                total_tokens,
+                models,
+                model_runs,
+            }
+        })
+        .collect();
+    ::tracing::debug!(
+        event = "activity_enrichment",
+        rows = keys.len(),
+        elapsed_us = started.elapsed().as_micros()
+    );
+    Ok(entries)
 }
 
 /// The repository a working directory belongs to, as a short display name.
@@ -1299,8 +1319,9 @@ pub fn cancel_scan(app: tauri::AppHandle) -> ScanStatus {
 pub async fn get_scan_status(app: tauri::AppHandle) -> CommandResult<ScanStatus> {
     run_blocking(move || {
         let mut status = app.state::<ScanController>().status();
-        status.agents = app
-            .state::<Store>()
+        let store = app.state::<Store>();
+        scan::restore_indexed_counts(&mut status, &store).map_err(fail)?;
+        status.agents = store
             .scan_state()
             .unwrap_or_default()
             .into_iter()
@@ -1399,25 +1420,22 @@ async fn build_checks_report(
     let data_dir = app.state::<Store>().state_dir().to_path_buf();
     for _ in 0..3 {
         ensure_not_cancelled(&cancel)?;
-        let policy_app = app.clone();
-        let (enabled_checks, revision) = tokio::task::spawn_blocking(move || {
-            policy_app.state::<Store>().check_preferences_snapshot()
-        })
-        .await??;
+        let reader = app.state::<crate::UiReadStore>().0.clone();
+        let (enabled_checks, revision) =
+            tokio::task::spawn_blocking(move || reader.check_preferences_snapshot()).await??;
         ensure_not_cancelled(&cancel)?;
         let reduced = reduce_report_with_selection(
             data_dir.clone(),
             request.clone(),
             Arc::clone(&cancel),
             DetectorSelection::from_enabled(enabled_checks),
+            app.state::<InsightsController>().reductions.clone(),
         )
         .await?;
         ensure_not_cancelled(&cancel)?;
-        let policy_app = app.clone();
-        let current = tokio::task::spawn_blocking(move || {
-            policy_app.state::<Store>().check_preferences_revision()
-        })
-        .await??;
+        let reader = app.state::<crate::UiReadStore>().0.clone();
+        let current =
+            tokio::task::spawn_blocking(move || reader.check_preferences_revision()).await??;
         if current != revision {
             continue;
         }
@@ -1427,7 +1445,7 @@ async fn build_checks_report(
             let app = &app;
             let store = app.state::<Store>();
             let reader = store.open_reader(std::time::Duration::from_secs(5))?;
-            let yaml_enabled = crate::jev::settings::yaml_discovery_enabled(&store);
+            let yaml_enabled = crate::jev::settings::yaml_discovery_enabled(&reader);
             // The report carries three measurements that no other command reduces:
             // unknown record vocabulary, quota incidents, and provider incidents.
             // Each recorder compares the outcome against the last one it sent, so
@@ -1487,7 +1505,7 @@ async fn build_checks_report(
                 payload
             };
             ensure_not_cancelled(&cancel)?;
-            ensure_checks_report_policy(&store, revision, yaml_enabled)
+            ensure_checks_report_policy(&reader, revision, yaml_enabled)
                 .map_err(anyhow::Error::msg)?;
             Ok(payload)
         })
@@ -2036,14 +2054,24 @@ pub async fn get_session_hygiene(
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_owned())?;
-        let store = app.state::<Store>();
-        let rows = store.evidence_batch(&keys).map_err(fail)?;
-        let source_generations = store.source_generation_batch(&keys).map_err(fail)?;
+        let store = &app.state::<crate::UiReadStore>().0;
+        let epoch = store.hygiene_epoch();
+        let rows = store.hygiene_page(&keys).map_err(fail)?;
         let (enabled_checks, check_preferences_revision) =
             store.check_preferences_snapshot().map_err(fail)?;
         let enabled_selection = DetectorSelection::from_enabled(enabled_checks.iter().copied());
-        let payloads =
-            session_hygiene_payloads_with_selection(rows, source_generations, &enabled_selection);
+        let mut payloads: Vec<_> = rows
+            .iter()
+            .map(|(row, generation)| hygiene_for_row(row.as_ref(), *generation, &enabled_selection))
+            .collect();
+        store
+            .hygiene_progress(&keys, &rows, check_preferences_revision, &mut payloads)
+            .map_err(fail)?;
+        if store.hygiene_epoch() != epoch {
+            for payload in &mut payloads {
+                payload.unavailable();
+            }
+        }
         if store.check_preferences_revision().map_err(fail)? != check_preferences_revision {
             return Err(fail(
                 "check preferences changed while publishing session hygiene",
@@ -2060,37 +2088,59 @@ fn session_hygiene_payloads(
     rows: Vec<Option<crate::store::EvidenceRow>>,
     source_generations: Vec<Option<i64>>,
 ) -> Vec<SessionHygienePayload> {
-    session_hygiene_payloads_with_selection(rows, source_generations, &DetectorSelection::all())
+    session_hygiene_payloads_with_selection(
+        rows.into_iter().zip(source_generations),
+        &DetectorSelection::all(),
+    )
 }
 
+#[cfg(test)]
 fn session_hygiene_payloads_with_selection(
-    rows: Vec<Option<crate::store::EvidenceRow>>,
-    source_generations: Vec<Option<i64>>,
+    rows: impl IntoIterator<Item = (Option<crate::store::EvidenceRow>, Option<i64>)>,
     selection: &DetectorSelection,
 ) -> Vec<SessionHygienePayload> {
     rows.into_iter()
-        .zip(source_generations)
         .map(|(row, source_generation)| {
             session_hygiene_payload_with_selection(row, source_generation, selection)
         })
         .collect()
 }
 
+// The built-in catalog is fixed for this binary. Each request supplies its own selection.
+static BADGE_CATALOGS: std::sync::LazyLock<ReportCatalogs> =
+    std::sync::LazyLock::new(ReportCatalogs::default);
+
+/// Keep only dated display facts. This payload cannot supply evidence to a fix.
+pub(crate) fn hygiene_snapshot(
+    evidence: &SessionEvidence,
+    selection: &DetectorSelection,
+    checked_at: i64,
+) -> SessionHygienePayload {
+    let mut payload = SessionHygienePayload::for_evidence_with_selection(
+        session_badges_with_selection(evidence, &BADGE_CATALOGS, selection),
+        evidence,
+        &BADGE_CATALOGS,
+        "stale",
+        selection,
+    );
+    payload.checked_at_epoch = Some(checked_at);
+    payload
+}
+
 /// Parses `evidence_json` and, when it parses, serves its badges under
 /// `evidence_state`. Returns `None` when there is no prior evidence to
 /// serve, so the caller falls back to a `not_assessed` payload.
 fn hygiene_payload_from_prior_evidence(
-    evidence_json: Option<String>,
+    evidence_json: Option<&str>,
     evidence_state: &'static str,
     selection: &DetectorSelection,
 ) -> Option<SessionHygienePayload> {
     let evidence_json = evidence_json?;
-    let evidence = serde_json::from_str::<SessionEvidence>(&evidence_json).ok()?;
-    let catalogs = ReportCatalogs::default();
+    let evidence = serde_json::from_str::<SessionEvidence>(evidence_json).ok()?;
     Some(SessionHygienePayload::for_evidence_with_selection(
-        session_badges_with_selection(&evidence, &catalogs, selection),
+        session_badges_with_selection(&evidence, &BADGE_CATALOGS, selection),
         &evidence,
-        &catalogs,
+        &BADGE_CATALOGS,
         evidence_state,
         selection,
     ))
@@ -2109,6 +2159,45 @@ pub(crate) fn session_hygiene_payload_with_selection(
     source_generation: Option<i64>,
     selection: &DetectorSelection,
 ) -> SessionHygienePayload {
+    hygiene_for_row(row.as_ref(), source_generation, selection)
+}
+
+fn hygiene_for_row(
+    row: Option<&crate::store::EvidenceRow>,
+    source_generation: Option<i64>,
+    selection: &DetectorSelection,
+) -> SessionHygienePayload {
+    let mut payload = hygiene_verdict(row, source_generation, selection);
+    if let Some(row) = row {
+        if payload.evidence_state == "stale" {
+            payload.checked_at_epoch = row.analyzed_at_epoch;
+        }
+        if row.status == crate::store::EvidenceStatus::Pending
+            && row.next_attempt_at_epoch.is_some()
+        {
+            payload.retry_at_epoch = row.next_attempt_at_epoch;
+            payload.wait_reason = Some(
+                if row.last_error.as_deref()
+                    == Some(crate::insights_worker::EVIDENCE_ERROR_SOURCE_CHANGED)
+                {
+                    "snapshot"
+                } else {
+                    "retry"
+                },
+            );
+            if payload.evidence_state == "failed" {
+                payload.evidence_state = "pending";
+            }
+        }
+    }
+    payload
+}
+
+fn hygiene_verdict(
+    row: Option<&crate::store::EvidenceRow>,
+    source_generation: Option<i64>,
+    selection: &DetectorSelection,
+) -> SessionHygienePayload {
     let Some(row) = row else {
         return SessionHygienePayload::not_assessed_with_selection(
             "pending",
@@ -2122,36 +2211,32 @@ pub(crate) fn session_hygiene_payload_with_selection(
             let revisions_are_current = row.parser_revision == Some(PARSER_REVISION)
                 && row.analyzer_revision == Some(ANALYZER_REVISION)
                 && row.evidence_schema_revision == Some(EVIDENCE_SCHEMA_REVISION);
-            // A session whose source grew a new generation, with the
-            // requeue not yet run or still pending, must not serve badges
-            // from the previous generation's evidence. This mirrors
-            // `CURRENT_EVIDENCE_PREDICATE` in `insights_report.rs`.
             let generation_is_current =
                 row.analyzed_generation.is_some() && row.analyzed_generation == source_generation;
             if !revisions_are_current || !generation_is_current {
-                // The session UI deliberately shows the previous
-                // generation's verdict while the requeue runs, marked
-                // "stale" so the caller knows it is not current.
-                // `CURRENT_EVIDENCE_PREDICATE` in `insights_report.rs` is
-                // unchanged: the report cohort still excludes stale
-                // evidence.
-                return hygiene_payload_from_prior_evidence(row.evidence_json, "stale", selection)
-                    .unwrap_or_else(|| {
-                        SessionHygienePayload::not_assessed_with_selection(
-                            "stale",
-                            NotAssessedReason::IncompleteEvidence,
-                            selection,
-                        )
-                    });
+                // The session view can show the last check. Reports and fixes
+                // still require current evidence.
+                return hygiene_payload_from_prior_evidence(
+                    row.evidence_json.as_deref(),
+                    "stale",
+                    selection,
+                )
+                .unwrap_or_else(|| {
+                    SessionHygienePayload::not_assessed_with_selection(
+                        "stale",
+                        NotAssessedReason::IncompleteEvidence,
+                        selection,
+                    )
+                });
             }
-            let Some(evidence_json) = row.evidence_json else {
+            let Some(evidence_json) = row.evidence_json.as_deref() else {
                 return SessionHygienePayload::not_assessed_with_selection(
                     "failed",
                     NotAssessedReason::IncompleteEvidence,
                     selection,
                 );
             };
-            let Ok(evidence) = serde_json::from_str::<SessionEvidence>(&evidence_json) else {
+            let Ok(evidence) = serde_json::from_str::<SessionEvidence>(evidence_json) else {
                 return SessionHygienePayload::not_assessed_with_selection(
                     "failed",
                     NotAssessedReason::IncompleteEvidence,
@@ -2166,11 +2251,10 @@ pub(crate) fn session_hygiene_payload_with_selection(
             } else {
                 "ready"
             };
-            let catalogs = ReportCatalogs::default();
             SessionHygienePayload::for_evidence_with_selection(
-                session_badges_with_selection(&evidence, &catalogs, selection),
+                session_badges_with_selection(&evidence, &BADGE_CATALOGS, selection),
                 &evidence,
-                &catalogs,
+                &BADGE_CATALOGS,
                 evidence_state,
                 selection,
             )
@@ -2198,7 +2282,7 @@ pub(crate) fn session_hygiene_payload_with_selection(
             } else {
                 row.status.as_str()
             };
-            hygiene_payload_from_prior_evidence(row.evidence_json, "stale", selection)
+            hygiene_payload_from_prior_evidence(row.evidence_json.as_deref(), "stale", selection)
                 .unwrap_or_else(|| {
                     SessionHygienePayload::not_assessed_with_selection(
                         status_label,

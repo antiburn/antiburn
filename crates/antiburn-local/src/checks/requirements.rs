@@ -1,6 +1,6 @@
 use super::observed;
 use crate::analysis::{
-    CacheEvidence, EvidenceCoverage, EvidenceValue, SessionEvidence, SourceFormat,
+    CacheEvidence, CoverageReason, EvidenceCoverage, EvidenceValue, SessionEvidence, SourceFormat,
 };
 use crate::checks::DetectorId;
 
@@ -313,17 +313,93 @@ fn source_supports_finding(detector: DetectorId, format: SourceFormat) -> bool {
 
 /// Only complete evidence from characterized sources can prove a clean result.
 pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite {
+        return antigravity_requests_complete(detector, evidence);
+    }
     !matches!(
         detector,
         DetectorId::UnusedSkills | DetectorId::UnusedMcpServers | DetectorId::UnusedBuiltInTools
-    ) && evidence.coverage == EvidenceCoverage::Complete
+    ) && (evidence.coverage == EvidenceCoverage::Complete
+        || (evidence.capabilities.source_format == SourceFormat::OpenCodeSqliteV2
+            && evidence.coverage == EvidenceCoverage::Partial(CoverageReason::UnallocatedUsage)
+            && evidence.diagnostics.unallocated_usage))
         && source_supports_clean(detector, evidence.capabilities.source_format)
+        && transcript_facts_complete(detector, evidence)
         && (evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2
             || v2_requests_complete(detector, evidence))
         && requirements(detector)
             .clean
             .iter()
             .all(|fact| fact.state(evidence) == FactState::Complete)
+}
+
+/// Each Antigravity database holds one conversation. Its joined request
+/// rows supply depth without a separate transcript thread identifier.
+fn antigravity_requests_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    use crate::analysis::{SourceAcceptance, SourceKind};
+    if evidence.provenance.source_kind != SourceKind::Sqlite
+        || evidence.provenance.source_acceptance != SourceAcceptance::AcceptedFull
+        || evidence.coverage != EvidenceCoverage::Complete
+    {
+        return false;
+    }
+    let (EvidenceValue::Complete(counts), EvidenceValue::Complete(models)) =
+        (&evidence.eligibility, &evidence.models)
+    else {
+        return false;
+    };
+    if counts.assistant_turns == 0 || models.unattributed_turns != 0 {
+        return false;
+    }
+    match detector {
+        DetectorId::SessionsOverDepth => {
+            counts.depth_eligible_turns == counts.assistant_turns
+                && matches!(&evidence.context, EvidenceValue::Complete(context) if context.max_request_context_tokens > 0)
+        }
+        DetectorId::OldModelUsage => {
+            models.by_model.values().map(|m| m.turns).sum::<u64>() == counts.assistant_turns
+                && matches!(evidence.time_range, EvidenceValue::Complete(_))
+        }
+        _ => false,
+    }
+}
+
+/// A launch alone cannot rule out fast delegated work. Codex writes
+/// unmetered assistant messages beside request rows. The row query marks
+/// context partial if any metered request lacks its input size.
+fn transcript_facts_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    let format = evidence.capabilities.source_format;
+    if !matches!(
+        format,
+        SourceFormat::ClaudeJsonl | SourceFormat::CodexRolloutJsonl
+    ) {
+        return true;
+    }
+    if observed(&evidence.eligibility)
+        .is_some_and(|turns| turns.turns > 0 && turns.assistant_turns == 0)
+    {
+        return false;
+    }
+    match detector {
+        DetectorId::OveruseOfFastMode => observed(&evidence.subagents).is_some_and(|agents| {
+            agents
+                .children
+                .iter()
+                .all(|child| !child.observed_child_models.is_empty())
+        }),
+        DetectorId::SessionsOverDepth | DetectorId::CacheChurn => observed(&evidence.eligibility)
+            .is_some_and(|turns| {
+                turns.assistant_turns == 0
+                    || match format {
+                        SourceFormat::CodexRolloutJsonl => {
+                            turns.depth_eligible_turns > 0
+                                && Fact::MainLoopContext.state(evidence) == FactState::Complete
+                        }
+                        _ => turns.depth_eligible_turns == turns.assistant_turns,
+                    }
+            }),
+        _ => true,
+    }
 }
 
 /// V2 can save an assistant message before it saves token usage. A missing
@@ -366,6 +442,12 @@ fn source_supports_clean(detector: DetectorId, format: SourceFormat) -> bool {
 /// A source that only supports findings cannot prove a clean result, even
 /// when all observed facts are complete.
 pub fn clean_fact_unsupported(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite {
+        return !matches!(
+            detector,
+            DetectorId::SessionsOverDepth | DetectorId::OldModelUsage
+        );
+    }
     !source_supports_clean(detector, evidence.capabilities.source_format)
         || requirements(detector)
             .clean

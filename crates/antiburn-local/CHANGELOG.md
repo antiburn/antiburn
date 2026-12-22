@@ -17,6 +17,38 @@ version and refuses the release if there is none.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-21
+
+### Changed
+
+- `SessionCoverageRecord` now has private fields for Codex launch evidence.
+  Replace struct literals with `SessionEvidenceAccumulator::coverage_record()`
+  after processing the source and its children.
+- Update exhaustive matches on `EvidenceObservation` to handle `CodexSpawnEnd`,
+  `CodexThreadIdentity`, `CodexOwnedChild` and `CodexJoinUnavailable`.
+- `TurnFacts` now requires `codex_request_depth_missing`. Use `query_turn_facts`
+  or set the field when a Codex assistant turn has output tokens but no
+  input, cache read or cache write tokens.
+- `ResumePoint` replaces `tail_hash` and `tail_len` with `prefix_digest`.
+  If a snapshot's revision differs from `RESUME_SNAPSHOT_REVISION`, discard it
+  and read the source again.
+  The reader checks all consumed bytes and requires a complete record.
+- Reparse saved sources with parser 70. Compatible live delivery cursors
+  retain their progress, including receipts from parser 69.
+- `PremiumPolicy` adds `exact` for reviewed model IDs. Callers that construct
+  the policy directly must supply this set.
+- Pi discovery checks saved workers under the parent session stem. It
+  requires a matching launch and result before including a worker.
+
+### Fixed
+
+- OpenCode V2 reads separate tool parts and includes them in source
+  fingerprints. It keeps aggregate usage separate from retained requests.
+- Antigravity named results consume only the matching pending call.
+  Conflicting model records leave the model unknown.
+- Scoped reads check the selected store and session identity. Codex title
+  lookups use the store that owns the rollout.
+
 ## [0.16.0] - 2026-12-15
 
 ### Added

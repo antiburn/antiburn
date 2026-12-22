@@ -16,13 +16,32 @@ use std::path::{Path, PathBuf};
 use crate::discovery::file_pages::{FilePages, is_jsonl};
 use crate::discovery::scanner::AgentKind;
 use crate::discovery::{
-    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SurfacePaths, WatchRoot,
-    env_path_when_real_home, home_dir,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SessionSource, SurfacePaths,
+    WatchRoot, env_path_when_real_home, home_dir,
 };
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
+mod children;
+
 pub struct PiExplorer;
+
+/// Reserve transcripts in Pi worker directories for the verified roster.
+/// This check cannot prove a relationship or authorize a file read.
+pub fn is_worker_path(path: &Path) -> bool {
+    children::layout(path).is_some()
+        && path
+            .ancestors()
+            .nth(3)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|stem| {
+                stem == "session"
+                    || stem
+                        .rsplit_once('_')
+                        .is_some_and(|(prefix, id)| !prefix.is_empty() && !id.is_empty())
+            })
+}
 
 #[async_trait]
 impl AgentExplorer for PiExplorer {
@@ -45,7 +64,28 @@ impl AgentExplorer for PiExplorer {
 
     /// Find the newest file with the exact native ID across the Pi stores.
     async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
-        find_session_source(session_pages(), session_id).await
+        find_session_source(configured_roots(), session_id).await
+    }
+
+    fn supports_subagents(&self) -> bool {
+        true
+    }
+
+    async fn list_subagents(&self, parent: &Path) -> Vec<PathBuf> {
+        children::verified(parent, true)
+            .await
+            .into_values()
+            .collect()
+    }
+
+    async fn locate_subagent(&self, parent: &Path, id: &str) -> Option<PathBuf> {
+        children::verified(parent, false).await.remove(id)
+    }
+
+    /// Read the current header on a blocking thread. The ID alone cannot
+    /// prove that the file still belongs to a previously listed parent.
+    fn subagent_id(&self, path: &Path) -> Option<String> {
+        children::header_id(path)
     }
 
     /// Owns the Pi agent sessions tree at `~/.pi/agent/sessions/**`. Single
@@ -88,6 +128,9 @@ impl AgentExplorer for PiExplorer {
     /// Requires a `_` separator: a stem with no underscore is not a valid Pi
     /// session filename and returns `None` rather than guessing.
     fn recover_session_id_from_path(&self, file: &Path) -> Option<String> {
+        if is_worker_path(file) {
+            return None;
+        }
         file.file_stem()
             .and_then(|s| s.to_str())
             .and_then(|stem| stem.rsplit_once('_'))
@@ -97,16 +140,55 @@ impl AgentExplorer for PiExplorer {
     }
 }
 
-async fn find_session_source(pages: FilePages, session_id: &str) -> DirectSessionSource {
+/// Derive the parent from the store layout. A worker can forge `parentSession`
+/// or launch a real descendant without a launch in the top-level session.
+fn top_level_parent(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let stem = path.ancestors().skip(3).step_by(3).find(|stem| {
+        stem.parent()
+            .and_then(Path::parent)
+            .is_some_and(|store| roots.iter().any(|root| root == store))
+    })?;
+    let mut parent = stem.as_os_str().to_owned();
+    parent.push(".jsonl");
+    Some(parent.into())
+}
+
+async fn find_session_source(roots: Vec<PathBuf>, session_id: &str) -> DirectSessionSource {
+    let pages = store_pages(roots.clone());
     let (send, mut receive) = mpsc::channel::<DiscoveryBatch>(1);
     let id = session_id.to_owned();
     let matches = move |path: &Path| {
-        is_jsonl(path) && PiExplorer.recover_session_id_from_path(path).as_deref() == Some(&id)
+        if !is_jsonl(path) {
+            return false;
+        }
+        if children::layout(path).is_some() {
+            return children::header_id(path).as_deref() == Some(&id);
+        }
+        PiExplorer.recover_session_id_from_path(path).as_deref() == Some(&id)
+            && children::matches_parent(path, &id)
     };
     let select = async {
         let mut selected: Option<SessionLog> = None;
+        let mut last_parent = None;
+        let mut verified_path = None;
         while let Some(batch) = receive.recv().await {
             for candidate in batch.candidates {
+                let SessionSource::File(path) = &candidate.source else {
+                    continue;
+                };
+                if children::layout(path).is_some() {
+                    let Some(parent) = top_level_parent(path, &roots) else {
+                        continue;
+                    };
+                    // FilePages walks each tree depth first. Verify it once per lookup.
+                    if last_parent.as_ref() != Some(&parent) {
+                        verified_path = children::verified(&parent, true).await.remove(session_id);
+                        last_parent = Some(parent);
+                    }
+                    if verified_path.as_ref() != Some(path) {
+                        continue;
+                    }
+                }
                 if selected.as_ref().is_none_or(|current| {
                     candidate.updated_at > current.updated_at
                         || (candidate.updated_at == current.updated_at
@@ -134,8 +216,16 @@ pub(crate) fn sample_log_path(home: &Path) -> PathBuf {
 }
 
 fn session_pages() -> FilePages {
-    let roots = home_dir().map_or_else(Vec::new, |home| session_roots(&home));
-    FilePages::new(roots, 1, 1)
+    store_pages(configured_roots())
+}
+
+fn configured_roots() -> Vec<PathBuf> {
+    home_dir().map_or_else(Vec::new, |home| session_roots(&home))
+}
+
+fn store_pages(roots: Vec<PathBuf>) -> FilePages {
+    // Each delegation adds the parent stem, run and worker directories.
+    FilePages::new(roots, 1, 1 + 3 * 8).with_layout(children::accepts)
 }
 
 fn session_roots(home: &Path) -> Vec<PathBuf> {

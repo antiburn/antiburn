@@ -183,7 +183,7 @@ fn stat(path: &Path) -> Option<FileStamp> {
 /// Apply the watcher's path count and byte limits to one poll's changes.
 fn build_burst(changed: Vec<PathBuf>) -> WatchBurst {
     let mut burst = WatchBurst::default();
-    burst.merge(WatchBurst {
+    burst.merge(&WatchBurst {
         events: changed.len(),
         paths: changed,
         overflowed: false,

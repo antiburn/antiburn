@@ -53,7 +53,7 @@ vi.mock("../../../../lib/clipboard", async (importOriginal) => ({
 beforeEach(() => installBurnChecksCommandMocks(commands))
 afterEach(restoreBurnChecksTestWindow)
 
-describe("Burn Check prompt copy", () => {
+describe("Burn check prompt copy", () => {
   const detectors = [
     "sessionsOverDepth",
     "modelOverthinking",

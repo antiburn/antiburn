@@ -184,6 +184,7 @@ pub use vendors::opencode::journal::{
     OpenCodeToolResultPage, opencode_journal_has_new_events, read_opencode_live_tool_result_page,
     read_opencode_tool_result_page,
 };
+pub use vendors::opencode_v2_reader::{OpenCodeV2Observation, observe_opencode_v2};
 pub use vendors::opencode_v2_snapshot::{CaptureBaseline, read_capture_baseline_for_scope};
 pub(crate) use vendors::opencode_v2_tool_category;
 pub use vendors::pi::PiSessionReader;
@@ -293,7 +294,9 @@ pub use vendors::{has_dedicated_reader, reader_for, reader_for_input};
 // Reparse Claude and Pi sessions after native delivery lineage changes.
 // Reparse Codex cycles and request history after inert-record handling changes.
 // Refresh stored OpenCode V2 checks with native response tiers.
-pub const PARSER_REVISION: i64 = 68;
+// Reparse saved Codex and Claude sessions to refresh their evidence.
+// Reparse Codex sessions with inert config_update records and Antigravity tool results.
+pub const PARSER_REVISION: i64 = 70;
 
 // +1 for turn row chart signals: `has_thinking`, `last_tool`, and
 // `subagent_launches` are now ingest-derived row columns
@@ -340,7 +343,8 @@ pub const PARSER_REVISION: i64 = 68;
 // Reassess sessions with the larger thread identity limit.
 // Compare actual requests and include every eligible payment in cache ratios.
 // +1 for durable cache-miss episode evidence and causal finding gates.
-pub const ANALYZER_REVISION: i64 = 25;
+// Recompute tier-specific efficiency and unresolved OpenCode delegation.
+pub const ANALYZER_REVISION: i64 = 26;
 // +1 for seam R2: the worker path now derives `inclusive_model_breakdown`
 // and `model_runs` from published turn rows instead of the accumulator
 // (`query_model_breakdown`, `query_model_runs`), so every session in the
@@ -392,7 +396,8 @@ pub const EVIDENCE_SCHEMA_REVISION: i64 = 22;
 // +1 for nested resources, paired subagent models, and incomplete linkage state.
 // +1 for Codex quota and provider incidents and their bounded-collection cap flags.
 // +1 for source-specific clean-result and applicability gates.
-pub const COVERAGE_SCHEMA_REVISION: i64 = 6;
+// Record Codex spawn results and owned child identities for replay.
+pub const COVERAGE_SCHEMA_REVISION: i64 = 7;
 /// Versions [`resume::StreamSnapshot`]'s own shape. [`resume::StreamSnapshot::is_current`]
 /// rejects a persisted snapshot stamped with an older revision.
 ///
@@ -422,7 +427,11 @@ pub const COVERAGE_SCHEMA_REVISION: i64 = 6;
 // Requester and operation facts change retained adapter state.
 // Public evidence and Codex task intervals add JSON-backed retained state.
 // Request rates, character weights and Codex counter baselines change the snapshot.
-pub const RESUME_SNAPSHOT_REVISION: i64 = 26;
+// Each snapshot now binds the full consumed prefix to a record boundary.
+// Reject snapshots that could omit the unallocated usage flag in binary data.
+// The efficiency reducer keeps separate fast and ultrafast prices and usage.
+// Keyed turns now store deferred pricing in place of the rate array.
+pub const RESUME_SNAPSHOT_REVISION: i64 = 30;
 
 /// Normalize and analyze a batch of live sessions into one averaged summary.
 ///

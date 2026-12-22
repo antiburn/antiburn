@@ -22,11 +22,22 @@ export function sidebarProgress(
           .join(" / "),
       }
     case "activity": {
-      const scanned = progress.sessions.displayCompleted
-      const status = scanned.toLocaleString()
+      const { retained, done, gate } = progress.sessions
+      if (retained === null) return {}
+      const status = retained.toLocaleString()
+      const details = [
+        `${status} ${retained === 1 ? "session" : "sessions"} ${done ? "in the last 30 days" : "accepted so far"}.`,
+      ]
+      if (gate?.excluded)
+        details.push(`Logs in excluded folders: ${gate.excluded.toLocaleString()}.`)
+      if (gate?.childTranscripts)
+        details.push(`Child transcripts: ${gate.childTranscripts.toLocaleString()}.`)
+      details.push(
+        "Sessions can count even outside a Git repository or when the project folder is unreadable.",
+      )
       return {
         status,
-        statusDescription: `${status} ${scanned === 1 ? "session" : "sessions"} scanned`,
+        statusDescription: details.join(" "),
       }
     }
     case "burnChecks":
