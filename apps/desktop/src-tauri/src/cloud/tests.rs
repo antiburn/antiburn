@@ -1367,10 +1367,13 @@ fn cloud_failed_refresh_does_not_reopen_a_cancelled_generation() {
         fixture.sign_in();
         let generation = Arc::new(AtomicU64::new(0));
         let cancelled = generation.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let exchange_started = started.clone();
         let transport = Arc::new(FakeTransport {
             fail_before_send: AtomicBool::new(!sent),
             exchange_failure: Mutex::new(Some(Failure::Offline)),
             on_exchange: Some(Arc::new(move || {
+                exchange_started.store(true, Ordering::Release);
                 if !cancel_after_reply {
                     cancelled.fetch_add(1, Ordering::AcqRel);
                 }
@@ -1378,11 +1381,16 @@ fn cloud_failed_refresh_does_not_reopen_a_cancelled_generation() {
             ..FakeTransport::default()
         });
         fixture.engine.transport = Arc::new(transport.clone());
-        let checks = AtomicU64::new(0);
+        // A slow worker can start after several checks. Cancel only when the
+        // transport has recorded the request.
+        let recorded = || {
+            started.load(Ordering::Acquire)
+                && transport.calls.load(Ordering::Acquire) == u64::from(sent)
+        };
         assert_eq!(
             fixture.engine.refresh(200, || {
-                if cancel_after_reply && checks.fetch_add(1, Ordering::AcqRel) == 2 {
-                    generation.fetch_add(1, Ordering::AcqRel);
+                if cancel_after_reply && recorded() {
+                    generation.store(1, Ordering::Release);
                 }
                 generation.load(Ordering::Acquire) == 0
             }),
