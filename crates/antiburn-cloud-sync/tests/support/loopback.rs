@@ -30,6 +30,9 @@ pub struct Loopback {
 
 #[derive(Default)]
 pub struct State {
+    pub request_delay: Duration,
+    pub confirmation_delay: Duration,
+    pub request_count: usize,
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub reservation_digests: Vec<String>,
     pub lookup_version: Option<u64>,
@@ -344,6 +347,18 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
     let Some(request) = request(&mut stream, &shared).await else {
         return;
     };
+    let delay = {
+        let mut state = shared.lock().unwrap();
+        state.request_count += 1;
+        let confirmation = request.method == "GET"
+            && request.target.starts_with("/v1/captures/")
+            && request.target.contains('?');
+        if confirmation {
+            state.request_delay + state.confirmation_delay
+        } else {
+            state.request_delay
+        }
+    };
     if request.method == "PUT" {
         let (path, query) = request.target.split_once('?').unwrap();
         let mut fields = path.strip_prefix("/parts/").unwrap().split('/');
@@ -370,6 +385,9 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             state.peak_puts = state.peak_puts.max(state.in_flight);
             state.stalled.remove(id)
         };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
@@ -387,6 +405,9 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         };
         write_response(&mut stream, status, &(), None, hints).await;
     } else {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         if request.method == "POST" && request.target == "/v1/captures" {
             let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
             let id = reservation.identity.capture_id;

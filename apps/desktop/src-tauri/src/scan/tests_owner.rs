@@ -10,6 +10,8 @@ mod historical_source_recovery;
 mod live_admission;
 #[path = "tests/local_history_integration_tests.rs"]
 mod local_history;
+#[path = "tests/scan_benchmark_integration_tests.rs"]
+mod scan_benchmark;
 #[path = "tests/source_refresh_integration_tests.rs"]
 mod source_refresh;
 
