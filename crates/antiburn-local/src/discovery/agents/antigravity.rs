@@ -972,11 +972,14 @@ fn augment_brain_metadata_with_history(
     };
 
     let (cwd, title) = match origin {
-        BrainOrigin::Cli => cli_cwd_and_title_from_history(
-            uuid_dir.file_name().and_then(|name| name.to_str()),
-            preview,
-            history,
-        ),
+        BrainOrigin::Cli => {
+            let (cwd, title) = cli_cwd_and_title_from_history(
+                uuid_dir.file_name().and_then(|name| name.to_str()),
+                preview,
+                history,
+            );
+            (cwd, title.or_else(|| cli_request_title(preview)))
+        }
         BrainOrigin::Ide | BrainOrigin::Legacy => brain_cwd_and_title_from_prose(preview),
     };
     if metadata.cwd.is_none() {
@@ -1012,6 +1015,16 @@ fn cli_cwd_and_title_from_history(
     }
 }
 
+/// Use only the first explicit request when CLI history has no match.
+/// The text after the closing tag can contain settings and workspace data.
+fn cli_request_title(preview: &str) -> Option<String> {
+    let step = preview
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|step| step["type"] == "USER_INPUT" && step["source"] == "USER_EXPLICIT")?;
+    wrapped_request(step.get("content")?.as_str()?).map(str::to_owned)
+}
+
 /// IDE / legacy: extract cwd from prose `Active Document:` or
 /// `[label](file:///path)` patterns, and title from the first USER_INPUT
 /// step's `<USER_REQUEST>` block.
@@ -1030,10 +1043,12 @@ fn brain_cwd_and_title_from_prose(raw: &str) -> (Option<String>, Option<String>)
             cwd = Some(uri_to_directory(&uri));
         }
         if title.is_none() && value.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT") {
-            let prose = strip_user_input_wrappers(raw_content);
-            if !prose.is_empty() {
-                title = Some(prose);
-            }
+            let content = raw_content.trim();
+            title = if contains_request_markup(content) {
+                wrapped_request(content).map(str::to_owned)
+            } else {
+                (!content.is_empty()).then(|| content.to_owned())
+            };
         }
         if cwd.is_some() && title.is_some() {
             break;
@@ -1113,35 +1128,20 @@ fn sniff_base_uri_from_step(content: &str) -> Option<String> {
     None
 }
 
-/// Strip the `<USER_REQUEST>...</USER_REQUEST>` wrapper (and adjacent
-/// `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` blocks) from a
-/// USER_INPUT step's content so the scanner's title extractor sees clean
-/// user prose.
-fn strip_user_input_wrappers(content: &str) -> String {
-    let mut out = String::new();
-    let mut search_start = 0usize;
-    while let Some(open_rel) = content[search_start..].find("<USER_REQUEST>") {
-        let open = search_start + open_rel + "<USER_REQUEST>".len();
-        let Some(close_rel) = content[open..].find("</USER_REQUEST>") else {
-            break;
-        };
-        let close = open + close_rel;
-        let segment = content[open..close].trim();
-        if !segment.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(segment);
-        }
-        search_start = close + "</USER_REQUEST>".len();
-    }
-    if out.is_empty() {
-        // No wrapper found — return the original prose (trimmed) so we don't
-        // accidentally swallow the user's text on a non-standard layout.
-        content.trim().to_string()
-    } else {
-        out
-    }
+fn wrapped_request(content: &str) -> Option<&str> {
+    let (request, _) = content
+        .trim_start()
+        .strip_prefix("<USER_REQUEST>")?
+        .split_once("</USER_REQUEST>")?;
+    let request = request.trim();
+    (!request.is_empty() && !contains_request_markup(request)).then_some(request)
+}
+
+fn contains_request_markup(content: &str) -> bool {
+    content.contains("<USER_REQUEST>")
+        || content.contains("</USER_REQUEST>")
+        || content.contains("<ADDITIONAL_METADATA>")
+        || content.contains("<USER_SETTINGS_CHANGE>")
 }
 
 #[cfg(test)]

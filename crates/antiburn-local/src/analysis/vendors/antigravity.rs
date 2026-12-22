@@ -304,9 +304,6 @@ impl AntigravitySessionReader {
                         sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
                         continue;
                     };
-                    if has_truncated_fields(&value) {
-                        sink.record(NormalizedRecord::Unusable(PartialReason::Oversized));
-                    }
                     state.observe(&value, suppress_usage, sink);
                 }
             }
@@ -636,6 +633,21 @@ impl AntigravityStreamState {
     }
 
     fn observe(&mut self, value: &Value, suppress_usage: bool, sink: &mut dyn RecordSink) {
+        let clipped = value
+            .get("truncated_fields")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let content_clipped = clipped.iter().any(|field| field == "content");
+        // SQLite supplies all usage. A clipped companion message affects only
+        // its private text when the provider names no other clipped fields.
+        let content_only = suppress_usage
+            && content_clipped
+            && clipped.len() == 1
+            && value.get("content").is_some_and(Value::is_string);
+        if !clipped.is_empty() && !content_only {
+            sink.record(NormalizedRecord::Unusable(PartialReason::Oversized));
+        }
         if is_meta_line(value) {
             self.observe_model(value);
             return;
@@ -647,7 +659,7 @@ impl AntigravityStreamState {
                 .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if has_truncated_fields(value) {
+            if !clipped.is_empty() {
                 self.model = None;
             } else if content.contains("<USER_SETTINGS_CHANGE>") {
                 self.model = model_from_user_settings(value, content);
@@ -676,8 +688,10 @@ impl AntigravityStreamState {
         if event.model.is_some() {
             self.observed_model = event.model.clone();
         }
-        self.attribution_incomplete |=
-            event.ts_ms.is_none() || (event.role == Role::Assistant && event.model.is_none());
+        // A companion response supplies text only. The database invocation
+        // must supply its own timestamp and model.
+        self.attribution_incomplete |= !skip_event
+            && (event.ts_ms.is_none() || (event.role == Role::Assistant && event.model.is_none()));
         if self.started_at_ms.is_none() {
             self.started_at_ms = event.ts_ms;
         }
@@ -687,11 +701,7 @@ impl AntigravityStreamState {
                 || content
                     .iter()
                     .any(|part| part.authority != ContentAuthority::User));
-        if value
-            .get("truncated_fields")
-            .and_then(Value::as_array)
-            .is_some_and(|fields| fields.iter().any(|field| field.as_str() == Some("content")))
-        {
+        if content_clipped {
             for part in &mut content {
                 if part.kind != ContentKind::ToolInput && part.kind != ContentKind::Thinking {
                     part.truncated = true;
@@ -779,13 +789,6 @@ fn model_from_user_settings(value: &Value, content: &str) -> Option<String> {
         && !model.contains(" to ")
         && model.len() <= MAX_MODEL_BYTES)
         .then(|| model.to_owned())
-}
-
-fn has_truncated_fields(value: &Value) -> bool {
-    value
-        .get("truncated_fields")
-        .and_then(Value::as_array)
-        .is_some_and(|fields| !fields.is_empty())
 }
 
 fn open_database(path: &Path) -> anyhow::Result<Connection> {

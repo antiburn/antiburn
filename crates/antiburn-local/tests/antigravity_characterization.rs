@@ -321,18 +321,35 @@ fn insert_generation(connection: &Connection, idx: i64, usage: &[u8], model: &st
 }
 
 #[test]
-fn quiet_sqlite_history_cannot_prove_a_pass_with_or_without_a_companion() {
+fn joined_sqlite_usage_supplies_context_and_model_with_or_without_a_companion() {
     for companion in [false, true] {
-        let (_dir, source) = database(companion, true, false, false);
+        let (directory, source) = database(companion, true, false, false);
         let RawSource::Sqlite(path) = &source.source else {
             unreachable!()
         };
         let usage = [0x10, 10, 0x18, 2, 0x3a, 1, b'a'];
-        insert_generation(&Connection::open(path).unwrap(), 0, &usage, "new-model");
+        insert_generation(
+            &Connection::open(path).unwrap(),
+            0,
+            &usage,
+            "gemini-3.6-flash",
+        );
+        if companion {
+            std::fs::write(
+                directory.path().join("brain/synthetic/.system_generated/logs/transcript.jsonl"),
+                "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":1000,\"content\":\"<USER_REQUEST>Read the files.</USER_REQUEST>\"}\n",
+            ).unwrap();
+        }
         let first = evidence(&source);
         assert!(first.capabilities.token_classes && first.capabilities.cache_write_tokens);
         assert_eq!(report(first.clone()), report(evidence(&source)));
-        assert_verdicts(first, false, false);
+        assert!(matches!(first.coverage, EvidenceCoverage::Complete));
+        assert!(
+            matches!(first.context, EvidenceValue::Complete(context) if context.max_request_context_tokens == 10)
+        );
+        assert!(
+            matches!(first.models, EvidenceValue::Complete(models) if models.by_model.contains_key("gemini-3.6-flash"))
+        );
     }
 }
 
@@ -429,6 +446,43 @@ fn companion_parse_gaps_do_not_hide_database_findings() {
         assert_eq!(report.finding, 1);
         assert_eq!(report.clean, 0);
     }
+}
+
+#[test]
+fn clipped_companion_text_keeps_database_usage_and_marks_content_partial() {
+    let (directory, input) = database(true, false, false, false);
+    let path = directory
+        .path()
+        .join("brain/synthetic/.system_generated/logs/transcript.jsonl");
+    let clipped = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":1000,\"content\":\"PRIVATE\",\"truncated_fields\":[\"content\"]}\n";
+    let transcript = clipped.repeat(7);
+    std::fs::write(&path, &transcript).unwrap();
+    let parts = content_parts(&input);
+    assert_eq!(parts.len(), 7);
+    assert!(parts.iter().all(|part| part.truncated));
+    let result = evidence(&input);
+    assert_eq!(result.diagnostics.records_unusable, 0);
+    assert!(matches!(result.coverage, EvidenceCoverage::Complete));
+    assert!(matches!(result.context, EvidenceValue::Complete(_)));
+    assert!(matches!(result.models, EvidenceValue::Complete(_)));
+    assert_eq!(old_model_report(result).finding, 1);
+
+    std::fs::write(
+        &path,
+        clipped.replace("[\"content\"]", "[\"content\",\"tool_calls\"]"),
+    )
+    .unwrap();
+    let result = evidence(&input);
+    assert_eq!(result.diagnostics.records_unusable, 1);
+    assert_eq!(
+        result.coverage,
+        EvidenceCoverage::Partial(CoverageReason::Oversized)
+    );
+
+    std::fs::write(path, format!("{transcript}{{\"type\":\"FUTURE\"}}\n")).unwrap();
+    let result = evidence(&input);
+    assert_eq!(result.diagnostics.records_unusable, 1);
+    assert_verdicts(result, false, true);
 }
 
 #[test]
