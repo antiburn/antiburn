@@ -38,7 +38,7 @@ impl Store {
     /// Read one result per requested key, including duplicates and missing rows.
     /// Each query must return one row per position. Restore order here so SQLite
     /// does not copy large evidence strings into a temporary sort table.
-    fn session_page<T>(
+    pub(super) fn session_page<T>(
         &self,
         keys: &[SessionKey],
         select: &str,

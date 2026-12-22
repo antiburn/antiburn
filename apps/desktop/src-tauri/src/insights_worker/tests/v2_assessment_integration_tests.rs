@@ -95,22 +95,106 @@ impl Family {
 }
 
 fn displayed(store: &Store, key: &SessionKey) -> SessionHygienePayload {
-    let (row, generation) = store
-        .hygiene_page(std::slice::from_ref(key))
-        .unwrap()
-        .pop()
-        .unwrap();
-    let mut payload = crate::commands::session_hygiene_payload(row.clone(), generation);
+    let keys = std::slice::from_ref(key);
+    let rows = store.hygiene_page(keys).unwrap();
+    let mut payload = crate::commands::session_hygiene_payload(rows[0].0.clone(), rows[0].1);
     store
         .hygiene_progress(
-            key,
-            row.as_ref(),
-            generation,
+            keys,
+            &rows,
             store.check_preferences_revision().unwrap(),
-            &mut payload,
+            std::slice::from_mut(&mut payload),
         )
         .unwrap();
     payload
+}
+
+#[test]
+fn opencode_progress_prepares_one_state_query_per_page_shape() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let family = Family::new();
+    let store = store();
+    let parent = family.admit(&store, "ses_parent", 1);
+    let preferences = store.check_preferences_revision().unwrap();
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    store
+        .lock()
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "current_session",
+                    column_name: "incarnation"
+                }
+            ) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+    for size in [50, 500] {
+        let mut keys: Vec<_> = (0..size)
+            .map(|i| SessionKey::new("native", "opencode", format!("missing-{i}")))
+            .collect();
+        keys[size - 1] = parent.clone();
+        let rows = store.hygiene_page(&keys).unwrap();
+        let mut payloads = vec![crate::commands::session_hygiene_payload(None, None); size];
+        reads.store(0, Ordering::Relaxed);
+        store
+            .hygiene_progress(&keys, &rows, preferences, &mut payloads)
+            .unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(
+            payloads[..size - 1]
+                .iter()
+                .all(|payload| payload.evidence_state == "failed")
+        );
+        assert_eq!(payloads[size - 1].wait_reason, Some("fingerprint"));
+    }
+}
+
+#[test]
+fn progress_rechecks_changed_and_deleted_sessions_in_request_order() {
+    let family = Family::new();
+    let store = store();
+    let parent = family.admit(&store, "ses_parent", 1);
+    let quiet = family.admit(&store, "ses_quiet", 1);
+    let keys = [
+        parent.clone(),
+        SessionKey::new("wsl:other", "opencode", "ses_parent"),
+        quiet.clone(),
+        SessionKey::new("native", "codex", "ses_parent"),
+        parent,
+    ];
+    let rows = store.hygiene_page(&keys).unwrap();
+    let mut payloads = vec![crate::commands::session_hygiene_payload(None, None); keys.len()];
+    for payload in &mut payloads {
+        payload.wait_for("retry");
+    }
+    store.delete_session(&quiet).unwrap();
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET source_generation = source_generation + 1
+          WHERE session_id = 'ses_parent'",
+            [],
+        )
+        .unwrap();
+    store
+        .hygiene_progress(
+            &keys,
+            &rows,
+            store.check_preferences_revision().unwrap(),
+            &mut payloads,
+        )
+        .unwrap();
+    assert_eq!(payloads[0].wait_reason, Some("snapshot"));
+    assert_eq!(payloads[1].wait_reason, Some("retry"));
+    assert_eq!(payloads[2].evidence_state, "failed");
+    assert_eq!(payloads[3].wait_reason, Some("retry"));
+    assert_eq!(payloads[4].wait_reason, Some("snapshot"));
 }
 
 async fn run(store: &Store, now: i64, before_publish: impl FnOnce() + Send + 'static) -> bool {

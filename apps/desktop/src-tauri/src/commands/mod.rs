@@ -2060,20 +2060,13 @@ pub async fn get_session_hygiene(
         let (enabled_checks, check_preferences_revision) =
             store.check_preferences_snapshot().map_err(fail)?;
         let enabled_selection = DetectorSelection::from_enabled(enabled_checks.iter().copied());
-        let mut payloads = Vec::with_capacity(keys.len());
-        for (key, (row, generation)) in keys.iter().zip(rows) {
-            let mut payload = hygiene_for_row(row.as_ref(), generation, &enabled_selection);
-            store
-                .hygiene_progress(
-                    key,
-                    row.as_ref(),
-                    generation,
-                    check_preferences_revision,
-                    &mut payload,
-                )
-                .map_err(fail)?;
-            payloads.push(payload);
-        }
+        let mut payloads: Vec<_> = rows
+            .iter()
+            .map(|(row, generation)| hygiene_for_row(row.as_ref(), *generation, &enabled_selection))
+            .collect();
+        store
+            .hygiene_progress(&keys, &rows, check_preferences_revision, &mut payloads)
+            .map_err(fail)?;
         if store.hygiene_epoch() != epoch {
             for payload in &mut payloads {
                 payload.unavailable();

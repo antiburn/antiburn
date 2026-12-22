@@ -131,35 +131,42 @@ struct State {
 }
 
 impl State {
+    const COLUMNS: &str = "s.incarnation, s.source_label, s.cwd, s.admission_revision,
+                    s.fingerprint_source_path, s.source_format IS '\"open_code_v2_sqlite\"',
+                    s.strict_fingerprint_pending, s.fingerprint_next_attempt_at_epoch,
+                    s.source_generation, s.source_fingerprint, e.claim_fence, e.status";
+
     fn read(connection: &Connection, key: &SessionKey) -> Result<Option<Self>> {
         Ok(connection
             .query_row(
-                "SELECT s.incarnation, s.source_label, s.cwd, s.admission_revision,
-                    s.fingerprint_source_path, s.source_format IS '\"open_code_v2_sqlite\"',
-                    s.strict_fingerprint_pending, s.fingerprint_next_attempt_at_epoch,
-                    s.source_generation, s.source_fingerprint, e.claim_fence, e.status
+                &format!(
+                    "SELECT {}
                FROM current_session s LEFT JOIN session_evidence e
                  USING (environment_key, agent, session_id)
               WHERE s.environment_key = ?1 AND s.agent = ?2 AND s.session_id = ?3",
+                    Self::COLUMNS
+                ),
                 params![key.environment_key, key.agent, key.session_id],
-                |row| {
-                    Ok(Self {
-                        incarnation: row.get(0)?,
-                        label: row.get(1)?,
-                        cwd: row.get(2)?,
-                        cursor: row.get(3)?,
-                        path: row.get(4)?,
-                        v2: row.get(5)?,
-                        pending: row.get(6)?,
-                        retry: row.get(7)?,
-                        generation: row.get(8)?,
-                        fingerprint: row.get(9)?,
-                        fence: row.get(10)?,
-                        status: row.get(11)?,
-                    })
-                },
+                Self::decode,
             )
             .optional()?)
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            incarnation: row.get(0)?,
+            label: row.get(1)?,
+            cwd: row.get(2)?,
+            cursor: row.get(3)?,
+            path: row.get(4)?,
+            v2: row.get(5)?,
+            pending: row.get(6)?,
+            retry: row.get(7)?,
+            generation: row.get(8)?,
+            fingerprint: row.get(9)?,
+            fence: row.get(10)?,
+            status: row.get(11)?,
+        })
     }
 
     fn scope(&self, key: &SessionKey, preferences: u64, access: u64, epoch: u64) -> Option<Scope> {
@@ -406,20 +413,68 @@ impl Store {
         Ok(exact)
     }
 
-    /// Only the private session view reads dated assessments. The report
-    /// and remediation paths continue to require published evidence.
+    /// Recheck the selected sources after badge calculation. The keys, evidence
+    /// and payloads must have the same order, including duplicate requests.
     pub(crate) fn hygiene_progress(
         &self,
+        keys: &[SessionKey],
+        rows: &[(Option<EvidenceRow>, Option<i64>)],
+        preferences: u64,
+        payloads: &mut [SessionHygienePayload],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            keys.len() == rows.len() && keys.len() == payloads.len(),
+            "inconsistent hygiene page"
+        );
+        let positions: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| {
+                (key.agent == "opencode" && key.environment_key == "native").then_some(i)
+            })
+            .collect();
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let requested: Vec<_> = positions.iter().map(|&i| keys[i].clone()).collect();
+        let states = self.session_page(
+            &requested,
+            &format!(
+                "SELECT {}, requested.position FROM requested
+                LEFT JOIN current_session s USING (environment_key, agent, session_id)
+                LEFT JOIN session_evidence e USING (environment_key, agent, session_id)",
+                State::COLUMNS
+            ),
+            |row| match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Null => Ok(None),
+                _ => State::decode(row).map(Some),
+            },
+        )?;
+        for (i, state) in positions.into_iter().zip(states) {
+            let (row, generation) = &rows[i];
+            self.apply_hygiene_progress(
+                &keys[i],
+                state,
+                row.as_ref(),
+                *generation,
+                preferences,
+                &mut payloads[i],
+            );
+        }
+        Ok(())
+    }
+
+    /// Only the private session view reads dated assessments. The report
+    /// and remediation paths continue to require published evidence.
+    fn apply_hygiene_progress(
+        &self,
         key: &SessionKey,
+        state: Option<State>,
         row: Option<&EvidenceRow>,
         generation: Option<i64>,
         preferences: u64,
         payload: &mut SessionHygienePayload,
-    ) -> Result<()> {
-        if key.agent != "opencode" || key.environment_key != "native" {
-            return Ok(());
-        }
-        let state = State::read(&self.lock(), key)?;
+    ) {
         let binding_missing = state.as_ref().is_some_and(|state| {
             state.v2
                 && state.cursor.as_deref().is_some_and(|cursor| {
@@ -431,19 +486,19 @@ impl Store {
         let Some(state) = state else {
             cache.rows.remove(key);
             payload.unavailable();
-            return Ok(());
+            return;
         };
         if generation != Some(state.generation)
             || state.fence != row.map(|row| row.claim_fence)
             || state.status.as_deref() != row.map(|row| row.status.as_str())
         {
             payload.wait_for("snapshot");
-            return Ok(());
+            return;
         }
         if binding_missing || state.pending && state.retry == Some(i64::MAX) {
             cache.rows.remove(key);
             payload.unavailable();
-            return Ok(());
+            return;
         }
         if state.pending
             && !matches!(state.status.as_deref(), Some("processing" | "failed"))
@@ -456,19 +511,19 @@ impl Store {
         }
         if !state.v2 {
             cache.rows.remove(key);
-            return Ok(());
+            return;
         }
         if state.cursor.is_some() && state.path.is_none() {
             cache.rows.remove(key);
             payload.unavailable();
-            return Ok(());
+            return;
         }
         if payload.evidence_state == "failed" {
             cache.rows.remove(key);
-            return Ok(());
+            return;
         }
         if matches!(payload.evidence_state, "ready" | "unsupported") {
-            return Ok(());
+            return;
         }
         let scope = state.scope(
             key,
@@ -480,7 +535,7 @@ impl Store {
             payload.wait_for(payload.wait_reason.unwrap_or("snapshot"));
         }
         let Some(summary) = cache.rows.get(key) else {
-            return Ok(());
+            return;
         };
         if Some(&summary.scope) != scope.as_ref()
             || row.is_none_or(|row| {
@@ -489,12 +544,11 @@ impl Store {
             })
         {
             cache.rows.remove(key);
-            return Ok(());
+            return;
         }
         let mut dated = summary.payload.clone();
         dated.retry_at_epoch = payload.retry_at_epoch;
         dated.wait_reason = payload.wait_reason;
         *payload = dated;
-        Ok(())
     }
 }
