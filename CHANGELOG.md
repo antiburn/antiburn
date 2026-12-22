@@ -42,10 +42,11 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
   session scan.
 - If an upload gets stuck, **Sync now** can retry checking its status or
   canceling it. Your sync settings stay the same.
-- A sleeping computer, a dropped connection or a temporary server error
-  during a sign-in refresh no longer makes you sign in again right away.
-  Desktop shows that it is reconnecting and retries. If you downgrade
-  before it reconnects, the older version cannot read your sign-in.
+- If you sign in to Antiburn Cloud, you should be asked to sign in again
+  less often. When your computer sleeps or your internet drops, Desktop
+  now reconnects on its own. If you switch to an older version while it
+  is still reconnecting, you can't sign in there. Return to this version
+  and let it reconnect first.
 
 ### Removed
 
