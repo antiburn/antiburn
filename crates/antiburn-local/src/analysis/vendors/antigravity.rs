@@ -2920,18 +2920,11 @@ fn step_to_event(
                 .is_none_or(|calls| calls.len() != ev.tools.len())
         });
     if role == Role::Tool && ev.tools.is_empty() {
-        let names = INLINE_NAMES.map(|key| {
-            obj.get(key).and_then(|value| {
-                InlineNameSeed(key)
-                    .deserialize(value)
-                    .unwrap_or_else(|_| Some(String::new()))
-            })
-        });
-        let (name, invalid_alias) = select_inline_name(names.iter().filter_map(Option::as_deref));
+        let (name, invalid_alias) = inline_tool_name(obj);
         malformed |= invalid_alias;
         if let Some(name) = name {
             let input = obj.get("args").or_else(|| obj.get("input"));
-            ev.tools.push(tool_call_from_input(name, input));
+            ev.tools.push(tool_call_from_input(&name, input));
         }
     }
     let ids = obj
@@ -3070,8 +3063,8 @@ fn step_content_parts(step: &Value, role: Role) -> Vec<ContentPart> {
         .get("tool_calls")
         .and_then(Value::as_array)
         .and_then(|calls| calls.iter().find_map(call_name))
-        .or_else(|| inline_tool_name(object).0)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| inline_tool_name(object).0);
     let call_id = object
         .get("tool_call_id")
         .or_else(|| object.get("toolCallId"))
@@ -3187,6 +3180,18 @@ const INLINE_NAMES: [&str; 6] = [
     "tool",
     "action",
 ];
+
+fn inline_tool_name(obj: &serde_json::Map<String, Value>) -> (Option<String>, bool) {
+    let names = INLINE_NAMES.map(|key| {
+        obj.get(key).and_then(|value| {
+            InlineNameSeed(key)
+                .deserialize(value)
+                .unwrap_or_else(|_| Some(String::new()))
+        })
+    });
+    let (name, invalid) = select_inline_name(names.iter().filter_map(Option::as_deref));
+    (name.map(str::to_owned), invalid)
+}
 
 /// Brain passes a borrowed JSON value. Cascade streams the same field.
 struct InlineNameSeed<'a>(&'a str);
