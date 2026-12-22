@@ -189,7 +189,7 @@ Device authentication requests use the configured API origin:
 | Request | Proof |
 | --- | --- |
 | `GET /devices/authorize/account` | `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, and the display label `device_name`. For an access update, also send the requested `scope` and current `account_id`. |
-| `POST /v1/devices/token` | JSON `{grant_type:"authorization_code",code,code_verifier}` or `{grant_type:"refresh_token",refresh_token}` |
+| `POST /v1/devices/token` | JSON `{grant_type:"authorization_code",code,code_verifier}` or `{grant_type:"refresh_token",refresh_token,next_refresh_token}` |
 | `GET /v1/devices/grants/current` | Access bearer |
 | `GET /v1/captures/destinations` | Access bearer |
 | `POST /v1/devices/grants/current/revoke` | JSON `{refresh_token}` |
@@ -370,23 +370,38 @@ the step that stops sign-in before the browser opens.
 
 Before it sends a refresh, Desktop writes auth state. If that write fails,
 Desktop sends nothing and keeps the saved proof for a later attempt.
-Desktop keeps the active generation and the saved proof while it sends a
-refresh. A lost reply, a timeout, or an HTTP error such as `429` or `503` does
-not show whether the service used the proof. Desktop stops service reads and
-uploads, then sends the same proof again after a delay. It also does this after
-a restart. The service decides the result. If the proof is unused, the service
-returns a successor. If the proof is spent, the service rejects it and Desktop
-requires sign-in. A malformed success reply also requires sign-in. The public
-API does not provide a way to recover the successor from a lost reply. If
-Desktop cannot read the credential before dispatch, the credential remains
-unused. Desktop never sends a browser approval code a second time.
 
-When Desktop gets a matching rotation reply, it saves the new refresh proof
-in the OS credential store. If Desktop stops before that write completes, only
-the previous proof remains. That proof is spent, so the service rejects it and
-Desktop requires sign-in. A temporary failure during account or workspace
-verification keeps the saved proof. It does not permit service reads or uploads
-with the new access token. Desktop retries verification in the background with
+Desktop chooses the next refresh proof. It generates 32 random bytes, encodes
+them as unpadded base64url, and saves the result beside the current proof in
+the OS credential store. It then sends both as `refresh_token` and
+`next_refresh_token`. If Desktop cannot read the credential or save the next
+proof, it sends nothing and tries again after a delay.
+
+A lost reply, a timeout, or an HTTP error such as `429` or `503` does not show
+whether the service used the proof. Desktop stops service reads and uploads,
+then sends the identical pair again after a delay. It also does this after a
+restart. If the service did not process the first request, it rotates the proof.
+If it did, it returns a new access token for the same successor. There is no
+local time limit, because a computer can sleep for hours. Desktop never sends a
+saved proof with a different successor. Any other token request with a spent
+proof revokes the grant. Sign-out can still use a spent proof to revoke its own
+grant. A rejected pair, a malformed success reply, or a reply with a different
+successor requires sign-in. Desktop never sends a browser approval code a
+second time.
+
+An app version without this behavior cannot read a credential while a next
+proof is pending. That version also cannot start a new sign-in. To recover,
+open a version with this behavior and let it complete the refresh. The saved
+format is then unchanged, and the older version can read it. When Desktop
+closes a connection, such as after a rejected refresh or sign-out, it also tries
+to remove the next proof.
+
+When Desktop gets a matching rotation reply, one write replaces the previous
+proof with the new proof in the OS credential store. If that write fails or
+Desktop stops first, the saved pair remains and Desktop sends it again. A
+temporary failure during account or workspace verification keeps the saved
+proof. It does not permit service reads or uploads with the new access token.
+Desktop retries verification in the background with
 increasing delays of up to five minutes. A valid `Retry-After` can extend the
 delay. Desktop saves the retry schedule for the current grant. **Check again** can shorten a local delay
 once, but cannot override a server deadline. If Desktop restarts

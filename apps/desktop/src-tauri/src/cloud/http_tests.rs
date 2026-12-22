@@ -176,6 +176,7 @@ fn retry_after_does_not_turn_a_dispatched_exchange_into_a_pre_send_failure() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
             )
             .err();
@@ -452,7 +453,8 @@ fn cloud_http_refresh_sends_only_first_party_json_proof() {
         HttpTransport.exchange(
             &config,
             &TokenRequest::RefreshToken {
-                refresh_token: "synthetic-refresh"
+                refresh_token: "synthetic-refresh",
+                next_refresh_token: "synthetic-next",
             },
         ),
         Err(Failure::Rejected)
@@ -467,6 +469,7 @@ fn cloud_http_refresh_sends_only_first_party_json_proof() {
         serde_json::json!({
             "grant_type": "refresh_token",
             "refresh_token": "synthetic-refresh",
+            "next_refresh_token": "synthetic-next"
         })
     );
 }
@@ -483,7 +486,8 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
         HttpTransport.exchange(
             &config,
             &TokenRequest::RefreshToken {
-                refresh_token: "synthetic-refresh"
+                refresh_token: "synthetic-refresh",
+                next_refresh_token: "synthetic-next",
             },
         ),
         Err(Failure::OfflineBeforeSend)
@@ -494,7 +498,8 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
         HttpTransport.exchange(
             &config,
             &TokenRequest::RefreshToken {
-                refresh_token: "synthetic-refresh"
+                refresh_token: "synthetic-refresh",
+                next_refresh_token: "synthetic-next",
             },
         ),
         Err(Failure::Offline)
@@ -505,7 +510,8 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
         serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
         serde_json::json!({
             "grant_type": "refresh_token",
-            "refresh_token": "synthetic-refresh"
+            "refresh_token": "synthetic-refresh",
+            "next_refresh_token": "synthetic-next"
         })
     );
 }
@@ -760,7 +766,8 @@ fn cloud_http_rejects_unusable_proof_and_old_or_malformed_session_shapes() {
             HttpTransport.exchange(
                 &config,
                 &TokenRequest::RefreshToken {
-                    refresh_token: "synthetic"
+                    refresh_token: "synthetic",
+                    next_refresh_token: "synthetic-next",
                 }
             ),
             Err(Failure::InvalidResponse)
@@ -835,6 +842,7 @@ fn refresh_diagnostics_classify_http_and_body_failures_without_sensitive_data() 
             &config,
             &TokenRequest::RefreshToken {
                 refresh_token: "synthetic-private-refresh",
+                next_refresh_token: "synthetic-next",
             },
             &mut diagnostic,
         );
@@ -868,6 +876,7 @@ fn refresh_diagnostics_keep_connect_failures_safe_to_retry() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )
@@ -889,6 +898,7 @@ fn refresh_diagnostics_keep_lost_responses_uncertain() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )
@@ -935,6 +945,7 @@ fn refresh_diagnostics_distinguish_response_reads_from_dispatch() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )
@@ -958,6 +969,7 @@ fn refresh_diagnostics_classify_client_setup_without_sending_proof() {
                 &config,
                 &TokenRequest::RefreshToken {
                     refresh_token: "synthetic-private-refresh",
+                    next_refresh_token: "synthetic-next",
                 },
                 &mut diagnostic
             )

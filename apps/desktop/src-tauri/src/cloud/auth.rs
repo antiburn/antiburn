@@ -243,11 +243,12 @@ pub enum Failure {
 }
 
 impl Failure {
-    /// Report whether a refresh can send the same proof again after a delay.
+    /// Report whether a refresh can send the same request again after a delay.
     ///
-    /// These failures do not show whether the service consumed the proof. The
-    /// service rejects a spent proof, so another exchange cannot restore a closed
-    /// grant. An authorization code exchange must not use this rule.
+    /// These failures do not show whether the service processed the request. The
+    /// service accepts a repeat only with the same saved proof and successor. Any
+    /// other token request with a spent proof revokes the grant. An authorization
+    /// code exchange must not use this rule.
     pub(super) fn permits_refresh_retry(self) -> bool {
         matches!(
             self,
@@ -680,6 +681,13 @@ pub struct Credential {
     pub issuer: String,
     pub resource: String,
     pub refresh_token: String,
+    /// The successor that Desktop chose for a refresh of `refresh_token`. Save it
+    /// before the request, and send the same pair until the service gives a result.
+    /// `None` means that no refresh is in progress, or that the grant is closed and
+    /// Desktop does not send this proof again. Older app versions cannot read a
+    /// record that contains this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_refresh_token: Option<String>,
     pub session: Session,
     /// Keep the previous credential intact until the new epoch is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,6 +733,9 @@ impl Credential {
             std::mem::swap(&mut self.epoch, &mut other.epoch);
             std::mem::swap(&mut self.refresh_token, &mut other.refresh_token);
             std::mem::swap(&mut self.session, &mut other.session);
+            // The successor belongs to the other grant. That grant is now only for
+            // logout, which accepts its spent or unspent proof.
+            self.next_refresh_token = None;
         }
     }
 }
@@ -822,6 +833,10 @@ impl Vault for KeyringVault {
         if credential.version != 1
             || !bounded(&credential.refresh_token, 16_384)
             || credential
+                .next_refresh_token
+                .as_ref()
+                .is_some_and(|next| !bounded(next, 16_384) || *next == credential.refresh_token)
+            || credential
                 .replacement
                 .as_ref()
                 .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
@@ -861,8 +876,11 @@ pub enum TokenRequest<'a> {
         code: &'a str,
         code_verifier: &'a str,
     },
+    /// The service makes `next_refresh_token` the successor. It accepts the
+    /// identical pair again, so a lost reply does not lose the grant.
     RefreshToken {
         refresh_token: &'a str,
+        next_refresh_token: &'a str,
     },
 }
 

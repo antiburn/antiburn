@@ -39,11 +39,13 @@ async fn broker_distinguishes_a_rejected_grant_from_a_recoverable_mint_401() {
             issuer: origin.clone(),
             resource: origin.clone(),
             refresh_token: "synthetic-refresh".into(),
+            next_refresh_token: None,
             session: access.session.clone(),
             replacement: None,
             logout_only: false,
         };
         engine.vault.write(Some(&saved)).unwrap();
+        let engine = engine.with_refresh_tokens(|| Ok("synthetic-fresh-refresh".into()));
 
         let http = std::thread::spawn(move || {
             let rejection = "private-synthetic-body".to_owned();
@@ -75,7 +77,11 @@ async fn broker_distinguishes_a_rejected_grant_from_a_recoverable_mint_401() {
             assert_eq!(refresh.header("authorization"), None);
             assert_eq!(
                 serde_json::from_slice::<Value>(&refresh.body).unwrap(),
-                json!({"grant_type":"refresh_token","refresh_token":"synthetic-refresh"}),
+                json!({
+                    "grant_type":"refresh_token",
+                    "refresh_token":"synthetic-refresh",
+                    "next_refresh_token":"synthetic-fresh-refresh",
+                }),
             );
             if refresh_status == 200 {
                 session["device_name"] = json!(account.device_name);
