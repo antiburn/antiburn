@@ -4,7 +4,14 @@ use super::*;
 use std::io::Write;
 use tokio::sync::oneshot;
 
+#[path = "upload_benchmark_integration_tests.rs"]
+mod upload_benchmark;
+
 fn large_pi(tree: &Tree, server: &Loopback, id: &str, order: i64) -> Delivery {
+    padded_pi(tree, server, id, order, 1)
+}
+
+fn padded_pi(tree: &Tree, server: &Loopback, id: &str, order: i64, parts: usize) -> Delivery {
     let small = tree.pi(&server.service, id, order);
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -14,7 +21,7 @@ fn large_pi(tree: &Tree, server: &Loopback, id: &str, order: i64) -> Delivery {
     // to make the first gzip part a full-size network transfer.
     let mut state = 47_u64;
     let mut block = [0; 64 * 1024];
-    for _ in 0..128 {
+    for _ in 0..128 * parts {
         for bytes in block.chunks_exact_mut(8) {
             state ^= state << 13;
             state ^= state >> 7;

@@ -16,6 +16,9 @@ use antiburn_local::analysis::StreamSnapshot;
 use super::*;
 use crate::store::{SourcePublishMode, SourcePublishOutcome};
 
+#[path = "backlog_benchmark_integration_tests.rs"]
+mod backlog_benchmark;
+
 /// One synthetic Claude assistant record. `salt` lets two records at the
 /// same `index` differ in their bytes — used to simulate a rewritten line.
 fn assistant_line(label: &str, index: usize, salt: u64) -> String {

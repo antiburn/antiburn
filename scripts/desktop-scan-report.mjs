@@ -41,7 +41,8 @@ function median(values) {
     : (values[middle - 1] + values[middle]) / 2;
 }
 
-function compare(rows, read) {
+/** Compare medians for alternating baseline and candidate samples. */
+export function compare(rows, read) {
   const values = rows.map(read);
   if (values.some((v) => !Number.isFinite(v) || v < 0)) return null;
   const baseline = median(values.filter((_, i) => i % 2 === 0));
@@ -111,10 +112,16 @@ export function report(captures) {
         : [j + 1],
     );
     if (incomplete.length) return { phase, incomplete };
+    const cpuUs = compare(rows, (r) => r.usage?.cpuUs);
     return {
       phase,
       elapsedUs: compare(rows, (r) => r.elapsedUs),
-      cpuUs: compare(rows, (r) => r.usage?.cpuUs),
+      cpuUs,
+      cpuUsPerSession: cpuUs && compare(rows, (r) => r.usage.cpuUs / eligible),
+      cpuUsPerChange:
+        cpuUs && expectedChanges
+          ? compare(rows, (r) => r.usage.cpuUs / expectedChanges)
+          : null,
       processPeakRssBytes: compare(rows, (r) => r.usage?.processPeakRssBytes),
     };
   });

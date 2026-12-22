@@ -51,7 +51,22 @@ test("compares alternating medians and leaves unavailable CPU time empty", () =>
     ratio: 0.5,
   });
   assert.equal(summary.results[0].cpuUs, null);
+  assert.equal(summary.results[0].cpuUsPerSession, null);
   assert.equal(summary.results[0].processPeakRssBytes, null);
+});
+
+test("uses each phase's submitted and changed session counts", () => {
+  const usage = { cpuUs: 500 };
+  const run = capture(100, {
+    unchanged: { usage },
+    "one-percent": { usage },
+    partial: { usage },
+  });
+  const { results } = report(Array(6).fill(run));
+  assert.equal(results[1].cpuUsPerChange, null);
+  assert.equal(results[2].cpuUsPerSession.baseline, 5);
+  assert.equal(results[2].cpuUsPerChange.baseline, 500);
+  assert.equal(results[7].cpuUsPerSession.baseline, 10);
 });
 
 test("checks the benchmark's expected counts across runs and against completed work", () => {
