@@ -83,6 +83,11 @@ has no proved activity or delegation. If a launch, file or boundary cannot
 be verified, defer child capture and retry after the evidence changes.
 The parent remains eligible for independent capture.
 
+Pi can repeat cumulative worker usage in a parent's wait results. Keep those
+observations in the native transcript. Count the worker's own requests only
+in its verified session. If that session is missing, its usage is unknown.
+Do not add the repeated totals to the parent or report zero worker usage.
+
 Each verification checks up to eight launch levels, 65,536 entries per
 file and 4,096 owned tool calls in the immediate parent. The two file scans
 share a 30-second deadline. Reopen after either file changes.
