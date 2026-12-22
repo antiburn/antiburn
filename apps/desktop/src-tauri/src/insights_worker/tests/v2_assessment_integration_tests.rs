@@ -6,10 +6,10 @@ use antiburn_local::discovery::agents::opencode::{
 };
 use antiburn_local::discovery::source_version::SourceStat;
 use rusqlite::Connection;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 struct Family {
-    _directory: tempfile::TempDir,
+    directory: std::sync::Arc<tempfile::TempDir>,
     writer: Connection,
     path: PathBuf,
     identity: String,
@@ -41,7 +41,7 @@ impl Family {
         let file = std::fs::File::open(&path).unwrap();
         let identity = SourceStat::opencode_database_identity(&file).unwrap();
         Self {
-            _directory: directory,
+            directory: std::sync::Arc::new(directory),
             writer,
             path,
             identity,
@@ -140,7 +140,8 @@ fn opencode_v1_preserves_dated_results_only_while_the_database_matches() {
     assert_eq!(payload.checked_at_epoch, Some(1));
     assert_eq!(payload.wait_reason, Some("fingerprint"));
     assert!(!payload.badges.is_empty());
-    replace_file(&family.path);
+    let _directory = family.directory.clone();
+    family.replace_database();
     let payload = displayed(&store, &key);
     assert_eq!(payload.evidence_state, "failed");
     assert!(payload.badges.is_empty());
@@ -420,6 +421,8 @@ async fn late_assessments_cannot_restore_an_invalidated_family() {
         assert_eq!(displayed(&store, &key).checked_at_epoch, Some(1));
         let target = store.clone();
         let session = key.clone();
+        // Keep the replaced file on disk after the callback returns.
+        let _directory = family.directory.clone();
         assert!(
             run(&store, 31, move || {
                 match change {
@@ -450,7 +453,7 @@ async fn late_assessments_cannot_restore_an_invalidated_family() {
                             .unwrap();
                     }
                     "replace" => {
-                        replace_file(&family.path);
+                        family.replace_database();
                     }
                     _ => unreachable!(),
                 }
@@ -476,9 +479,13 @@ async fn late_assessments_cannot_restore_an_invalidated_family() {
     }
 }
 
-fn replace_file(path: &Path) {
-    std::fs::rename(path, path.with_extension("old")).unwrap();
-    std::fs::write(path, b"replacement").unwrap();
+impl Family {
+    fn replace_database(self) {
+        // Windows denies rename while SQLite holds its writer handle.
+        drop(self.writer);
+        std::fs::rename(&self.path, self.path.with_extension("old")).unwrap();
+        std::fs::write(&self.path, b"replacement").unwrap();
+    }
 }
 
 #[test]
