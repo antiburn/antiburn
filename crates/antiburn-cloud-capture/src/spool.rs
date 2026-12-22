@@ -62,6 +62,8 @@ enum PreparedSource<'a> {
     },
 }
 
+type TransferCheck<'a> = &'a dyn Fn(&QueueEntry) -> Result<bool>;
+
 struct CaptureCheckpoint<'a, F> {
     file_generation: Option<&'a str>,
     relationship: Option<RelationshipProof>,
@@ -756,7 +758,7 @@ impl Spool {
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
         replay_finalization: bool,
-        mut continue_transfer: Option<&dyn Fn(&QueueEntry) -> Result<bool>>,
+        mut continue_transfer: Option<TransferCheck<'_>>,
     ) -> Result<ResumeStep> {
         identity.validate()?;
         let name = &identity.capture_id;
