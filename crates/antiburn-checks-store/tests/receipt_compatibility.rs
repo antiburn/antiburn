@@ -93,6 +93,7 @@ fn file_conversion_and_current_layouts_are_distinct_from_readiness() {
         Some(66),
         Some(67),
         Some(68),
+        Some(69),
         Some(PARSER_REVISION),
         Some(999),
     ] {
@@ -104,9 +105,9 @@ fn file_conversion_and_current_layouts_are_distinct_from_readiness() {
                     params![parser, file_cursor(revision)],
                 )
                 .unwrap();
-            let current_layout = parser
-                .is_some_and(|value| [63, 64, 65, 66, 67, 68, PARSER_REVISION].contains(&value))
-                && revision == 5;
+            let current_layout = parser.is_some_and(|value| {
+                [63, 64, 65, 66, 67, 68, 69, PARSER_REVISION].contains(&value)
+            }) && revision == 5;
             assert_eq!(
                 file_compatible(&connection),
                 current_layout
@@ -130,6 +131,7 @@ fn journal_conversion_and_current_layouts_are_distinct_from_readiness() {
         Some(66),
         Some(67),
         Some(68),
+        Some(69),
         Some(PARSER_REVISION),
         Some(999),
     ] {
@@ -141,9 +143,9 @@ fn journal_conversion_and_current_layouts_are_distinct_from_readiness() {
                     params![parser, journal_cursor(parser, revision)],
                 )
                 .unwrap();
-            let current_layout = parser
-                .is_some_and(|value| [63, 64, 65, 66, 67, 68, PARSER_REVISION].contains(&value))
-                && revision == 5;
+            let current_layout = parser.is_some_and(|value| {
+                [63, 64, 65, 66, 67, 68, 69, PARSER_REVISION].contains(&value)
+            }) && revision == 5;
             assert_eq!(
                 journal_compatible(&connection),
                 current_layout
@@ -167,6 +169,7 @@ fn empty_receipts_allow_initialization_but_never_make_a_source_ready() {
         Some(66),
         Some(67),
         Some(68),
+        Some(69),
         Some(PARSER_REVISION),
         Some(999),
     ] {

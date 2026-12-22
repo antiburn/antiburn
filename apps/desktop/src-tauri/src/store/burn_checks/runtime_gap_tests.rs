@@ -63,8 +63,8 @@ fn saved_results(store: &Store) -> (String, String, String, String) {
 }
 
 #[test]
-fn parser_69_reconciliation_keeps_prior_results_unknown_delivery_and_usage() {
-    for parser_revision in [66, 67, 68] {
+fn parser_70_reconciliation_keeps_prior_results_unknown_delivery_and_usage() {
+    for parser_revision in [66, 67, 68, 69] {
         check_reconciliation_after_restart(parser_revision);
     }
 }
@@ -158,7 +158,7 @@ fn check_reconciliation_after_restart(parser_revision: i64) {
     };
     let before_attempts = attempts(&store);
     let revisions = crate::analysis::projection_revisions();
-    assert_eq!(revisions.parser_revision, 69);
+    assert_eq!(revisions.parser_revision, 70);
     assert_eq!(
         store
             .reconcile_evidence_revisions(&["fixture"], revisions)
@@ -176,7 +176,7 @@ fn check_reconciliation_after_restart(parser_revision: i64) {
     let adapter = Arc::new(
         StoreCheckStore::new(
             store.clone(),
-            "parser-69-restart".into(),
+            "parser-70-restart".into(),
             active.id.scope.clone(),
         )
         .unwrap(),

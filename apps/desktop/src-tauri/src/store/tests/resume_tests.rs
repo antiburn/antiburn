@@ -691,7 +691,7 @@ fn conflicting_duplicate_source_outcomes_are_rejected_without_publishing() {
 fn current_resume_revisions_reject_each_prior_batch_revision() {
     let current = crate::analysis::resume_revisions();
     assert_eq!(current.snapshot_revision, 28);
-    assert_eq!(current.parser_revision, 69);
+    assert_eq!(current.parser_revision, 70);
     assert_eq!(current.analyzer_revision, 25);
     assert_eq!(current.metrics_schema_revision, 11);
     assert_eq!(current.evidence_schema_revision, 22);
@@ -704,7 +704,7 @@ fn current_resume_revisions_reject_each_prior_batch_revision() {
     stored.evidence_schema_revision = current.evidence_schema_revision;
     stored.coverage_schema_revision = current.coverage_schema_revision;
     assert!(current.matches(&stored));
-    for field in 0..8 {
+    for field in 0..9 {
         let mut stale = stored.clone();
         match field {
             0 => stale.snapshot_revision = 27,
@@ -715,6 +715,7 @@ fn current_resume_revisions_reject_each_prior_batch_revision() {
             5 => stale.coverage_schema_revision = 5,
             6 => stale.parser_revision = 67,
             7 => stale.parser_revision = 68,
+            8 => stale.parser_revision = 69,
             _ => unreachable!(),
         }
         assert!(!current.matches(&stale), "accepted stale revision {field}");
@@ -726,7 +727,7 @@ fn parser_64_batch_resume_is_rejected_and_purged_without_removing_current_state(
     let store = store();
     let (record, _claim) = claimed_projection(&store, "parser-65-batch-resume", 100, 60);
     let current = crate::analysis::resume_revisions();
-    assert_eq!(current.parser_revision, 69);
+    assert_eq!(current.parser_revision, 70);
     let mut old = sample_resume("parser-64");
     old.parser_revision = 64;
     assert!(!current.matches(&old));

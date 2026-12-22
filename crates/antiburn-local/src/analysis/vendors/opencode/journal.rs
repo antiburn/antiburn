@@ -881,7 +881,7 @@ fn live_boundary(
 }
 
 fn compatible_parser_revision(revision: i64) -> bool {
-    revision == PARSER_REVISION || matches!(revision, 63..=68)
+    revision == PARSER_REVISION || matches!(revision, 63..=69)
 }
 
 #[cfg(test)]
@@ -969,7 +969,7 @@ fn validate_live(
                     && live.public == PublicState::default()))
             && cursor.through_sequence <= metadata.latest
             && cursor.cold_replay.as_ref().is_none_or(|replay| {
-                matches!(cursor.parser_revision, 66..=68 | PARSER_REVISION)
+                matches!(cursor.parser_revision, 66..=69 | PARSER_REVISION)
                     && live.revision == LIVE_STATE_REVISION
                     && live.baseline <= cursor.through_sequence
                     && live.public_baseline == Some(cursor.through_sequence)

@@ -294,7 +294,8 @@ pub use vendors::{has_dedicated_reader, reader_for, reader_for_input};
 // Reparse Codex cycles and request history after inert-record handling changes.
 // Refresh stored OpenCode V2 checks with native response tiers.
 // Reparse saved Codex and Claude sessions to refresh their evidence.
-pub const PARSER_REVISION: i64 = 69;
+// Reparse Codex sessions with inert config_update records and Antigravity tool results.
+pub const PARSER_REVISION: i64 = 70;
 
 // +1 for turn row chart signals: `has_thinking`, `last_tool`, and
 // `subagent_launches` are now ingest-derived row columns

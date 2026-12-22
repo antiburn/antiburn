@@ -700,7 +700,7 @@ fn prior_receipt(store: &Store, parser_revision: i64, now: i64) {
 
 #[test]
 fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_results() {
-    for parser_revision in [63, 64, 65, 66, 67, 68] {
+    for parser_revision in [63, 64, 65, 66, 67, 68, 69] {
         let lines: Vec<_> = CLAUDE_RESULTS.split_inclusive('\n').collect();
         let pending = lines[4];
         let split = pending.len() / 2;
@@ -733,7 +733,7 @@ fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_resul
         );
         assert!(idle.pending_tail);
         assert!(idle.results.is_empty() && idle.evidence.events.is_empty());
-        if matches!(parser_revision, 65..=68) {
+        if matches!(parser_revision, 65..=69) {
             assert_eq!(serde_json::to_string(&idle.cursor).unwrap(), saved);
             assert_eq!(
                 store
@@ -760,7 +760,7 @@ fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_resul
         let coverage = &after[publications.len()..];
         assert_eq!(
             coverage.len(),
-            usize::from(matches!(parser_revision, 65..=68))
+            usize::from(matches!(parser_revision, 65..=69))
         );
         for publication in coverage {
             assert_eq!(
@@ -900,7 +900,7 @@ fn parser_68_pending_claude_309_call_keeps_its_frontier_and_missing_facts() {
 
 #[test]
 fn compatible_parser_receipts_keep_pending_output_without_reading_or_replaying_completed_results() {
-    for parser_revision in [64, 65, 66, 67, 68] {
+    for parser_revision in [64, 65, 66, 67, 68, 69] {
         let lines: Vec<_> = CLAUDE_RESULTS.lines().collect();
         let mut call: Value = serde_json::from_str(lines[1]).unwrap();
         call["message"]["content"] = json!(
@@ -1118,6 +1118,9 @@ fn native_cursor_loader_requires_exact_parser_and_cursor_revision_pairs() {
         (68, 1, false),
         (68, 4, false),
         (68, 5, true),
+        (69, 1, false),
+        (69, 4, false),
+        (69, 5, true),
         (PARSER_REVISION, 1, false),
         (PARSER_REVISION, 4, false),
         (PARSER_REVISION, 5, true),
@@ -1126,6 +1129,7 @@ fn native_cursor_loader_requires_exact_parser_and_cursor_revision_pairs() {
         (66, 6, false),
         (67, 6, false),
         (68, 6, false),
+        (69, 6, false),
         (PARSER_REVISION, 6, false),
     ] {
         let (_directory, store, input) = fixture(CLAUDE_RESULTS);
@@ -1162,7 +1166,7 @@ fn native_cursor_loader_requires_exact_parser_and_cursor_revision_pairs() {
             assert_eq!(loaded.baseline_offset(), first.baseline_offset);
             assert_eq!(
                 serde_json::to_string(&loaded).unwrap().contains(CANARY),
-                matches!(parser, 65..=68 | PARSER_REVISION)
+                matches!(parser, 65..=69 | PARSER_REVISION)
             );
         } else {
             store
