@@ -567,6 +567,9 @@ impl Tokens {
 pub struct AccountSession {
     pub user_id: String,
     pub display_name: Option<String>,
+    #[cfg(feature = "analytics")]
+    #[serde(skip)]
+    pub(super) profile: crate::analytics::identify::Profile,
     #[serde(default, deserialize_with = "deserialize_avatar_url")]
     pub avatar_url: Option<String>,
     pub grant_id: String,
@@ -637,6 +640,8 @@ impl From<Session> for AccountSession {
         Self {
             user_id: session.user.id,
             display_name: Some(session.user.display_name),
+            #[cfg(feature = "analytics")]
+            profile: Default::default(),
             avatar_url: session.user.avatar_url,
             grant_id: session.grant_id,
             device_name: session.device_name,
@@ -1161,6 +1166,17 @@ impl Transport for HttpTransport {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Failure::ReauthRequired);
         }
+        // Validate the grant independently. Optional profile data can be
+        // malformed or too deeply nested for the profile decoder.
+        #[cfg(feature = "analytics")]
+        let session = {
+            let raw: Box<RawValue> = decode(response)?;
+            let mut session: AccountSession =
+                serde_json::from_str(raw.get()).map_err(|_| Failure::InvalidResponse)?;
+            session.profile = serde_json::from_str(raw.get()).unwrap_or_default();
+            session
+        };
+        #[cfg(not(feature = "analytics"))]
         let session: AccountSession = decode(response)?;
         deadline(&session.grant_expires_at)?;
         deadline(&session.access_expires_at)?;

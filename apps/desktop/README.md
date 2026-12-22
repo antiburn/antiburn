@@ -124,11 +124,9 @@ shows cards and navigation only for definitions it finds.
   credentials.
 - **Updates:** Release builds register an updater that checks for a newer
   version. Development builds do not register it.
-- **Analytics:** Official release builds send closed product events through the
-  [analytics channel](src-tauri/src/analytics). Events contain no session or
-  instruction content. Settings →
-  Privacy provides the opt-out. Default source and development builds exclude
-  the analytics client.
+- **Analytics:** Official releases include the [analytics client](src-tauri/src/analytics);
+  default source and development builds exclude it. See [product analytics](../../docs/analytics.md)
+  for collection settings and [Cloud account links](../../docs/analytics.md#account-links).
 
 ## Sessions navigation and optional Cloud builds
 

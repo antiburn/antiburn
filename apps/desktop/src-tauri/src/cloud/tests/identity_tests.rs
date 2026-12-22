@@ -10,7 +10,7 @@ fn observe(fixture: &mut Fixture) -> std::sync::mpsc::Receiver<Event> {
     let (send, receive) = std::sync::mpsc::channel();
     fixture.engine = fixture.reopen().with_identity_observer(move |change| {
         send.send(match change {
-            engine::IdentityChange::Resolved(id, interactive) => {
+            engine::IdentityChange::Resolved(id, interactive, _) => {
                 Event::Resolved(id.map(str::to_owned), interactive)
             }
             engine::IdentityChange::Uncertain => Event::Uncertain,
@@ -18,6 +18,94 @@ fn observe(fixture: &mut Fixture) -> std::sync::mpsc::Receiver<Event> {
         .unwrap();
     });
     receive
+}
+
+#[cfg(feature = "analytics")]
+#[tokio::test]
+async fn cloud_sign_out_keeps_admission_until_traits_retire_even_if_caller_cancels() {
+    use crate::analytics::identify::Profile;
+    use std::time::Duration;
+
+    let admission = Arc::new(tokio::sync::Mutex::new(()));
+    let generation = AtomicU64::new(1);
+    let (finished, cleanup) = tokio::sync::oneshot::channel();
+    let profile = Profile::default();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let delivery = tokio::task::spawn_blocking(move || {
+        let _transition = crate::analytics::lock_settings_transition();
+        locked.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    ready.await.unwrap();
+    let before = profile.traits(Some("Example"));
+    {
+        let mut sign_out = std::pin::pin!(run_sign_out(
+            admission.clone(),
+            &generation,
+            BlockingWork::default(),
+            move |claimed| {
+                finished.send(claimed).unwrap();
+                Ok(())
+            },
+        ));
+        // Drop the command after its first poll while delivery still owns the lock.
+        assert!(
+            sign_out
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(generation.load(Ordering::Acquire), 2);
+    assert!(admission.try_lock().is_err());
+    assert!(before == profile.traits(Some("Example")));
+    release.send(()).unwrap();
+    delivery.await.unwrap();
+    {
+        let _admission = tokio::time::timeout(Duration::from_secs(5), admission.lock())
+            .await
+            .unwrap();
+        assert!(before != profile.traits(Some("Example")));
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .unwrap()
+            .unwrap(),
+        2
+    );
+}
+
+#[cfg(feature = "analytics")]
+#[test]
+fn cloud_identity_supplies_traits_only_from_verified_browser_and_restoration_responses() {
+    let mut fixture = Fixture::new();
+    let (send, receive) = std::sync::mpsc::channel();
+    let observe = move |change: engine::IdentityChange<'_>| {
+        if let engine::IdentityChange::Resolved(_, _, traits) = change {
+            send.send(traits).unwrap();
+        }
+    };
+    fixture.engine = fixture.reopen().with_identity_observer(observe.clone());
+    let (_, _listener, attempt) = fixture.engine.begin(100, 0).unwrap();
+    complete_browser_return(
+        &mut fixture.engine,
+        &attempt,
+        auth::Callback::Code("synthetic-code".into()),
+        101,
+        || true,
+        |_| {},
+    );
+    let expected = crate::analytics::identify::Profile::default().traits(Some("Example"));
+    assert!(receive.try_recv().unwrap().as_ref() == Some(&expected));
+    fixture.engine = fixture.reopen().with_identity_observer(observe);
+    fixture.engine.restore_identity();
+    assert!(receive.try_recv().unwrap().is_none());
+    fixture.engine.refresh(102, || true).unwrap();
+    assert!(receive.try_recv().unwrap().as_ref() == Some(&expected));
+    fixture.engine.refresh(103, || true).unwrap();
+    assert!(receive.try_recv().unwrap().is_none());
 }
 
 #[test]

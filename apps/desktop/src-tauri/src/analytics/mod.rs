@@ -7,6 +7,7 @@
 //!   events can be sent before setup finishes. Settings and
 //!   `ANTIBURN_ANALYTICS_ENABLED=false` govern anonymous capture only.
 //!   Cloud sign-in binds the installation to the verified account until logout.
+//!   Only identify can include profile fields, added in memory at dispatch.
 //! - **A build with no endpoint sends nothing.** See [`config`]; every build
 //!   from a clean checkout of this repository is in that state.
 //! - **The payload cannot carry the reader's work.** See [`event`], where the
@@ -27,6 +28,12 @@ pub mod config;
 #[cfg(feature = "analytics")]
 mod delivery;
 pub mod event;
+#[cfg(all(feature = "cloud", feature = "analytics"))]
+pub(crate) mod identify;
+#[cfg(all(feature = "cloud", feature = "analytics"))]
+pub(crate) use identify::Traits as IdentifyTraits;
+#[cfg(all(feature = "cloud", not(feature = "analytics")))]
+pub(crate) enum IdentifyTraits {}
 pub mod ingested_incidents;
 #[cfg(feature = "analytics")]
 mod resources;
@@ -429,7 +436,13 @@ pub fn lock_settings_transition() -> SettingsTransitionGuard {
 }
 
 #[cfg(all(feature = "cloud", not(feature = "analytics")))]
-pub(crate) fn cloud_identity(_: &tauri::AppHandle, _: Option<&str>, _: bool) {}
+pub(crate) fn cloud_identity(
+    _: &tauri::AppHandle,
+    _: Option<&str>,
+    _: bool,
+    _: Option<IdentifyTraits>,
+) {
+}
 
 #[cfg(all(feature = "cloud", not(feature = "analytics")))]
 pub(crate) fn cloud_identity_uncertain() {}
@@ -1813,6 +1826,7 @@ mod enabled {
     #[cfg(feature = "cloud")]
     pub(crate) fn cloud_identity_uncertain() {
         let _lifecycle = lock_settings_transition();
+        super::identify::clear();
         IDENTITY_UNCERTAIN.store(true, Ordering::Release);
     }
 
@@ -1845,7 +1859,12 @@ mod enabled {
     /// Called by the serialized Cloud controller. Never wait for HTTP here:
     /// capture and account changes share the same lock order, not the flush lock.
     #[cfg(feature = "cloud")]
-    pub(crate) fn cloud_identity(app: &tauri::AppHandle, user_id: Option<&str>, interactive: bool) {
+    pub(crate) fn cloud_identity(
+        app: &tauri::AppHandle,
+        user_id: Option<&str>,
+        interactive: bool,
+        traits: Option<super::IdentifyTraits>,
+    ) {
         let Some(store) = app.try_state::<Store>() else {
             return;
         };
@@ -1854,10 +1873,12 @@ mod enabled {
         }
         let _lifecycle = lock_settings_transition();
         let recovering = IDENTITY_UNCERTAIN.load(Ordering::Acquire);
-        let result = apply_resolution(&store, user_id, interactive, environment_disabled());
+        let result = apply_resolution(&store, user_id, interactive, environment_disabled(), traits);
         match result {
-            Ok(changed) if changed || recovering => {
-                resources::settings_changed(app);
+            Ok(change) if change != Resolution::Unchanged || recovering => {
+                if change == Resolution::Binding || recovering {
+                    resources::settings_changed(app);
+                }
                 if let Some(wake) = app.try_state::<DeliveryWake>() {
                     wake.0.notify_one();
                 }
@@ -1867,14 +1888,30 @@ mod enabled {
         }
     }
 
+    /// Only binding transitions affect capture policy and resource sampling.
+    #[cfg(feature = "cloud")]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Resolution {
+        Unchanged,
+        ProfileQueued,
+        Binding,
+    }
+
     #[cfg(feature = "cloud")]
     fn apply_resolution(
         store: &Store,
         user_id: Option<&str>,
         interactive: bool,
         disabled: bool,
-    ) -> anyhow::Result<bool> {
-        let result = reconcile_after_resolution(store, user_id, interactive, disabled);
+        traits: Option<super::IdentifyTraits>,
+    ) -> anyhow::Result<Resolution> {
+        if traits.as_ref().is_some_and(super::identify::stale) {
+            return Ok(Resolution::Unchanged);
+        }
+        let result = reconcile_after_resolution(store, user_id, interactive, disabled, traits);
+        if result.is_err() {
+            super::identify::clear();
+        }
         RETIREMENT_PENDING.store(user_id.is_none() && result.is_err(), Ordering::Release);
         IDENTITY_UNCERTAIN.store(result.is_err(), Ordering::Release);
         result
@@ -1888,10 +1925,11 @@ mod enabled {
         user_id: Option<&str>,
         interactive: bool,
         disabled: bool,
-    ) -> anyhow::Result<bool> {
+        traits: Option<super::IdentifyTraits>,
+    ) -> anyhow::Result<Resolution> {
         let changed = {
             let _capture = CAPTURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            reconcile_identity(store, user_id, interactive)?
+            reconcile_identity(store, user_id, interactive, traits)?
         };
         if user_id.is_none() && IDENTITY_UNCERTAIN.load(Ordering::Acquire) {
             clear_pending_withdrawal(store, disabled)?;
@@ -1906,11 +1944,37 @@ mod enabled {
         store: &Store,
         user_id: Option<&str>,
         interactive: bool,
-    ) -> anyhow::Result<bool> {
+        traits: Option<super::IdentifyTraits>,
+    ) -> anyhow::Result<Resolution> {
         let previous = store.analytics_user_id()?;
-        if previous.as_deref() == user_id && !interactive {
-            return Ok(false);
+        let binding = previous.as_deref() != user_id || interactive;
+        if !binding && let Some(user) = user_id {
+            let Some(traits) = traits else {
+                return Ok(Resolution::Unchanged);
+            };
+            // The binding is already confirmed. Optional enrichment failures
+            // must not suspend capture or reset a resource reporting window.
+            let queued = super::identify::refresh(
+                user,
+                traits,
+                |row| Ok(store.analytics_payload(row)?.is_some()),
+                || {
+                    let (installation, session) = current_identity_pair(store, false)
+                        .ok_or_else(|| anyhow::anyhow!("analytics installation unavailable"))?;
+                    let row = store.queue_identify(user, &installation, &session)?;
+                    Ok((row, installation, session))
+                },
+            );
+            return Ok(match queued {
+                Ok(true) => Resolution::ProfileQueued,
+                Ok(false) => Resolution::Unchanged,
+                Err(_) => {
+                    ::tracing::warn!(event = "analytics_profile_refresh_failed");
+                    Resolution::Unchanged
+                }
+            });
         }
+        super::identify::clear();
         if previous.is_some() && previous.as_deref() != user_id {
             store.retire_analytics_identity()?;
             reset_session();
@@ -1923,9 +1987,16 @@ mod enabled {
             }
             let (installation, session) = current_identity_pair(store, interactive)
                 .ok_or_else(|| anyhow::anyhow!("analytics installation unavailable"))?;
-            store.bind_analytics_user(user_id, &installation, &session)?;
+            let row = store.bind_analytics_user(user_id, &installation, &session)?;
+            if let Some(traits) = traits {
+                super::identify::remember(row, user_id, installation, session, traits);
+            }
         }
-        Ok(true)
+        Ok(if binding {
+            Resolution::Binding
+        } else {
+            Resolution::Unchanged
+        })
     }
 
     /// Reuse the stored installation identifier or create one if none exists.
@@ -2394,7 +2465,11 @@ mod enabled {
                     && nonempty("anonymousId")
                     && nonempty("sessionId")
                 {
-                    (&identify, payload.clone())
+                    #[cfg(feature = "cloud")]
+                    let body = super::identify::body(id, value);
+                    #[cfg(not(feature = "cloud"))]
+                    let body = payload.clone();
+                    (&identify, body)
                 } else if let Some(body) = stamp_sent_at(&payload) {
                     (&track, body)
                 } else {
@@ -2437,7 +2512,10 @@ mod enabled {
                 .collect::<Vec<_>>()
         };
         if !delivered.is_empty() {
-            let _ = store.drop_analytics_events(&unchanged(&delivered));
+            let rows = unchanged(&delivered);
+            let _ = store.drop_analytics_events(&rows);
+            #[cfg(feature = "cloud")]
+            super::identify::delivered(&rows);
         }
         if !failed.is_empty() {
             let _ = store.fail_analytics_events(&unchanged(&failed), MAX_ATTEMPTS);
@@ -3682,10 +3760,12 @@ mod enabled {
             std::sync::mpsc::Receiver<CollectedRequest>,
             std::thread::JoinHandle<()>,
         ) {
-            use std::io::{Read, Write};
+            use std::io::{ErrorKind, Read, Write};
             use std::net::TcpListener;
+            use std::time::Instant;
 
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
             let endpoint = http_endpoint(
                 &listener.local_addr().unwrap().ip().to_string(),
                 listener.local_addr().unwrap().port(),
@@ -3693,15 +3773,35 @@ mod enabled {
             let (sent, received) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
                 for index in 0..expected_requests {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let mut request = Vec::new();
-                    let mut buffer = [0_u8; 4096];
-                    let header_end = loop {
-                        let read = stream.read(&mut buffer).unwrap();
-                        if read == 0 {
-                            return;
+                    let progress =
+                        format!("collector received {index}/{expected_requests} requests");
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "{progress}: accept timed out");
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("{progress}: accept failed: {error}"),
                         }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut read_more = |request: &mut Vec<u8>, part: &str| {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "{progress}: timed out reading {part}");
+                        stream.set_read_timeout(Some(remaining)).unwrap();
+                        let mut buffer = [0_u8; 4096];
+                        let read = stream.read(&mut buffer).unwrap_or_else(|error| {
+                            panic!("{progress}: failed to read {part}: {error}")
+                        });
+                        assert!(read > 0, "{progress}: unexpected EOF reading {part}");
                         request.extend_from_slice(&buffer[..read]);
+                    };
+                    let mut request = Vec::new();
+                    let header_end = loop {
+                        read_more(&mut request, "headers");
                         if let Some(end) =
                             request.windows(4).position(|window| window == b"\r\n\r\n")
                         {
@@ -3712,15 +3812,12 @@ mod enabled {
                     let line = headers.lines().next().unwrap().to_owned();
                     let length = headers
                         .lines()
-                        .find_map(|line| line.strip_prefix("content-length:"))
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or_else(|| panic!("{progress}: missing or invalid Content-Length"));
                     while request.len() < header_end + length {
-                        let read = stream.read(&mut buffer).unwrap();
-                        if read == 0 {
-                            return;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
+                        read_more(&mut request, "body");
                     }
                     let body =
                         serde_json::from_slice(&request[header_end..header_end + length]).unwrap();

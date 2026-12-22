@@ -423,14 +423,19 @@ and workspace sync have separate controls. Default source and development
 builds exclude the analytics client. Antiburn uses only first-party analytics
 and no third-party analytics, telemetry, or crash-reporting SDK.
 
-Turn analytics off in **Settings > Privacy** to delete the local installation
-identifier and unsent events. This does not delete events already received.
+Cloud sign-in requires analytics. It links the installation's history to your
+Cloud user ID. A separate [account link](analytics.md#account-links) can send
+profile details, including your name and email, even on existing connections
+after upgrade. Sign out and turn analytics off in **Settings > Privacy** to
+remove the current installation ID and pending unlinked events. Linked events
+and ID-only links can still arrive later. This does not delete data already received.
 The analytics endpoint stores the request IP address and user-agent with
 each raw event until the operator deletes it. See the [privacy policy](privacy-policy.md#retention)
 for deletion requests.
 
 The [event schema](analytics.md#exactly-what-the-event-schema-can-carry) has
-thirty-three fields. Events describe feature use, failures, session categories,
+thirty-three fields for unlinked events and thirty-four fields including the
+Cloud user ID for linked events. Events describe feature use, failures, session categories,
 provider limits, and resource use. They can include up to 16 sanitized names
 of unknown transcript record types. They exclude session content, transcripts,
 prompts, titles, file paths, repository and branch names, token counts, costs,

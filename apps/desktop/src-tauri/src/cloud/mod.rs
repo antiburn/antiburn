@@ -425,8 +425,8 @@ pub(crate) fn prepare(app: &tauri::AppHandle, directory: &Path) {
         .with_identity_observer({
             let app = app.clone();
             move |change| match change {
-                engine::IdentityChange::Resolved(user_id, interactive) => {
-                    crate::analytics::cloud_identity(&app, user_id, interactive)
+                engine::IdentityChange::Resolved(user_id, interactive, traits) => {
+                    crate::analytics::cloud_identity(&app, user_id, interactive, traits)
                 }
                 engine::IdentityChange::Uncertain => crate::analytics::cloud_identity_uncertain(),
             }
@@ -553,7 +553,7 @@ async fn recover_account(app: tauri::AppHandle) {
                 if crate::analytics::retirement_pending()
                     && engine.generation == controller.account_generation.load(Ordering::Acquire)
                 {
-                    crate::analytics::cloud_identity(&app, None, false);
+                    crate::analytics::cloud_identity(&app, None, false, None);
                     if !crate::analytics::retirement_pending() {
                         emit_snapshot(&app, snapshot(&app, &engine));
                     }
@@ -712,6 +712,8 @@ pub async fn cloud_begin(
             if !advance_account_generation(&controller, &mut engine, account_generation) {
                 return Ok(snapshot(&app, &engine));
             }
+            #[cfg(feature = "analytics")]
+            crate::analytics::identify::end_session();
             engine.generation
         };
         if !launch_account_browser(
@@ -867,6 +869,7 @@ fn complete_browser_return(
     }
     match engine.callback(attempt, callback, returned_at, &current) {
         Ok(()) => {
+            let traits = engine.pending_traits.take();
             let upgraded = attempt.upgrade.is_some() && engine.access_update.is_none();
             if (attempt.upgrade.is_none() || upgraded)
                 && current()
@@ -876,6 +879,7 @@ fn complete_browser_return(
                 engine.observe_identity(engine::IdentityChange::Resolved(
                     Some(&session.user.id),
                     !upgraded,
+                    traits,
                 ));
             }
             upgraded
@@ -980,13 +984,9 @@ async fn cancel_browser_attempt(
 pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
     invalidate_pending(&app);
     invalidate_session_assessments(&app);
-    let controller = app.state::<Controller>();
-    let generation = {
-        let _admission = controller.account_admission.lock().await;
-        controller.account_generation.fetch_add(1, Ordering::AcqRel) + 1
-    };
-    let work = controller.auth_changes.clone();
-    work.run(move || {
+    let owner = app.clone();
+    let controller = owner.state::<Controller>();
+    let cleanup = move |generation| {
         let controller = app.state::<Controller>();
         let mut engine = controller
             .engine
@@ -1007,8 +1007,43 @@ pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
         }
         engine.generation = generation;
         Ok(publish(&app, &engine))
+    };
+    run_sign_out(
+        controller.account_admission.clone(),
+        &controller.account_generation,
+        controller.auth_changes.clone(),
+        cleanup,
+    )
+    .await
+}
+
+/// Once sign-out advances the generation, the task owns both fences and cleanup
+/// even if the caller stops waiting. Keep admission until identify delivery
+/// releases its first-poll lock, but never wait for the auth lane under it.
+async fn run_sign_out<T: Send + 'static>(
+    admission: Arc<tokio::sync::Mutex<()>>,
+    account_generation: &AtomicU64,
+    work: BlockingWork,
+    cleanup: impl FnOnce(u64) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let admission = admission.lock_owned().await;
+    let generation = account_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    #[cfg(feature = "analytics")]
+    let fence = tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        crate::analytics::identify::end_session();
+    });
+    #[cfg(not(feature = "analytics"))]
+    drop(admission);
+    tokio::spawn(async move {
+        #[cfg(feature = "analytics")]
+        fence
+            .await
+            .map_err(|_| "Cloud is unavailable.".to_owned())?;
+        work.run(move || cleanup(generation)).await
     })
     .await
+    .map_err(|_| "Cloud is unavailable.".to_owned())?
 }
 
 /// Save the onboarding screen. This never changes a folder choice or grants

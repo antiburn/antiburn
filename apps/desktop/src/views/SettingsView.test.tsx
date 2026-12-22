@@ -722,159 +722,83 @@ describe("SettingsView", () => {
     expect(invoke).not.toHaveBeenCalledWith("export_diagnostics", expect.anything())
   })
 
-  it("states the local data-handling contract", async () => {
-    render(<SettingsView />)
-
-    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
-
-    // The contract's headlines are always on screen as disclosure labels…
-    const stored = await screen.findByRole("button", {
-      name: "The session index stays on this machine",
+  it("shows both retention periods when signed in, even without analytics or folder sync", async () => {
+    const signedOut = {
+      authEnabled: true,
+      status: "signed_out",
+      identity: null,
+      draft: { screen: "handoff" },
+    }
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true, analyticsSupported: false },
+      cloud_status: {
+        ...signedOut,
+        status: "signed_in",
+        identity: { id: "test", login: "test" },
+      },
     })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    expect(await screen.findByText("Cloud · Unlimited")).toBeVisible()
+    expect(screen.getByText("Local · 30 days")).toBeVisible()
+    expect(screen.getByText(/Antiburn Cloud stores unlimited synced sessions\./)).toBeVisible()
+    emit("cloud:changed", signedOut)
+    expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
     expect(
-      screen.getByRole("button", { name: "When your work can leave this machine" }),
-    ).toBeInTheDocument()
-
-    // …and each opens into its receipts. Collapsed bodies are unmounted, so
-    // the specifics genuinely appear on expansion rather than being hidden.
-    fireEvent.click(stored)
-    expect(
-      await screen.findByText(/may keep session content and derived analysis/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/optional Model-based Checks send selected public messages/i),
-    ).toBeInTheDocument()
-    // Deleting a provider's own files is named as a non-feature rather than
-    // left as a silence a reader would have to test for.
-    expect(screen.getByText(/antiburn cannot do this, by design/i)).toBeInTheDocument()
+      screen.queryByText(/Antiburn Cloud stores unlimited synced sessions/),
+    ).not.toBeInTheDocument()
+    expect(screen.getByText("Local · 30 days")).toBeVisible()
   })
 
-  /// The analytics section is the one place this pane describes something
-  /// leaving the machine, so it is the one place vagueness would cost the most.
-  it("names every field the analytics channel sends, and what it never sends", async () => {
+  it("keeps Cloud retention while reconnecting or bound offline, but not after access expires", async () => {
+    const offline = {
+      authEnabled: true,
+      status: "offline",
+      identity: null,
+      draft: { screen: "handoff" },
+    }
+    mockCommands({ app_info: { ...INFO, cloudEnabled: true }, cloud_status: offline })
     render(<SettingsView />)
     fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    await screen.findByRole("switch", { name: "Share product analytics" })
+    await waitFor(() => expect(screen.queryByText("Checking sign-in…")).not.toBeInTheDocument())
+    expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
+    emit("cloud:changed", { ...offline, reconnecting: true })
+    expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
+    emit("cloud:changed", { ...offline, analyticsRequired: true })
+    expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
+    expect(screen.getByText(/Antiburn Cloud stores unlimited synced sessions/)).toBeVisible()
+    emit("cloud:changed", { ...offline, status: "reauth_required", analyticsRequired: false })
+    expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
+    expect(screen.getByText("Local · 30 days")).toBeVisible()
+  })
 
-    expect(
-      await screen.findByRole("switch", { name: "Share product analytics" }),
-    ).toBeInTheDocument()
-    expect(screen.getByText(/Sends app launches, first-run progress/i)).toHaveTextContent(
-      "Never prompts, sessions, source code, filenames, or paths.",
-    )
+  it.each([
+    ["privacy", "open_privacy_guide"],
+    ["analytics", "open_analytics_documentation"],
+  ])("clears the %s guide error when the user retries", async (guide, command) => {
+    mockCommands({ [command]: new Error("Browser unavailable") })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    const link = await screen.findByRole("button", { name: `Learn more about ${guide}` })
+    fireEvent.click(link)
+    expect(await screen.findByText("Couldn’t open link.")).toBeVisible()
+    mockCommands()
+    fireEvent.click(link)
+    expect(invoke).toHaveBeenLastCalledWith(command)
+    expect(screen.queryByText("Couldn’t open link.")).not.toBeInTheDocument()
+  })
 
-    // What a reader sees without clicking anything: four headlines and
-    // nothing else. Collapsed disclosures are unmounted, so this is the
-    // entire always-visible contract — worth an assertion of its own, because
-    // a label quietly renamed or dropped would otherwise only show up as a
-    // missing body far below.
-    for (const headline of [
-      "Exactly what is sent",
-      "How identifiers link events",
-      "How the starting default works",
-      "What happens after it arrives",
-    ]) {
-      expect(screen.getByRole("button", { name: headline })).toBeInTheDocument()
+  it("opens the analytics and privacy guides without legal footer links", async () => {
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Learn more about analytics" }))
+    expect(invoke).toHaveBeenCalledWith("open_analytics_documentation")
+    fireEvent.click(screen.getByRole("button", { name: "Learn more about privacy" }))
+    expect(invoke).toHaveBeenCalledWith("open_privacy_guide")
+    for (const label of ["Privacy policy", "Terms of service", "Security"]) {
+      expect(screen.queryByText(label)).not.toBeInTheDocument()
     }
-
-    // The complete enumeration, one assertion per field on the wire. The
-    // earlier version of this test sampled two of them, which is how five
-    // fields went unnamed in the pane while the copy claimed to list them all.
-    // `analytics::event::Event` is the other half of this pair, and its
-    // `the_wire_payload_is_exactly_these_thirty_one_fields` pins the same number
-    // from the Rust side.
-    const enumeration = screen.getByRole("button", { name: "Exactly what is sent" })
-    fireEvent.click(enumeration)
-    // The count sits beside the list it counts. The Rust guard
-    // `every_document_that_counts_the_fields_counts_the_same_number` greps
-    // this pane for that phrase, so it has to survive edits to this section.
-    expect(
-      screen.getByText(/schema has thirty-four fields, and these are all of them/i),
-    ).toBeInTheDocument()
-    for (const field of [
-      /the word .desktop./i,
-      /a random id for the message, so a retry/i,
-      /a random installation id/i,
-      /your Cloud user ID \(userId\) for events linked to your account/i,
-      /a random id for a window of captured analytics events/i,
-      /the event name/i,
-      /when it happened/i,
-      /when it was delivered/i,
-      /your processor architecture/i,
-      /a count rounded to a range/i,
-      /a short label .* which surface, Settings pane, provider/i,
-      /a second such label when an event has two things/i,
-      /whether a visible state followed a user or automatic exposure/i,
-      /a learned session-limit factor.s plan, mapped to a fixed list/i,
-      /that factor.s dollars-per-percent value, reduced to a coarse band/i,
-      /how far that factor.s estimate and the provider.s own meter disagree/i,
-      /whether a dollars-only estimate landed above or below the provider.s own meter/i,
-      /how much of that window.s meter rise no local session could explain/i,
-      /whether a reading covered that window.s own end/i,
-      /an hourly summary of antiburn’s own CPU, memory, process I\/O/i,
-      /up to 16 unknown transcript record type names, sanitized/i,
-      /the app version/i,
-      /your operating system/i,
-    ]) {
-      expect(screen.getByText(field)).toBeInTheDocument()
-    }
-    // And the count itself, because the copy claims a number. A field added to
-    // the payload without a line here leaves the pane saying "thirteen" over a
-    // list of fourteen, which is the one way this enumeration can lie while
-    // every individual assertion above still passes.
-    //
-    // Anchored on the disclosure's own `aria-controls` rather than on a
-    // neighbouring paragraph: the body is a sibling of nothing predictable,
-    // and the id is the component's actual contract.
-    const body = document.getElementById(enumeration.getAttribute("aria-controls") ?? "")
-    expect(body?.querySelectorAll("li")).toHaveLength(34)
-    // The exclusions live in the same body as the list, so a reader checking
-    // one against the other does not have to open a second row to find them.
-    expect(
-      screen.getByText(/file paths, repository or branch names, token counts/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/coarse app work intensity and local data volume/i),
-    ).toBeInTheDocument()
-
-    // The rest of the receipts, each behind its own label. Opening them is the
-    // assertion as much as the text is — a body that failed to mount would
-    // read here as missing copy.
-    const open = (name: string) => fireEvent.click(screen.getByRole("button", { name }))
-
-    // Keep persistent identity and session timeout disclosures together.
-    open("How identifiers link events")
-    expect(screen.getByText(/kept across restarts and upgrades/i)).toBeInTheDocument()
-    expect(screen.getByText(/months or years/i)).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        /switching analytics off while signed out deletes the current installation ID and pending unlinked events/i,
-      ),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/background events do not extend that timeout/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/a background-only session has no inactivity timeout/i),
-    ).toBeInTheDocument()
-    expect(screen.getByText(/roughly when analytics events were captured/i)).toBeInTheDocument()
-    expect(
-      screen.getByText(/each event waiting to be sent keeps a copy on disk/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/after 30 minutes without a user-oriented analytics event/i),
-    ).toBeInTheDocument()
-    expect(screen.getByText(/when a new installation id is created/i)).toBeInTheDocument()
-    expect(screen.getByText(/does not measure a visit or time spent/i)).toBeInTheDocument()
-    open("How the starting default works")
-    expect(
-      screen.getByText(/official release builds start with analytics on/i),
-    ).toBeInTheDocument()
-    // Retention is the operator's, and the pane says so rather than promising
-    // something this build cannot keep.
-    open("What happens after it arrives")
-    expect(
-      screen.getByText(/raw events are retained until the operator deletes them/i),
-    ).toBeInTheDocument()
   })
 
   it("omits analytics settings from a build without analytics", async () => {
@@ -886,7 +810,8 @@ describe("SettingsView", () => {
     expect(
       screen.queryByRole("switch", { name: "Share product analytics" }),
     ).not.toBeInTheDocument()
-    expect(screen.queryByText("Analytics documentation")).not.toBeInTheDocument()
+    expect(screen.queryByText("Learn more about analytics")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Learn more about privacy" })).toBeVisible()
   })
 
   it("persists an analytics opt-out from Settings", async () => {
@@ -928,25 +853,28 @@ describe("SettingsView", () => {
       })
       render(<SettingsView />)
       fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
-      await screen.findByText("On · Required by your Cloud account")
+      await screen.findByText(/we use analytics to support your account/i)
+      expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
       expect(
         screen.queryByRole("switch", { name: "Share product analytics" }),
       ).not.toBeInTheDocument()
-      expect(screen.getByText(/including events collected before sign-in/i)).toHaveTextContent(
-        /can still send pending events and account links/i,
-      )
+      expect(screen.queryByText(/required by your Cloud account/i)).not.toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "Learn more about analytics" })).toBeVisible()
       emit("cloud:changed", {
         ...signedOut,
         status: "signed_in",
         analyticsRequired: true,
         identity: { id: "test", login: "test" },
       })
-      expect(screen.getByText("On · Required by your Cloud account")).toBeInTheDocument()
+      expect(screen.getByText(/we use analytics to support your account/i)).toBeVisible()
       expect(
         screen.queryByRole("switch", { name: "Share product analytics" }),
       ).not.toBeInTheDocument()
       emit("cloud:changed", signedOut)
       const toggle = screen.getByRole("switch", { name: "Share product analytics" })
+      expect(
+        screen.queryByText(/we use analytics to support your account/i),
+      ).not.toBeInTheDocument()
       expect(toggle).not.toBeChecked()
       if (analyticsEnvironmentDisabled) expect(toggle).toBeDisabled()
       else expect(toggle).toBeEnabled()
@@ -954,36 +882,47 @@ describe("SettingsView", () => {
     },
   )
 
-  it("offers a local retry when the analytics account check fails", async () => {
-    let reads = 0
-    mockCommands({
-      app_info: { ...INFO, cloudEnabled: true },
-      cloud_status: () => {
-        if (++reads === 1) throw new Error("Account read failed")
-        return {
-          authEnabled: true,
-          status: "signed_out",
-          analyticsRequired: false,
-          identity: null,
-          draft: { screen: "handoff" },
-        }
-      },
-    })
-    render(<SettingsView />)
-    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+  it.each([true, false])(
+    "offers a local retry when the account check fails (analytics: %s)",
+    async (analyticsSupported) => {
+      let reads = 0
+      mockCommands({
+        app_info: { ...INFO, cloudEnabled: true, analyticsSupported },
+        cloud_status: () => {
+          if (++reads === 1) throw new Error("Account read failed")
+          return {
+            authEnabled: true,
+            status: "signed_out",
+            analyticsRequired: false,
+            identity: null,
+            draft: { screen: "handoff" },
+          }
+        },
+      })
+      render(<SettingsView />)
+      fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
 
-    const retry = await screen.findByRole("button", { name: "Check again" })
-    expect(screen.getByText("Could not check your account.")).toBeInTheDocument()
-    expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeDisabled()
-    fireEvent.click(retry)
+      const retry = await screen.findByRole("button", { name: "Check again" })
+      expect(screen.getByText("Could not check your account.")).toBeInTheDocument()
+      if (analyticsSupported) {
+        expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeDisabled()
+      } else {
+        expect(screen.queryByText("Analytics")).not.toBeInTheDocument()
+      }
+      fireEvent.click(retry)
 
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_status", { retryNow: true }))
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument(),
-    )
-    expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeEnabled()
-    expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
-  })
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith("cloud_status", { retryNow: true }),
+      )
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument(),
+      )
+      if (analyticsSupported) {
+        expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeEnabled()
+      }
+      expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
+    },
+  )
 
   it("shows the process-level analytics opt-out", async () => {
     mockCommands({
@@ -1108,7 +1047,7 @@ describe("SettingsView", () => {
     )
 
     expect(
-      await screen.findByRole("button", { name: "The session index stays on this machine" }),
+      await screen.findByRole("button", { name: "Learn more about privacy" }),
     ).toBeInTheDocument()
     expect(screen.getByRole("tab", { name: "Privacy" })).toHaveAttribute(
       "aria-selected",

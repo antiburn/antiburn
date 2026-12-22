@@ -17,14 +17,14 @@ impl Store {
     }
 
     /// Bind only the installation the caller observed. An account change must
-    /// retire it first. The association and its queued events commit together.
+    /// retire it first. Return the row ID of the new ID-only identify event.
     #[cfg(any(feature = "cloud", test))]
     pub(crate) fn bind_analytics_user(
         &self,
         user_id: &str,
         install_id: &str,
         session_id: &str,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         anyhow::ensure!(
             !user_id.trim().is_empty()
                 && !install_id.trim().is_empty()
@@ -48,15 +48,41 @@ impl Store {
                ELSE 0 END",
             params![user_id, install_id],
         )?;
+        let row = Self::insert_identify(&tx, user_id, install_id, session_id)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// A verified profile refresh does not bind historical events.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn queue_identify(
+        &self,
+        user_id: &str,
+        install_id: &str,
+        session_id: &str,
+    ) -> Result<i64> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let row = Self::insert_identify(&tx, user_id, install_id, session_id)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    #[cfg(any(feature = "cloud", test))]
+    fn insert_identify(
+        tx: &rusqlite::Transaction<'_>,
+        user_id: &str,
+        install_id: &str,
+        session_id: &str,
+    ) -> Result<i64> {
         let payload = serde_json::json!({
             "platform": "desktop",
             "anonymousId": install_id,
             "sessionId": session_id,
             "userId": user_id,
         });
-        Self::queue_analytics_event_in(&tx, "identify", &payload.to_string())?;
-        tx.commit()?;
-        Ok(())
+        Self::queue_analytics_event_in(tx, "identify", &payload.to_string())?;
+        Ok(tx.last_insert_rowid())
     }
 
     /// Leave already captured events attached to their original identities.

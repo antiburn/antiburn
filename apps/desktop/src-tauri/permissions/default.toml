@@ -46,7 +46,7 @@ permissions = [
   "allow-open-overlay-window",
   "allow-open-main-window-section",
   "allow-open-main-window-session",
-  "allow-open-privacy-policy",
+  "allow-open-privacy-guide",
   "allow-open-settings-window",
   "allow-popover-content-ready",
   "allow-post-sample-notification",

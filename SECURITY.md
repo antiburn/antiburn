@@ -46,9 +46,9 @@ what Antiburn stores and sends.
 - If you enable [model-based checks](docs/privacy-policy.md#model-based-checks),
   Antiburn can send selected session data to your chosen endpoint.
   Model requests exclude private thinking.
-- Official releases start with [product analytics](docs/analytics.md) on.
-  Analytics exclude transcripts and credentials. You can turn analytics off
-  in **Settings > Privacy**.
+- [Product analytics](docs/analytics.md) excludes message content and
+  credentials, but [Cloud account links](docs/analytics.md#account-links)
+  can include profile details.
 
 ## Supported versions
 
