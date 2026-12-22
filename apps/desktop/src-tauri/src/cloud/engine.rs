@@ -1141,8 +1141,12 @@ impl Engine {
         generation: u64,
         account_current: impl Fn() -> bool,
     ) -> Result<Option<(String, Listener, Attempt)>, Failure> {
-        self.refresh(now, account_current)?;
-        let session = self.session().ok_or(Failure::ReauthRequired)?;
+        self.refresh(now, account_current)
+            .inspect_err(|failure| log_sign_in_failure("restore_grant", *failure))?;
+        let session = self
+            .session()
+            .ok_or(Failure::ReauthRequired)
+            .inspect_err(|failure| log_sign_in_failure("restore_grant", *failure))?;
         if !session.needs_access_update() {
             return Ok(None);
         }

@@ -192,7 +192,8 @@ fn debug_loopback_http(url: &Url) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     Offline,
-    /// HTTP dispatch occurred. Only a replay-safe operation can use this delay.
+    /// HTTP dispatch occurred. A replay-safe operation can use this delay. A
+    /// refresh also uses it; see [`Failure::permits_refresh_retry`].
     Temporary {
         status: u16,
         retry_after: Option<i64>,

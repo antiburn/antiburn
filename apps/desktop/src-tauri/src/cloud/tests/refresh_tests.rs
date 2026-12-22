@@ -704,6 +704,20 @@ fn auth_warnings_contain_only_bounded_diagnostics() {
 
     captured.0.lock().unwrap().clear();
     let mut fixture = Fixture::new();
+    fixture.sign_in();
+    fixture.vault.fail_read.store(true, Ordering::Release);
+    tracing::subscriber::with_default(captured.clone(), || {
+        assert!(matches!(
+            fixture.engine.begin_access_update(200, 0, || true),
+            Err(Failure::Offline)
+        ));
+    });
+    let warning = single("Cloud sign-in could not start");
+    assert!(warning.contains("stage=\"restore_grant\""), "{warning}");
+    assert_no_private_data(&captured.0.lock().unwrap());
+
+    captured.0.lock().unwrap().clear();
+    let mut fixture = Fixture::new();
     fixture.vault.fail_read.store(true, Ordering::Release);
     tracing::subscriber::with_default(captured.clone(), || {
         assert!(matches!(
