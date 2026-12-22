@@ -390,9 +390,11 @@ successor requires sign-in. Desktop never sends a browser approval code a
 second time.
 
 An app version without this behavior cannot read a credential while a next
-proof is pending. That version also cannot start a new sign-in. To recover,
-open a version with this behavior and let it complete the refresh. The saved
-format is then unchanged, and the older version can read it. When Desktop
+proof is pending. That version also cannot start a new sign-in, and its
+sign-out cannot revoke the grant. To recover, open a version with this behavior
+and let it complete the refresh. The saved format is then unchanged, and the
+older version can read it. To revoke the grant instead, check active devices in
+web settings. When Desktop
 closes a connection, such as after a rejected refresh or sign-out, it also tries
 to remove the next proof.
 
