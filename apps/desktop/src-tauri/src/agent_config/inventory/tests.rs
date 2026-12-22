@@ -420,11 +420,23 @@ fn cached_root_detects_nested_additions_and_rejects_symlink_replacements() {
     let inventory = discover();
     assert_eq!(inventory.resources.len(), 1);
     assert_eq!(inventory.resources[0].canonical_name, "added");
-    assert!(inventory.issues.contains(&InventoryIssue {
-        kind: Some(ResourceKind::Skill),
-        scope: ResourceScope::Global,
-        reason: InventoryIssueReason::Config(ConfigUnavailableReason::SymlinkTarget),
-    }));
+    let uncached =
+        ResourceInventory::discover_with_skill_roots(&context, [], None, None, None).unwrap();
+    assert_eq!(inventory.issues, uncached.issues);
+    assert!(
+        inventory.issues.iter().any(|issue| matches!(
+            issue,
+            InventoryIssue {
+                kind: Some(ResourceKind::Skill),
+                scope: ResourceScope::Global,
+                reason: InventoryIssueReason::Config(
+                    ConfigUnavailableReason::UnsafePath | ConfigUnavailableReason::SymlinkTarget
+                ),
+            }
+        )),
+        "{:?}",
+        inventory.issues
+    );
 }
 
 #[test]

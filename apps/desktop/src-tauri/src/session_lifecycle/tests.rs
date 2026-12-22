@@ -2078,7 +2078,7 @@ fn sync_report_callers_are_the_pinned_list() {
         (
             "insights_worker.rs",
             include_str!("../insights_worker.rs"),
-            2,
+            3, // Published analysis, live analysis and display-only check updates.
         ),
         ("retention.rs", include_str!("../retention.rs"), 1),
         (
