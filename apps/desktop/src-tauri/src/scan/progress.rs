@@ -76,7 +76,10 @@ pub(super) async fn save_totals(
 ) -> anyhow::Result<usize> {
     let controller = app.state::<ScanController>();
     let records = &described.records;
-    if controller.cancelled() || matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
+    if incremental.io.cancelled()
+        || described.superseded_project_deferrals.is_some()
+        || matches!(trigger, ScanTrigger::SourceRefresh { .. })
+    {
         return Ok(records.len());
     }
     let indexed = if full {
@@ -90,18 +93,7 @@ pub(super) async fn save_totals(
     } else {
         None
     };
-    let mut totals = per_agent_totals(records);
-    if let Some(indexed) = &indexed {
-        for (agent, count, _) in &mut totals {
-            *count = indexed
-                .iter()
-                .find(|row| row.0 == *agent)
-                .map_or(0, |row| row.1);
-        }
-    }
-    if result.is_some() {
-        totals.retain(|(agent, ..)| agent != AgentKind::OpenCode.slug());
-    }
+    let mut totals = completed_totals(records, indexed.as_deref(), result);
     let mut progress = None;
     if let Some(OpenCodeResult::History(history, _)) = result {
         let (count, cursor) = if let Some(indexed) = &indexed {
@@ -151,6 +143,34 @@ pub(super) async fn save_totals(
     });
     let _ = app.emit(EVENT_PROGRESS, status.clone());
     Ok(status.gate.map_or(records.len(), |gate| gate.kept))
+}
+
+/// Only a full scan can infer zero from an absent index row. The history
+/// scheduler saves OpenCode separately when its last slice finishes.
+pub(super) fn completed_totals(
+    records: &[SessionRecord],
+    indexed: Option<&[(String, i64, Option<i64>)]>,
+    result: Option<&OpenCodeResult>,
+) -> Vec<(String, i64, Option<i64>)> {
+    let mut totals = per_agent_totals(records);
+    if let Some(indexed) = indexed {
+        for agent in AgentKind::ALL {
+            let slug = agent.slug();
+            let count = indexed
+                .iter()
+                .find(|row| row.0 == slug)
+                .map_or(0, |row| row.1);
+            if let Some(row) = totals.iter_mut().find(|row| row.0 == slug) {
+                row.1 = count;
+            } else {
+                totals.push((slug.to_owned(), count, None));
+            }
+        }
+    }
+    if result.is_some() {
+        totals.retain(|(agent, ..)| agent != AgentKind::OpenCode.slug());
+    }
+    totals
 }
 
 /// Replace the previous slice's count instead of adding overlapping pages.

@@ -33,8 +33,8 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(agent) DO UPDATE SET
                      last_completed_at = excluded.last_completed_at,
-                     cursor_epoch = MAX(COALESCE(scan_state.cursor_epoch, 0),
-                                        COALESCE(excluded.cursor_epoch, 0)),
+                     cursor_epoch = COALESCE(MAX(scan_state.cursor_epoch, excluded.cursor_epoch),
+                                             scan_state.cursor_epoch, excluded.cursor_epoch),
                      sessions_seen = excluded.sessions_seen",
                 params![agent, completed_at, cursor_epoch, seen],
             )?;

@@ -1,5 +1,62 @@
 use super::*;
 
+#[test]
+fn full_scan_updates_agents_without_records_and_preserves_cursors() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(home.path()).unwrap();
+    store.record_agent_scan("codex", Some(900), 3).unwrap();
+    store.record_agent_scan("claude-code", None, 2).unwrap();
+    store.record_agent_scan("opencode", Some(800), 4).unwrap();
+    store
+        .upsert_sessions(
+            &[
+                record("codex", "expired", Some(900)),
+                record("claude-code", "retained", Some(1100)),
+            ],
+            &[],
+        )
+        .unwrap();
+    let indexed = progress::indexed_totals(&store, 1000).unwrap();
+    let history = OpenCodeResult::History(Default::default(), None);
+    let totals = progress::completed_totals(&[], Some(&indexed), Some(&history));
+    let before = store.scan_state().unwrap();
+    assert!(!store.record_scan_totals(&totals, || true).unwrap());
+    assert_eq!(store.scan_state().unwrap(), before);
+    assert!(store.record_scan_totals(&totals, || false).unwrap());
+
+    let saved = |agent: &str| {
+        store
+            .lock()
+            .query_row(
+                "SELECT sessions_seen, cursor_epoch FROM scan_state WHERE agent = ?1",
+                [agent],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(saved("codex"), (0, Some(900)));
+    assert_eq!(saved("claude-code"), (1, None));
+    assert_eq!(saved("opencode"), (4, Some(800)));
+
+    let empty = progress::completed_totals(&[], Some(&[]), None);
+    assert!(store.record_scan_totals(&empty, || false).unwrap());
+    assert_eq!(saved("opencode"), (0, Some(800)));
+    assert_eq!(saved("claude-code"), (0, None));
+}
+
+#[test]
+fn scoped_scan_does_not_replace_probe_or_unseen_agent_totals() {
+    let records = [
+        record("codex", "new", Some(1200)),
+        record("opencode", "probe", Some(1300)),
+    ];
+    assert_eq!(
+        progress::completed_totals(&records, None, Some(&OpenCodeResult::Probe(true))),
+        vec![("codex".to_owned(), 1, Some(1200))]
+    );
+    assert!(progress::completed_totals(&[], None, None).is_empty());
+}
+
 #[tokio::test]
 async fn mixed_logs_count_each_admitted_session_once_across_restart() {
     let home = tempfile::tempdir().unwrap();
