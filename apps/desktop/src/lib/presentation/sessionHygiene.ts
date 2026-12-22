@@ -317,6 +317,8 @@ export function notAssessedReasonLabel(reason: InsightsNotAssessedReason): strin
   switch (reason) {
     case "noAssistantTurns":
       return "this check needs an assistant reply"
+    case "observedDepthWithinLimit":
+      return "recorded requests stayed within the depth limit, but some data is missing"
     case "capabilityMissing":
       return "this agent's logs don't record what this check needs"
     case "incompleteEvidence":

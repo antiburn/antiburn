@@ -343,6 +343,28 @@ fn joined_sqlite_usage_supplies_context_and_model_with_or_without_a_companion() 
         let first = evidence(&source);
         assert!(first.capabilities.token_classes && first.capabilities.cache_write_tokens);
         assert_eq!(report(first.clone()), report(evidence(&source)));
+        let mut accepted = first.clone();
+        accepted.provenance.source_acceptance =
+            antiburn_local::analysis::SourceAcceptance::AcceptedFull;
+        for detector in DetectorId::ALL {
+            assert_eq!(
+                antiburn_local::insights::clean_facts_complete(detector, &accepted),
+                matches!(
+                    detector,
+                    DetectorId::SessionsOverDepth | DetectorId::OldModelUsage
+                ),
+                "{detector:?}"
+            );
+        }
+        assert_eq!(
+            report(accepted.clone()).detectors[DetectorId::SessionsOverDepth.index()].clean,
+            1
+        );
+        accepted.coverage = EvidenceCoverage::Partial(CoverageReason::MalformedRecord);
+        assert_eq!(
+            report(accepted).detectors[DetectorId::SessionsOverDepth.index()].clean,
+            0
+        );
         assert!(matches!(first.coverage, EvidenceCoverage::Complete));
         assert!(
             matches!(first.context, EvidenceValue::Complete(context) if context.max_request_context_tokens == 10)

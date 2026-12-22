@@ -898,6 +898,48 @@ mod insights {
     }
 
     #[test]
+    fn partial_database_depth_reports_only_measured_requests() {
+        let mut capabilities = SourceCapabilities::antigravity();
+        capabilities.source_format = SourceFormat::AntigravitySqlite;
+        let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "antigravity".into(),
+            session_id: "partial".into(),
+            kind: SourceKind::Sqlite,
+            capabilities,
+        })
+        .evidence(&TurnFacts::default());
+        let catalogs = ReportCatalogs::default();
+        for depth in [0, 50_000, catalogs.depth_cap_tokens + 1] {
+            evidence.context = EvidenceValue::Partial {
+                observed: ContextEvidence {
+                    max_request_context_tokens: depth,
+                    top_depth_examples: vec![],
+                },
+                reason: antiburn_local::analysis::CoverageReason::Oversized,
+            };
+            let payload = SessionHygienePayload::for_evidence(
+                session_badges(&evidence, &catalogs),
+                &evidence,
+                &catalogs,
+                "ready",
+            );
+            let badge = payload
+                .badges
+                .iter()
+                .find(|b| b.id == "sessionOverdepth")
+                .unwrap();
+            assert_eq!(
+                badge.not_assessed_reason == Some("observedDepthWithinLimit"),
+                depth == 50_000
+            );
+            assert_eq!(
+                matches!(badge.status, SessionHygieneStatus::Finding),
+                depth > catalogs.depth_cap_tokens
+            );
+        }
+    }
+
+    #[test]
     fn opencode_badges_explain_missing_facts_and_read_failures_separately() {
         use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {

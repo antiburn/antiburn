@@ -313,6 +313,9 @@ fn source_supports_finding(detector: DetectorId, format: SourceFormat) -> bool {
 
 /// Only complete evidence from characterized sources can prove a clean result.
 pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite {
+        return antigravity_requests_complete(detector, evidence);
+    }
     !matches!(
         detector,
         DetectorId::UnusedSkills | DetectorId::UnusedMcpServers | DetectorId::UnusedBuiltInTools
@@ -328,6 +331,37 @@ pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) ->
             .clean
             .iter()
             .all(|fact| fact.state(evidence) == FactState::Complete)
+}
+
+/// Each Antigravity database holds one conversation. Its joined request
+/// rows supply depth without a separate transcript thread identifier.
+fn antigravity_requests_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    use crate::analysis::{SourceAcceptance, SourceKind};
+    if evidence.provenance.source_kind != SourceKind::Sqlite
+        || evidence.provenance.source_acceptance != SourceAcceptance::AcceptedFull
+        || evidence.coverage != EvidenceCoverage::Complete
+    {
+        return false;
+    }
+    let (EvidenceValue::Complete(counts), EvidenceValue::Complete(models)) =
+        (&evidence.eligibility, &evidence.models)
+    else {
+        return false;
+    };
+    if counts.assistant_turns == 0 || models.unattributed_turns != 0 {
+        return false;
+    }
+    match detector {
+        DetectorId::SessionsOverDepth => {
+            counts.depth_eligible_turns == counts.assistant_turns
+                && matches!(&evidence.context, EvidenceValue::Complete(context) if context.max_request_context_tokens > 0)
+        }
+        DetectorId::OldModelUsage => {
+            models.by_model.values().map(|m| m.turns).sum::<u64>() == counts.assistant_turns
+                && matches!(evidence.time_range, EvidenceValue::Complete(_))
+        }
+        _ => false,
+    }
 }
 
 /// A launch alone cannot rule out fast delegated work. Codex writes

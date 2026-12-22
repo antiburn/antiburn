@@ -290,6 +290,7 @@ fn source_formats_outside_the_clean_allowlist_deny_clean_with_synthetic_complete
                 | SourceFormat::OpenCodeJsonl
                 | SourceFormat::OpenCodeSqliteV1
                 | SourceFormat::OpenCodeSqliteV2
+                | SourceFormat::AntigravitySqlite
                 | SourceFormat::PiV3Jsonl
                 | SourceFormat::CopilotCliJsonl
         ) {

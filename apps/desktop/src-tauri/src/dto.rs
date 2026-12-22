@@ -2213,6 +2213,15 @@ fn session_badge_reason(
     evidence: &SessionEvidence,
 ) -> &'static str {
     use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+    // A finding would already have won above the depth limit. Report what
+    // the measured requests show without claiming a pass for missing rows.
+    if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite
+        && id == BadgeId::SessionOverdepth
+        && reason == NotAssessedReason::IncompleteEvidence
+        && observed(&evidence.context).is_some_and(|context| context.max_request_context_tokens > 0)
+    {
+        return "observedDepthWithinLimit";
+    }
     if evidence.capabilities.source_format == SourceFormat::ClaudeJsonl
         && evidence.coverage == EvidenceCoverage::Complete
         && matches!(&evidence.eligibility, EvidenceValue::Complete(counts)

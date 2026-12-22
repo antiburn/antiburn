@@ -278,6 +278,21 @@ describe("SessionStatusBar", () => {
     expect((await screen.findAllByText(/this check needs an assistant reply/))[0]).toBeVisible()
   })
 
+  it("shows measured depth without a pass when records are missing", () => {
+    const checks = [
+      {
+        ...CHECKS[0]!,
+        status: "notAssessed" as const,
+        title: "Session depth not assessed",
+        notAssessedReason: "observedDepthWithinLimit" as const,
+      },
+    ]
+    render(<SessionStatusBar checks={checks} evidenceState="ready" />)
+    const verdict = screen.getByLabelText(/Recorded depth within limit. 1 not assessed/)
+    expect(verdict).toHaveTextContent(/^Recorded depth within limit$/)
+    expect(verdict.querySelector('[data-burn-check-indicator="neutral"]')).not.toBeNull()
+  })
+
   it("distinguishes unsupported checks from limited evidence", () => {
     const noneAssessed = CHECKS.map((check) => ({
       ...check,

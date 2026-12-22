@@ -314,14 +314,13 @@ export function sessionBurnCheckPresentation(
           check.notAssessedReason === "capabilityMissing" ||
           check.notAssessedReason === "unsupportedEffort",
       )
-    const headline =
-      checks.length === 0
-        ? "No active session checks"
-        : unsupported
-          ? "Burn checks not supported"
-          : checks.every((check) => check.notAssessedReason === "noAssistantTurns")
-            ? "No assistant replies"
-            : "Limited session data"
+    let headline = "Limited session data"
+    if (checks.length === 0) headline = "No active session checks"
+    else if (unsupported) headline = "Burn checks not supported"
+    else if (checks.every((check) => check.notAssessedReason === "noAssistantTurns"))
+      headline = "No assistant replies"
+    else if (checks.some((check) => check.notAssessedReason === "observedDepthWithinLimit"))
+      headline = "Recorded depth within limit"
     return {
       ...base,
       state: unsupported ? "unsupported" : "notAssessed",
