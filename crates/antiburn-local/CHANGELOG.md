@@ -21,6 +21,14 @@ version and refuses the release if there is none.
 
 ### Changed
 
+- `SessionCoverageRecord` now has private fields for Codex launch evidence.
+  Replace struct literals with `SessionEvidenceAccumulator::coverage_record()`
+  after processing the source and its children.
+- Update exhaustive matches on `EvidenceObservation` to handle `CodexSpawnEnd`,
+  `CodexThreadIdentity`, `CodexOwnedChild` and `CodexJoinUnavailable`.
+- `TurnFacts` now requires `codex_request_depth_missing`. Use `query_turn_facts`
+  or set the field when a Codex assistant turn has output tokens but no
+  input, cache read or cache write tokens.
 - `ResumePoint` replaces `tail_hash` and `tail_len` with `prefix_digest`.
   If a snapshot's revision differs from `RESUME_SNAPSHOT_REVISION`, discard it
   and read the source again.
