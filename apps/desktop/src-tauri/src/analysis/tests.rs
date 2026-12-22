@@ -1703,13 +1703,14 @@ fn codex_child_priority_is_assessed_only_after_grouping() {
         let fast = DetectorId::OveruseOfFastMode;
         let premium = DetectorId::OverpoweredSubagents;
         let speed = assess_detector(fast, &evidence, &catalogs);
-        // The grouped turn proves delegated speed. It does not bind a model to the spawn call.
+        // The grouped turn proves delegated speed. The mismatched thread ID
+        // prevents binding the child model to the launch.
         let subagents = observed(&evidence.subagents);
         assert!(subagents.delegated_models.contains(model));
         assert!(subagents.children[0].observed_child_models.is_empty());
         assert_eq!(
             assess_detector(premium, &evidence, &catalogs),
-            FindingAssessment::Unavailable(FindingUnavailableReason::EvidenceContractIncomplete)
+            FindingAssessment::Unavailable(FindingUnavailableReason::IncompleteEvidence)
         );
         let badges = session_badges_with_selection(&evidence, &catalogs, &DetectorSelection::all());
         let status = |id| {
