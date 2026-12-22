@@ -2211,19 +2211,11 @@ fn hygiene_verdict(
             let revisions_are_current = row.parser_revision == Some(PARSER_REVISION)
                 && row.analyzer_revision == Some(ANALYZER_REVISION)
                 && row.evidence_schema_revision == Some(EVIDENCE_SCHEMA_REVISION);
-            // A session whose source grew a new generation, with the
-            // requeue not yet run or still pending, must not serve badges
-            // from the previous generation's evidence. This mirrors
-            // `CURRENT_EVIDENCE_PREDICATE` in `insights_report.rs`.
             let generation_is_current =
                 row.analyzed_generation.is_some() && row.analyzed_generation == source_generation;
             if !revisions_are_current || !generation_is_current {
-                // The session UI deliberately shows the previous
-                // generation's verdict while the requeue runs, marked
-                // "stale" so the caller knows it is not current.
-                // `CURRENT_EVIDENCE_PREDICATE` in `insights_report.rs` is
-                // unchanged: the report cohort still excludes stale
-                // evidence.
+                // The session view can show the last check. Reports and fixes
+                // still require current evidence.
                 return hygiene_payload_from_prior_evidence(
                     row.evidence_json.as_deref(),
                     "stale",

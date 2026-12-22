@@ -544,18 +544,12 @@ fn session_hygiene_omits_every_result_when_no_checks_are_enabled() {
     assert!(payload.unused_resources.is_none());
 }
 
-/// A stale view can retain findings. It cannot confirm an earlier pass.
-fn badge_signature(payload: &SessionHygienePayload) -> Vec<String> {
-    payload
-        .badges
-        .iter()
-        .filter(|badge| badge.status == crate::dto::SessionHygieneStatus::Finding)
-        .map(|badge| badge.id.to_owned())
-        .collect()
+fn badge_signature(payload: &SessionHygienePayload) -> serde_json::Value {
+    serde_json::to_value(&payload.badges).unwrap()
 }
 
 #[test]
-fn dated_assessments_preserve_findings_and_require_rechecks_for_prior_passes() {
+fn dated_assessments_preserve_findings_and_prior_passes() {
     use crate::dto::SessionHygieneStatus;
     use antiburn_local::insights::{BadgeId, BadgeStatus, SessionBadge};
     let payload = SessionHygienePayload::for_evidence(
@@ -574,7 +568,7 @@ fn dated_assessments_preserve_findings_and_require_rechecks_for_prior_passes() {
         "stale",
     );
     assert_eq!(payload.badges[0].status, SessionHygieneStatus::Finding);
-    assert_eq!(payload.badges[1].status, SessionHygieneStatus::NotAssessed);
+    assert_eq!(payload.badges[1].status, SessionHygieneStatus::Clean);
     assert!(payload.unused_resources.is_none());
 }
 
@@ -594,12 +588,6 @@ fn session_hygiene_serves_the_last_verdict_while_old_revisions_recompute() {
 
     assert_eq!(stale_payload.evidence_state, "stale");
     assert_eq!(stale_payload.checked_at_epoch, Some(1));
-    assert!(
-        stale_payload
-            .badges
-            .iter()
-            .all(|badge| badge.status != crate::dto::SessionHygieneStatus::Clean)
-    );
     assert_eq!(
         badge_signature(&stale_payload),
         badge_signature(&fresh_payload),

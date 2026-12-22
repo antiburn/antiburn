@@ -871,6 +871,33 @@ mod insights {
     }
 
     #[test]
+    fn claude_badges_require_complete_nonempty_evidence_to_report_no_assistant_turns() {
+        use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+        let reason = |evidence: &SessionEvidence| {
+            session_badge_reason(
+                BadgeId::ModelOverthinking,
+                NotAssessedReason::SignalMissing,
+                evidence,
+            )
+        };
+        let mut facts = TurnFacts::default();
+        let source = SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "claude-code".into(),
+            session_id: "user-only".into(),
+            kind: SourceKind::Jsonl,
+            capabilities: SourceCapabilities::claude(),
+        });
+        assert_eq!(reason(&source.evidence(&facts)), "signalMissing");
+        facts.eligibility.turns = 1;
+        let mut evidence = source.evidence(&facts);
+        assert_eq!(reason(&evidence), "noAssistantTurns");
+        evidence.coverage = EvidenceCoverage::Partial(CoverageReason::IncompleteTail);
+        assert_eq!(reason(&evidence), "signalMissing");
+        facts.eligibility.assistant_turns = 1;
+        assert_eq!(reason(&source.evidence(&facts)), "signalMissing");
+    }
+
+    #[test]
     fn opencode_badges_explain_missing_facts_and_read_failures_separately() {
         use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {

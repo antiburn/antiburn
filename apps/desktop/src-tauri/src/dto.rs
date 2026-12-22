@@ -1780,6 +1780,8 @@ pub struct SessionHygieneBadgePayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHygienePayload {
+    /// For `stale` evidence these results describe the last check only.
+    /// A clean badge makes no claim about later session activity.
     pub badges: Vec<SessionHygieneBadgePayload>,
     pub evidence_state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2211,6 +2213,13 @@ fn session_badge_reason(
     evidence: &SessionEvidence,
 ) -> &'static str {
     use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+    if evidence.capabilities.source_format == SourceFormat::ClaudeJsonl
+        && evidence.coverage == EvidenceCoverage::Complete
+        && matches!(&evidence.eligibility, EvidenceValue::Complete(counts)
+            if counts.turns > 0 && counts.assistant_turns == 0)
+    {
+        return "noAssistantTurns";
+    }
     if evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2 {
         return not_assessed_reason_str(reason);
     }
@@ -2314,11 +2323,7 @@ impl SessionHygienePayload {
         Self {
             badges: badges
                 .into_iter()
-                .map(|mut badge| {
-                    if evidence_state == "stale" && matches!(badge.status, BadgeStatus::Clean) {
-                        badge.status =
-                            BadgeStatus::NotAssessed(NotAssessedReason::IncompleteEvidence);
-                    }
+                .map(|badge| {
                     let details = if matches!(badge.status, BadgeStatus::Finding) {
                         finding_evidence(badge.id, evidence, catalogs)
                     } else {

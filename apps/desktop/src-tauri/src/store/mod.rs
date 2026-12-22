@@ -2801,13 +2801,20 @@ impl Store {
         let remediation_secret = (completion.status == PublishedEvidence::Ready)
             .then(|| self.provider_account_secret())
             .transpose()?;
-        let current = attempt.is_none_or(|attempt| attempt.source_is_current(&record.key));
+        let checked = attempt.map(|attempt| (attempt, attempt.source_match(&record.key)));
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
-        if let Some(attempt) = attempt
-            && (!current || !self.assessment_is_current(&transaction, &record.key, attempt)?)
+        if let Some((attempt, source)) = checked
+            && (source != v2_assessment::SourceMatch::Exact
+                || !self.assessment_is_current(&transaction, &record.key, attempt)?)
         {
-            self.reject_v2_publication(&transaction, &record.key, completion.claim_fence, attempt)?;
+            self.reject_v2_publication(
+                &transaction,
+                &record.key,
+                completion.claim_fence,
+                attempt,
+                source,
+            )?;
             transaction.commit()?;
             return Ok(false);
         }

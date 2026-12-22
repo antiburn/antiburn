@@ -110,6 +110,43 @@ fn displayed(store: &Store, key: &SessionKey) -> SessionHygienePayload {
 }
 
 #[test]
+fn opencode_v1_preserves_dated_results_only_while_the_database_matches() {
+    let family = Family::new();
+    let key = SessionKey::new("native", "opencode", "ses_v1");
+    let mut row = record("ses_v1");
+    row.key = key.clone();
+    row.source_kind = "providerDb".into();
+    row.source_label = "opencode:ses_v1".into();
+    row.source_fingerprint = None;
+    row.activity_cursor = format!(
+        "opencode-admission-v2:{}",
+        serde_json::json!([family.path, "ses_v1", family.identity, "revision"])
+    );
+    let store = store();
+    store.upsert_sessions(&[row], &["opencode"]).unwrap();
+    let evidence = SessionEvidenceAccumulator::new(EvidenceSource {
+        agent: key.agent.clone(),
+        session_id: key.session_id.clone(),
+        kind: SourceKind::Sqlite,
+        capabilities: SourceCapabilities::opencode(),
+    })
+    .evidence(&TurnFacts::default());
+    store.lock().execute(
+        "UPDATE session_evidence SET evidence_json = ?1, analyzed_at_epoch = 1, published_fence = 0",
+        [serde_json::to_string(&evidence).unwrap()],
+    ).unwrap();
+    let payload = displayed(&store, &key);
+    assert_eq!(payload.evidence_state, "stale");
+    assert_eq!(payload.checked_at_epoch, Some(1));
+    assert_eq!(payload.wait_reason, Some("fingerprint"));
+    assert!(!payload.badges.is_empty());
+    replace_file(&family.path);
+    let payload = displayed(&store, &key);
+    assert_eq!(payload.evidence_state, "failed");
+    assert!(payload.badges.is_empty());
+}
+
+#[test]
 fn opencode_progress_prepares_one_state_query_per_page_shape() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -214,6 +251,49 @@ async fn run(store: &Store, now: i64, before_publish: impl FnOnce() + Send + 'st
 }
 
 #[tokio::test]
+async fn a_new_claim_during_a_page_read_keeps_the_last_check_for_the_same_family() {
+    let family = Family::new();
+    let store = store();
+    let key = family.admit(&store, "ses_parent", 1);
+    family.confirm(&store, &key, 1);
+    assert!(run(&store, 1, || {}).await);
+    let keys = std::slice::from_ref(&key);
+    let rows = store.hygiene_page(keys).unwrap();
+    let mut payload = displayed(&store, &key);
+    assert_eq!(payload.evidence_state, "ready");
+    let badges = serde_json::to_value(&payload.badges).unwrap();
+    family
+        .writer
+        .execute(
+            "UPDATE session_message SET time_updated = 2000 WHERE id = 'message_ses_parent'",
+            [],
+        )
+        .unwrap();
+    family.admit(&store, "ses_parent", 32);
+    store
+        .claim_next_evidence_by_recency(&["opencode"], 32, LEASE_SECS)
+        .unwrap()
+        .unwrap();
+    store
+        .hygiene_progress(
+            keys,
+            &rows,
+            store.check_preferences_revision().unwrap(),
+            std::slice::from_mut(&mut payload),
+        )
+        .unwrap();
+    assert_eq!(payload.evidence_state, "stale");
+    assert_eq!(payload.wait_reason, Some("snapshot"));
+    assert_eq!(payload.checked_at_epoch, Some(1));
+    assert_eq!(serde_json::to_value(payload.badges).unwrap(), badges);
+    assert!(payload.unused_resources.is_none());
+    assert_eq!(
+        store.evidence(&key).unwrap().unwrap().status,
+        EvidenceStatus::Processing
+    );
+}
+
+#[tokio::test]
 async fn continuous_wal_edits_do_not_postpone_assessments_or_publish_unverified_rows() {
     let family = Family::new();
     let state = tempfile::tempdir().unwrap();
@@ -225,6 +305,7 @@ async fn continuous_wal_edits_do_not_postpone_assessments_or_publish_unverified_
     let mut observed = 0;
     let mut longest = 0;
     let mut waiting = 0;
+    let mut last_badges = None;
     for now in (0..43_200).step_by(5) {
         if now == 21_600 {
             drop(store);
@@ -257,12 +338,7 @@ async fn continuous_wal_edits_do_not_postpone_assessments_or_publish_unverified_
         let payload = displayed(&store, &parent);
         assert_eq!(payload.evidence_state, "stale");
         assert_eq!(payload.checked_at_epoch, Some(now));
-        assert!(
-            payload
-                .badges
-                .iter()
-                .all(|badge| badge.status != SessionHygieneStatus::Clean)
-        );
+        last_badges = Some(payload.badges);
         assert!(payload.unused_resources.is_none());
         longest = longest.max(now - last.unwrap_or(0));
         last = Some(now);
@@ -288,6 +364,10 @@ async fn continuous_wal_edits_do_not_postpone_assessments_or_publish_unverified_
             .unwrap()
             .published_fence
             .is_some()
+    );
+    assert_eq!(
+        serde_json::to_value(last_badges.unwrap()).unwrap(),
+        serde_json::to_value(displayed(&store, &parent).badges).unwrap()
     );
     assert!(!run(&store, 43_320, || {}).await);
 }
@@ -656,6 +736,11 @@ async fn data_only_wal_commit_after_read_rechecks_the_entire_family() {
             assert!(row.published_fence.is_none() && row.evidence_json.is_none());
             assert_eq!(row.status, EvidenceStatus::Pending);
             assert_eq!(row.next_attempt_at_epoch, Some(31));
+            let payload = displayed(&store, &key);
+            assert_eq!(payload.evidence_state, "stale");
+            assert_eq!(payload.checked_at_epoch, Some(1));
+            assert_eq!(payload.retry_at_epoch, Some(31));
+            assert!(payload.unused_resources.is_none());
         } else {
             assert!(row.published_fence.is_some());
         }

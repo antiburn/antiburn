@@ -1,4 +1,4 @@
-//! Dated V2 findings belong to the session view only. Never put them in
+//! Dated V2 results belong to the session view only. Never put them in
 //! session_evidence, the report, or the tool result delivery tables.
 
 use super::selected_source::OpenCodeDatabaseBinding;
@@ -69,30 +69,45 @@ pub(super) fn same_family(previous: &str, current: &str, id: &str) -> bool {
             .is_some_and(|stamp| revision(current).as_deref().and_then(family) == Some(stamp))
 }
 
+/// Only an exact match permits publication. A change within the same
+/// family leaves the completed check available for display.
+#[derive(PartialEq, Eq)]
+pub(super) enum SourceMatch {
+    Exact,
+    SameFamily,
+    Unverified,
+}
+
 impl Attempt {
-    pub(super) fn source_is_current(&self, key: &SessionKey) -> bool {
+    pub(super) fn source_match(&self, key: &SessionKey) -> SourceMatch {
         use antiburn_local::discovery::agents::opencode::db_session_fingerprint_snapshot_with_identity;
         let Some(observed) = self.snapshot.observation.get() else {
-            return false;
+            return SourceMatch::Unverified;
         };
         let binding = &self.scope.binding;
         if !binding.matches_file() {
-            return false;
+            return SourceMatch::Unverified;
         }
         if observed.unchanged() {
-            return true;
+            return SourceMatch::Exact;
         }
         // Admission samples recent headers. Older rows and data-only edits
         // require a full family hash after any intervening database write.
-        db_session_fingerprint_snapshot_with_identity(
+        let Some((revision, (hash, rows))) = db_session_fingerprint_snapshot_with_identity(
             &binding.database_path,
             key.provider_session_id(),
             &binding.file_identity,
             &|| false,
-        )
-        .is_some_and(|(revision, (hash, rows))| {
-            revision == self.revision && observed.fingerprint == format!("sv1:db:{hash}:{rows}")
-        })
+        ) else {
+            return SourceMatch::Unverified;
+        };
+        if revision == self.revision && observed.fingerprint == format!("sv1:db:{hash}:{rows}") {
+            SourceMatch::Exact
+        } else if family(&revision) == Some(self.scope.family.as_str()) {
+            SourceMatch::SameFamily
+        } else {
+            SourceMatch::Unverified
+        }
     }
 
     /// Validate the current file after reading. A new activity revision
@@ -226,10 +241,13 @@ impl Store {
         key: &SessionKey,
         fence: i64,
         attempt: &Attempt,
+        source: SourceMatch,
     ) -> Result<()> {
-        let mut cache = self.assessments.lock().expect("assessment lock");
-        if cache.rows.get(key).is_some_and(|row| row.fence == fence) {
-            cache.rows.remove(key);
+        if source != SourceMatch::SameFamily || !self.assessment_is_current(tx, key, attempt)? {
+            let mut cache = self.assessments.lock().expect("assessment lock");
+            if cache.rows.get(key).is_some_and(|row| row.fence == fence) {
+                cache.rows.remove(key);
+            }
         }
         Self::discard_v2_attempt(tx, key, fence, attempt)
     }
@@ -335,7 +353,7 @@ impl Store {
     }
 
     /// Return true only for the original, strict claim. Otherwise discard
-    /// the staged turn rows and retain at most one dated set of findings.
+    /// the staged turn rows and retain at most one dated set of results.
     pub(crate) fn finish_v2_snapshot(
         &self,
         claim: &EvidenceClaim,
@@ -476,11 +494,20 @@ impl Store {
         payload: &mut SessionHygienePayload,
     ) {
         let binding_missing = state.as_ref().is_some_and(|state| {
-            state.v2
-                && state.cursor.as_deref().is_some_and(|cursor| {
-                    OpenCodeDatabaseBinding::from_activity_cursor(cursor, key.provider_session_id())
-                        .is_none_or(|binding| !binding.matches_file())
-                })
+            (state.v2 && state.cursor.is_some() || state.pending && state.path.is_some())
+                && state
+                    .cursor
+                    .as_deref()
+                    .and_then(|cursor| {
+                        OpenCodeDatabaseBinding::from_activity_cursor(
+                            cursor,
+                            key.provider_session_id(),
+                        )
+                    })
+                    .is_none_or(|binding| {
+                        binding.database_path.to_str() != state.path.as_deref()
+                            || !binding.matches_file()
+                    })
         });
         let mut cache = self.assessments.lock().expect("assessment lock");
         let Some(state) = state else {
@@ -493,7 +520,11 @@ impl Store {
             || state.status.as_deref() != row.map(|row| row.status.as_str())
         {
             payload.wait_for("snapshot");
-            return;
+            // A new claim can start while the session view computes badges.
+            // Only a snapshot bound to the new scope can survive this race.
+            if !state.v2 || !matches!(state.status.as_deref(), Some("pending" | "processing")) {
+                return;
+            }
         }
         if binding_missing || state.pending && state.retry == Some(i64::MAX) {
             cache.rows.remove(key);
@@ -504,18 +535,17 @@ impl Store {
             && !matches!(state.status.as_deref(), Some("processing" | "failed"))
             && payload.wait_reason.is_none()
         {
-            payload.wait_for("fingerprint");
+            if !state.v2 && state.path.is_some() && payload.evidence_state == "stale" {
+                payload.wait_reason = Some("fingerprint");
+            } else {
+                payload.wait_for("fingerprint");
+            }
             if !state.v2 {
                 payload.retry_at_epoch = state.retry;
             }
         }
         if !state.v2 {
             cache.rows.remove(key);
-            return;
-        }
-        if state.cursor.is_some() && state.path.is_none() {
-            cache.rows.remove(key);
-            payload.unavailable();
             return;
         }
         if payload.evidence_state == "failed" {
