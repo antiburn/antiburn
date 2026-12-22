@@ -707,6 +707,62 @@ fn provider_routes_from_the_reader_fail_closed_for_custom_and_invalid_providers(
 }
 
 #[test]
+fn configuration_updates_change_effort_for_subsequent_requests() {
+    let usage = |tokens: u64| {
+        let mut record = provider_usage();
+        record["payload"]["info"]["last_token_usage"]["input_tokens"] = json!(tokens);
+        record
+    };
+    let input = provider_input(vec![
+        json!({"type":"turn_context","payload":{"model":"gpt-5.6","effort":"low"}}),
+        usage(300),
+        json!({"type":"response_item","ordinal":2,"metadata":{"client_authored":true},
+            "payload":{"type":"configuration_update","reasoning":{"effort":"high"}}}),
+        usage(400),
+        json!({"type":"response_item","payload":{"type":"configuration_update",
+            "reasoning":{"effort":"model-specific"}}}),
+        usage(500),
+    ]);
+    let (coverage, reasons, streamed) = collect(&input);
+    assert_eq!(coverage, RecordCoverage::Complete);
+    assert!(reasons.is_empty());
+    assert_eq!(
+        streamed.events,
+        reader_for("codex").normalize(&input).unwrap().events
+    );
+    assert_eq!(
+        streamed
+            .events
+            .iter()
+            .map(|event| event.thinking_mode.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("low"), Some("high"), Some("model-specific")]
+    );
+    let (evidence, _) = composite(&input);
+    assert_eq!(evidence.coverage, EvidenceCoverage::Complete);
+    assert!(evidence.diagnostics.unrecognized_types.is_empty());
+}
+
+#[test]
+fn malformed_or_mixed_configuration_updates_keep_coverage_partial() {
+    for reasoning in [
+        json!({}),
+        json!({"effort":null}),
+        json!({"effort":" "}),
+        json!({"effort":"high","usage":{"input_tokens":1}}),
+    ] {
+        let input = provider_input(vec![
+            json!({"type":"turn_context","payload":{"model":"gpt-5.6","effort":"low"}}),
+            json!({"type":"response_item","payload":{"type":"configuration_update","reasoning":reasoning}}),
+            provider_usage(),
+        ]);
+        let (coverage, _, streamed) = collect(&input);
+        assert_eq!(coverage, RecordCoverage::Partial);
+        assert!(streamed.events[0].thinking_mode.is_none());
+    }
+}
+
+#[test]
 fn provider_effort_and_tier_changes_stay_on_their_own_requests() {
     let input = provider_input(vec![
         json!({"type":"session_meta","payload":{"model_provider":"openai"}}),

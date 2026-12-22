@@ -1433,6 +1433,10 @@ impl CodexStreamState {
         if !usage_is_owned {
             return;
         }
+        if record_type == Some("response_item") && payload_type == Some("configuration_update") {
+            self.current_thinking_mode = configuration_effort(value).and_then(codex_control_value);
+            return;
+        }
         if settings
             && value
                 .pointer("/payload/thread_settings/service_tier")
@@ -1943,7 +1947,23 @@ fn is_spawn_agent_call(
 /// the scalar-key scan for those two names only.
 fn is_recognized_eventless(record: &Value) -> bool {
     is_protocol_record(record["type"].as_str(), record["payload"]["type"].as_str())
+        || configuration_effort(record).is_some()
         || is_tool_declaration(record)
+}
+
+/// Codex applies this control at its position in history. Models can define
+/// their own effort names. Keep unexpected evidence visible to the strict scan.
+fn configuration_effort(record: &Value) -> Option<&Value> {
+    let payload = &record["payload"];
+    let reasoning = &payload["reasoning"];
+    let effort = &reasoning["effort"];
+    (record["type"] == "response_item"
+        && payload["type"] == "configuration_update"
+        && is_control_envelope(record)
+        && payload.as_object()?.len() == 2
+        && reasoning.as_object()?.len() == 1
+        && !effort.as_str()?.trim().is_empty())
+    .then_some(effort)
 }
 
 /// Developer tool schemas describe available tools. They are not calls.
@@ -1953,20 +1973,7 @@ fn is_tool_declaration(record: &Value) -> bool {
     record["type"] == "response_item"
         && payload["type"] == "additional_tools"
         && payload["role"] == "developer"
-        && declaration_fields(
-            record,
-            &["type", "timestamp", "id", "payload", "ordinal", "metadata"],
-        )
-        && record.get("metadata").is_none_or(|metadata| {
-            declaration_fields(
-                metadata,
-                &[
-                    "client_authored",
-                    "history_sequence",
-                    "sampled_through_sequence",
-                ],
-            )
-        })
+        && is_control_envelope(record)
         && declaration_fields(payload, &["type", "role", "id", "tools"])
         && payload["tools"].as_array().is_some_and(|groups| {
             groups.iter().all(|group| {
@@ -1977,6 +1984,22 @@ fn is_tool_declaration(record: &Value) -> bool {
                         .is_some_and(|tools| tools.iter().all(is_declared_tool))
             })
         })
+}
+
+fn is_control_envelope(record: &Value) -> bool {
+    declaration_fields(
+        record,
+        &["type", "timestamp", "id", "payload", "ordinal", "metadata"],
+    ) && record.get("metadata").is_none_or(|metadata| {
+        declaration_fields(
+            metadata,
+            &[
+                "client_authored",
+                "history_sequence",
+                "sampled_through_sequence",
+            ],
+        )
+    })
 }
 
 fn declaration_fields(value: &Value, allowed: &[&str]) -> bool {
@@ -2243,6 +2266,7 @@ const CODEX_SCALAR_EVIDENCE_KEYS: &[&str] = &[
 /// through a `(type, payload.type)` combination `record_to_event` does not
 /// (yet) match.
 const CODEX_DISPATCHED_TYPES: &[&str] = &[
+    "configuration_update",
     "message",
     "reasoning",
     "function_call_output",
@@ -3958,7 +3982,8 @@ mod tests {
         // Per-turn effort coverage replaces the session-wide effort flag.
         // The launch join reads only protocol fields on known event types.
         // The ownership check uses the existing session header and fork fields.
-        const EXPECTED_FINGERPRINT: u64 = 15_383_798_236_947_723_326;
+        // Only the exact configuration update shape can supply nested effort.
+        const EXPECTED_FINGERPRINT: u64 = 5_064_105_450_883_755_312;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
