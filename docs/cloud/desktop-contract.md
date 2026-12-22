@@ -553,7 +553,11 @@ contract](opencode.md). V1 and unsafe or unsupported stores cannot upload.
 Desktop lists up to 64 stores per page and keeps the directory open for the
 next page. There is no fixed total. After a restart, Desktop lists the stores
 again and skips stores that finished in the interrupted round. It matches
-store identities because directory order can change.
+store identities because directory order can change. If a page takes eight
+seconds, Desktop finishes the current read and resumes at the next entry.
+If a single store identity check takes eight seconds, Desktop reports a
+source access gap and continues with other approved stores. It waits for
+a later check before adding new stores to the folder rules.
 
 Claude Code can create a project store after you approve a folder. Desktop
 checks the store identity, saved folder, account and workspace access before

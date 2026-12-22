@@ -4,6 +4,97 @@ use rusqlite::Connection;
 use std::fs;
 
 #[tokio::test]
+async fn slow_lookup_keeps_verified_stores_and_resumes_before_extending_approvals() {
+    use antiburn_cloud_sync::policy::{FolderChoice, FolderRoutes, Workspace};
+    use std::cell::Cell;
+    use tokio::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&temp);
+    let store = Store::open(&profile).unwrap();
+    let _queue = super::super::open_queue(crate::store::database_path(&profile))
+        .await
+        .unwrap();
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let mut roots = VecDeque::new();
+    let mut scopes = Vec::new();
+    for name in ["a-approved", "b-slow", "c-approved", "d-new"] {
+        let path = profile.join(name);
+        fs::create_dir(&path).unwrap();
+        scopes.push(scope_at(&owner, SourceKind::ClaudeJsonl, &path).unwrap());
+        roots.push_back(SourceSelection {
+            source_kind: SourceKind::ClaudeJsonl,
+            path: path.to_str().unwrap().into(),
+        });
+    }
+    let approved = BTreeSet::from([scopes[0].clone(), scopes[2].clone()]);
+    let choice = FolderChoice {
+        id: "folder".into(),
+        parent: None,
+        decision: FolderDecision::Approved {
+            workspace: Workspace {
+                owner: owner.clone(),
+                id: "personal".into(),
+                membership_generation: None,
+            },
+            source_scopes: approved.clone(),
+            inherited: false,
+            routes: FolderRoutes::Full { origin: None },
+        },
+    };
+    let policy = PolicySnapshot {
+        revision: 1,
+        choices: [(choice.id.clone(), choice)].into(),
+        approvals: Vec::new(),
+    };
+    let generation = store.repository_policy_snapshot().unwrap().generation;
+    for slow in [true, true, false] {
+        let mut inventory = Inventory::new(HashSet::new(), generation);
+        let mut discovery = RootDiscovery::synthetic(roots.clone());
+        let mut visited = Vec::new();
+        for _ in 0..2 {
+            let budget = Cell::new(true);
+            let page = discovery
+                .next_page(&BTreeSet::new(), &|| true, &|| budget.get(), &mut |root| {
+                    visited.push(root.clone());
+                    let mut deadline = Instant::now() + INVENTORY_TIMEOUT;
+                    if slow && root == &roots[1] {
+                        budget.set(false);
+                        deadline = Instant::now();
+                    }
+                    inventory.lookup_scope(&store, &owner, root, &|| true, deadline)
+                })
+                .unwrap();
+            inventory.admit_page(&store, &owner, page).unwrap();
+            if !inventory.coverage.discovering {
+                break;
+            }
+            assert_eq!(inventory.roots.len(), 1);
+            assert!(!inventory.can_save_scopes());
+        }
+        assert_eq!(visited, Vec::from(roots.clone()));
+        assert!(!inventory.coverage.discovering);
+        assert_eq!(
+            inventory.coverage.gaps.contains(&CoverageGap::SourceAccess),
+            slow
+        );
+        assert_eq!(inventory.roots.contains_key(&scopes[1]), !slow);
+        assert!(
+            approved
+                .iter()
+                .all(|scope| inventory.roots.contains_key(scope))
+        );
+        assert!(inventory.projects.contains(&scopes[3]));
+        assert_eq!(inventory.can_save_scopes(), !slow);
+        assert_eq!(inventory.approved_project_homes(&policy).is_ok(), !slow);
+    }
+}
+
+#[tokio::test]
 async fn project_directory_replacement_cannot_extend_an_approval() {
     let temp = tempfile::tempdir().unwrap();
     let profile = crate::cloud::tests::desktop_profile(&temp);

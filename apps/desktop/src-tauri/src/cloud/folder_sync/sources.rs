@@ -53,7 +53,7 @@ pub(super) struct RootPage {
 }
 
 impl RootDiscovery {
-    #[cfg(all(test, debug_assertions))]
+    #[cfg(test)]
     pub(super) fn synthetic(ready: VecDeque<SourceSelection>) -> Self {
         Self {
             home: None,
@@ -94,11 +94,13 @@ impl RootDiscovery {
     /// supplies the saved ID for an authorized root, including an empty store.
     /// `None` excludes the root. A lookup error leaves a gap. Native save and
     /// sync must use the same registry. Discard this cursor when authority or
-    /// its exclusion set changes.
+    /// its exclusion set changes. When the page budget expires, keep unread
+    /// entries for the next turn. Only a change in authority cancels the pass.
     pub(super) fn next_page(
         &mut self,
         excluded: &BTreeSet<SourceSelection>,
         current: &dyn Fn() -> bool,
+        within_budget: &dyn Fn() -> bool,
         scope_for: &mut dyn FnMut(&SourceSelection) -> Result<Option<String>, Error>,
     ) -> Result<RootPage, Error> {
         require_current(current)?;
@@ -120,11 +122,11 @@ impl RootDiscovery {
         if self.ready.is_empty() {
             if !self.cursor.complete() {
                 require_current(current)?;
-                self.cursor.advance(current);
+                self.cursor.advance(&|| current() && within_budget());
                 self.ready.extend(std::mem::take(&mut self.cursor.roots));
                 self.partial |= self.cursor.partial;
             }
-            let (roots, partial) = self.claude.advance(current)?;
+            let (roots, partial) = self.claude.advance(&|| current() && within_budget());
             self.ready.extend(roots);
             self.partial |= partial;
         }
@@ -139,8 +141,15 @@ impl RootDiscovery {
             }
         }
         let mut roots = Vec::new();
-        for selection in selections {
+        while let Some(selection) = selections.pop_first() {
             require_current(current)?;
+            if !within_budget() {
+                for pending in selections.into_iter().rev() {
+                    self.ready.push_front(pending);
+                }
+                self.ready.push_front(selection);
+                break;
+            }
             match scope_for(&selection) {
                 Ok(Some(source_scope_id)) if valid_scope_id(&source_scope_id) => {
                     roots.push(RootScope {
@@ -200,14 +209,13 @@ impl ClaudeRoots {
 
     /// Visit exact project children and nested Desktop project directories.
     /// Keep a stack bounded by the provider layout's maximum depth.
-    fn advance(
-        &mut self,
-        current: &dyn Fn() -> bool,
-    ) -> Result<(Vec<SourceSelection>, bool), Error> {
+    fn advance(&mut self, scanning: &dyn Fn() -> bool) -> (Vec<SourceSelection>, bool) {
         let mut roots = Vec::new();
         let mut partial = false;
         for _ in 0..CLAUDE_ROOT_VISITS {
-            require_current(current)?;
+            if !scanning() {
+                break;
+            }
             if let Some((path, layout)) = self.pending.pop_front() {
                 match SourceDirectoryEntries::open(&path)
                     .and_then(|entries| Ok((entries.generation()?, entries)))
@@ -269,7 +277,7 @@ impl ClaudeRoots {
                 ClaudeLayout::Desktop(_) => {}
             }
         }
-        Ok((roots, partial))
+        (roots, partial)
     }
 }
 

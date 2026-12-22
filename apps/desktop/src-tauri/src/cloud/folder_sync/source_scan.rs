@@ -55,6 +55,7 @@ pub(super) struct Inventory {
     pub(super) coverage: Coverage,
     pub(super) local_generation: u64,
     pub(super) projects: BTreeSet<String>,
+    store_timed_out: bool,
     project_homes: BTreeMap<String, String>,
     ignored: Arc<HashSet<String>>,
 }
@@ -68,8 +69,39 @@ impl Inventory {
             ignored: Arc::new(ignored),
             local_generation,
             projects: BTreeSet::new(),
+            store_timed_out: false,
             project_homes: BTreeMap::new(),
         }
+    }
+
+    /// Give each store a full lookup budget, even near the end of a page.
+    /// A timeout leaves the store out of this pass and blocks new approvals.
+    fn lookup_scope(
+        &mut self,
+        store: &Store,
+        owner: &PolicyOwner,
+        root: &SourceSelection,
+        current: &dyn Fn() -> bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<String>, Error> {
+        let path = Path::new(&root.path);
+        if is_ignored(path, &self.ignored) {
+            return Ok(None);
+        }
+        let scope = if antiburn_local::discovery::source_path_access(path).is_allowed() {
+            store_keys(owner, root.source_kind, path).and_then(|keys| {
+                super::store_migration::adopt(store, owner, keys.stable, keys.legacy, &|| {
+                    current() && tokio::time::Instant::now() < deadline
+                })
+            })
+        } else {
+            Err(Error::InvalidSource)
+        };
+        if tokio::time::Instant::now() >= deadline {
+            self.store_timed_out = true;
+            return Err(Error::Busy);
+        }
+        scope.map(Some)
     }
 
     /// Register the verified project locations in a single page transaction.
@@ -128,6 +160,11 @@ impl Inventory {
         Ok(())
     }
 
+    /// An interrupted identity check cannot supply a new set of grants.
+    pub(super) fn can_save_scopes(&self) -> bool {
+        !self.store_timed_out && !self.coverage.discovering
+    }
+
     /// Old approvals contain opaque IDs. Until every ID is accounted for, a
     /// first-seen path might be a replacement for a missing approved store.
     /// Only a surviving sibling approved for this folder proves its home.
@@ -135,6 +172,9 @@ impl Inventory {
         &self,
         policy: &PolicySnapshot,
     ) -> Result<BTreeMap<String, BTreeSet<String>>, CoverageGap> {
+        if !self.can_save_scopes() {
+            return Err(CoverageGap::SourceAccess);
+        }
         let mut homes = BTreeMap::<String, BTreeSet<String>>::new();
         for choice in policy.choices.values() {
             let FolderDecision::Approved { source_scopes, .. } = &choice.decision else {
@@ -261,43 +301,34 @@ pub(super) async fn inventory(
         pace_discovery(&mut started).await;
         let app = app.clone();
         let owner = account.owner.clone();
-        let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
-        (discovery, inventory) = tokio::time::timeout_at(
-            deadline,
-            reads.run(move || {
+        (discovery, inventory) = reads
+            .run(move || {
                 let store = app.state::<Store>();
-                let current =
-                    || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
-                let ignored = Arc::clone(&inventory.ignored);
+                let current = || current_account(&app, generation);
+                let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
                 let mut scope_for = |root: &SourceSelection| {
-                    let path = Path::new(&root.path);
-                    if is_ignored(path, &ignored) {
-                        return Ok(None);
-                    }
-                    if !antiburn_local::discovery::source_path_access(path).is_allowed() {
-                        return Err(Error::InvalidSource);
-                    }
-                    let keys = store_keys(&owner, root.source_kind, path)?;
-                    super::store_migration::adopt(
+                    inventory.lookup_scope(
                         &store,
                         &owner,
-                        keys.stable,
-                        keys.legacy,
+                        root,
                         &current,
+                        tokio::time::Instant::now() + INVENTORY_TIMEOUT,
                     )
-                    .map(Some)
                 };
                 let page = discovery
-                    .next_page(&BTreeSet::new(), &current, &mut scope_for)
+                    .next_page(
+                        &BTreeSet::new(),
+                        &current,
+                        &|| tokio::time::Instant::now() < deadline,
+                        &mut scope_for,
+                    )
                     .map_err(|_| "Could not list the session stores.")?;
                 inventory
                     .admit_page(&store, &owner, page)
                     .map_err(|_| "Could not verify store access.")?;
                 Ok((discovery, inventory))
-            }),
-        )
-        .await
-        .map_err(|_| "Could not finish listing the session stores.")??;
+            })
+            .await?;
         if !inventory.coverage.discovering {
             return Ok(inventory);
         }

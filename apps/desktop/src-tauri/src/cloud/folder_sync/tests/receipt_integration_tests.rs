@@ -531,12 +531,25 @@ async fn approve_large_inventory(
     let mut inventory = source_scan::Inventory::new(HashSet::new(), generation);
     let mut ordered = Vec::new();
     while inventory.coverage.discovering {
+        // Exhaust the first page budget after one lookup. The last store must
+        // still reach the receipt checks without repeating the first lookup.
+        let budget = std::cell::Cell::new(true);
         let page = discovery
-            .next_page(&BTreeSet::new(), &|| true, &mut |selection| {
-                source_scan::scope_at(owner, selection.source_kind, Path::new(&selection.path))
-                    .map(Some)
-            })
+            .next_page(
+                &BTreeSet::new(),
+                &|| true,
+                &|| budget.get(),
+                &mut |selection| {
+                    budget.set(!ordered.is_empty());
+                    source_scan::scope_at(owner, selection.source_kind, Path::new(&selection.path))
+                        .map(Some)
+                },
+            )
             .unwrap();
+        if ordered.is_empty() {
+            assert_eq!(page.roots.len(), 1);
+            assert!(!page.complete);
+        }
         assert!(page.roots.len() <= sources::ROOT_PAGE_SIZE);
         ordered.extend(page.roots.iter().cloned());
         inventory.admit_page(store, owner, page).unwrap();

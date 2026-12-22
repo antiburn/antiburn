@@ -197,7 +197,7 @@ fn provider_paths_survive_root_discovery_and_scoped_reads() {
         partial: false,
     };
     let page = discovery
-        .next_page(&BTreeSet::new(), &|| true, &mut |source| {
+        .next_page(&BTreeSet::new(), &|| true, &|| true, &mut |source| {
             scope_at(&owner, source.source_kind, Path::new(&source.path)).map(Some)
         })
         .unwrap();

@@ -187,7 +187,7 @@ fn root_listing_advances_through_claude_projects_without_index_rows() {
     let mut complete = false;
     for _ in 0..10 {
         let page = catalog
-            .next_page(&excluded, &|| true, &mut |root| {
+            .next_page(&excluded, &|| true, &|| true, &mut |root| {
                 assert_ne!(root, &skip);
                 Ok(Some(SCOPE.into()))
             })
@@ -229,7 +229,9 @@ fn cursor_roots_use_exact_project_layout_and_source_exclusions() {
     // The default OpenCode paths are machine-wide. Keep this test on its fixture.
     catalog.home = None;
     let page = catalog
-        .next_page(&excluded, &|| true, &mut |_| Ok(Some(SCOPE.into())))
+        .next_page(&excluded, &|| true, &|| true, &mut |_| {
+            Ok(Some(SCOPE.into()))
+        })
         .unwrap();
     assert!(page.complete && !page.partial);
     assert_eq!(
@@ -266,7 +268,7 @@ fn inventory_authorizes_an_empty_root_with_the_saved_id_and_reports_lookup_gaps(
         }
     };
     let page = catalog
-        .next_page(&BTreeSet::new(), &|| true, &mut scope_for)
+        .next_page(&BTreeSet::new(), &|| true, &|| true, &mut scope_for)
         .unwrap();
     assert!(page.complete && page.partial);
     let [scope]: [RootScope; 1] = page.roots.try_into().unwrap();
