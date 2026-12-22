@@ -214,8 +214,33 @@ describe("useSessionHygiene", () => {
     await advanceClock(0)
     expect(ipcMocks.invoke).toHaveBeenCalledTimes(4)
     expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions,
+    })
+    await advanceClock(15_000)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
       sessions: [sessions[123]],
     })
+  })
+
+  it("recovers a result excluded by the activity filter while paused", async () => {
+    vi.useFakeTimers()
+    ipcMocks.invoke
+      .mockResolvedValueOnce([{ ...payload("notAssessed"), evidenceState: "pending" }])
+      .mockResolvedValueOnce([payload("finding")])
+    const { result, rerender } = renderHook(
+      (active) => useSessionHygieneResource([FIRST], active, "viewport"),
+      { initialProps: true },
+    )
+    result.current.setVisibleSessions!([])
+    await advanceClock(0)
+    rerender(false)
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledOnce()
+    rerender(true)
+    await advanceClock(0)
+    expect(sessionHygieneFor(result.current.snapshot, FIRST).badges[0]?.status).toBe("finding")
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
   })
 
   it("recovers a missed event on resume and stops after resolution", async () => {

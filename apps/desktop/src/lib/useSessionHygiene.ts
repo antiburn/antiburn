@@ -189,8 +189,8 @@ function createSessionHygieneStore() {
       const missing = sessions.filter((session) => {
         const key = identityKey(session)
         const cached = snapshot.get(key)
-        // Resume pending rows only in the viewport. Their normal events still update filters.
-        if (visibleOnly && awaitingResults.has(key) && !visibleKeys.has(key)) return false
+        // A missed event can change which rows match the filter. Refresh once
+        // on resume, then limit periodic retries to the viewport.
         return unfinished.has(key) || !cached || cached === FAILED_HYGIENE_READ
       })
       for (const key of unfinished) if (!identities.has(key)) unfinished.delete(key)
