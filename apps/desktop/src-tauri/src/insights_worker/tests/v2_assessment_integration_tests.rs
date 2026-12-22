@@ -544,6 +544,93 @@ fn membership_change_revokes_a_snapshot_lease_even_after_more_activity() {
 }
 
 #[tokio::test]
+async fn data_only_wal_commit_after_read_rechecks_the_entire_family() {
+    for changed in ["ses_child", "ses_quiet"] {
+        let family = Family::new();
+        let store = store();
+        let key = family.admit(&store, "ses_parent", 1);
+        family.confirm(&store, &key, 1);
+        let writer = Connection::open(&family.path).unwrap();
+        let revision = || {
+            db_session_admission_revision_connection_with_identity(
+                &family.writer,
+                "ses_parent",
+                &family.identity,
+            )
+            .unwrap()
+        };
+        let before = revision();
+        assert!(run(&store, 1, move || {
+            assert_eq!(writer.execute(
+                "UPDATE session_message SET data = '{\"text\":\"other\"}' WHERE session_id = ?1 AND type = 'user'",
+                [changed],
+            ).unwrap(), 1);
+        }).await);
+        assert_eq!(revision(), before);
+        let row = store.evidence(&key).unwrap().unwrap();
+        if changed == "ses_child" {
+            assert!(row.published_fence.is_none() && row.evidence_json.is_none());
+            assert_eq!(row.status, EvidenceStatus::Pending);
+            assert_eq!(row.next_attempt_at_epoch, Some(31));
+        } else {
+            assert!(row.published_fence.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn shrink_before_first_strict_hash_reopens_a_snapshot_size_failure() {
+    for hash_during_pass in [false, true] {
+        let family = Family::new();
+        let store = store();
+        let key = family.admit(&store, "ses_parent", 1);
+        family
+            .writer
+            .execute(
+                "UPDATE session_message SET data = zeroblob(8388609) WHERE id='message_ses_child'",
+                [],
+            )
+            .unwrap();
+        let target = store.clone();
+        let session = key.clone();
+        let fixture = Arc::new(Mutex::new(family));
+        let reader = fixture.clone();
+        let shrink = move || {
+            let family = reader.lock().unwrap();
+            family.writer.execute(
+                "UPDATE session_message SET data = '{\"text\":\"input\"}' WHERE id='message_ses_child'", [],
+            ).unwrap();
+            family.confirm(&target, &session, 2);
+        };
+        if hash_during_pass {
+            assert!(run(&store, 1, shrink).await);
+        } else {
+            assert!(run(&store, 1, || {}).await);
+            let failed = store.evidence(&key).unwrap().unwrap();
+            assert_eq!(failed.status, EvidenceStatus::Failed);
+            assert_eq!(
+                failed.last_error.as_deref(),
+                Some(crate::store::FINGERPRINT_SIZE_LIMIT_ERROR)
+            );
+            shrink();
+        }
+        assert_eq!(
+            store.evidence(&key).unwrap().unwrap().status,
+            EvidenceStatus::Pending
+        );
+        assert!(run(&store, 31, || {}).await);
+        assert!(
+            store
+                .evidence(&key)
+                .unwrap()
+                .unwrap()
+                .published_fence
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
 async fn strict_claim_mismatch_keeps_only_the_observed_assessment() {
     let family = Family::new();
     let store = store();

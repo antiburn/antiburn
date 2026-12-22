@@ -1310,6 +1310,32 @@ describe("SessionList — grouping", () => {
 })
 
 describe("SessionList — virtualization", () => {
+  it("reports only visible sessions for rechecks after scrolling, filtering and hiding", async () => {
+    const setVisibleSessions = vi.fn<NonNullable<SessionListProps["setVisibleSessions"]>>()
+    const rows = entries(500)
+    const { container, rerender } = list({ entries: rows, setVisibleSessions })
+    const visible = () => setVisibleSessions.mock.lastCall?.[0].map((row) => row.sessionId)
+    await waitFor(() => expect(visible()).toContain("session-0"))
+    expect(visible()!.length).toBeLessThan(
+      container.querySelectorAll('[data-virtual-kind="row"]').length,
+    )
+    const viewport = container.querySelector<HTMLElement>(".ui-scroll-viewport")!
+    viewport.scrollTop = 20_000
+    fireEvent.scroll(viewport)
+    await waitFor(() => {
+      expect(visible()).not.toContain("session-0")
+      expect(visible()!.length).toBeGreaterThan(0)
+    })
+    viewport.scrollTop = 0
+    fireEvent.scroll(viewport)
+    await waitFor(() => expect(visible()).toContain("session-0"))
+    const filtered = { entries: rows.slice(-1), days: 7, now: NOW, setVisibleSessions }
+    rerender(<SessionList {...filtered} />)
+    expect(visible()).toEqual(["session-499"])
+    rerender(<SessionList {...filtered} active={false} />)
+    expect(visible()).toEqual([])
+  })
+
   it("uses a 12px gap between cards in the same date group", async () => {
     const { container } = list({
       entries: [

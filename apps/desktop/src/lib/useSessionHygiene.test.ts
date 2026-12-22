@@ -152,6 +152,72 @@ async function advanceClock(ms: number) {
 }
 
 describe("useSessionHygiene", () => {
+  it("retries a failed transport read for unfinished work but stops on a backend failure", async () => {
+    vi.useFakeTimers()
+    ipcMocks.invoke
+      .mockResolvedValueOnce([payload("notAssessed")])
+      .mockRejectedValueOnce(new Error("Transport unavailable"))
+      .mockResolvedValueOnce([{ ...payload("notAssessed"), evidenceState: "failed" }])
+    const { result } = renderHook(() => useSessionHygiene([FIRST]))
+    await advanceClock(0)
+    await advanceClock(15_000)
+    expect(sessionHygieneFor(result.current, FIRST)).toMatchObject({
+      evidenceState: "failed",
+      badges: [],
+    })
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
+    await advanceClock(14_999)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
+    await advanceClock(1)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+  })
+
+  it("rechecks the visible row first in a filtered inventory of 500 unfinished sessions", async () => {
+    vi.useFakeTimers()
+    const sessions = Array.from({ length: 500 }, (_, index) => ({
+      ...FIRST,
+      sessionId: `synthetic-${index}`,
+    }))
+    const waiting = { ...payload("notAssessed"), evidenceState: "pending" as const }
+    ipcMocks.invoke.mockImplementation(async (_, request) =>
+      request.sessions.map(() => waiting),
+    )
+    const { result, rerender } = renderHook(
+      (active) => useSessionHygieneResource(sessions, active, "viewport"),
+      { initialProps: true },
+    )
+    const show = result.current.setVisibleSessions!
+    show([sessions[499]!])
+    await advanceClock(0)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(1)
+    expect(ipcMocks.invoke.mock.calls[0]?.[1].sessions).toHaveLength(500)
+    await advanceClock(15_000)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: [sessions[499]],
+    })
+    show([])
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
+    show([sessions[123]!])
+    await advanceClock(0)
+    await advanceClock(15_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: [sessions[123]],
+    })
+    rerender(false)
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+    rerender(true)
+    await advanceClock(0)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(4)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: [sessions[123]],
+    })
+  })
+
   it("recovers a missed event on resume and stops after resolution", async () => {
     vi.useFakeTimers()
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false)

@@ -37,6 +37,8 @@ struct Scope {
 /// One worker owns the fence. Activity can change the generation, but
 /// cannot extend the next attempt or authorize a different family.
 pub(crate) struct Attempt {
+    pub(crate) snapshot: Arc<crate::analysis::V2Snapshot>,
+    pending_hash: bool,
     scope: Scope,
     revision: String,
     started: i64,
@@ -69,15 +71,28 @@ pub(super) fn same_family(previous: &str, current: &str, id: &str) -> bool {
 
 impl Attempt {
     pub(super) fn source_is_current(&self, key: &SessionKey) -> bool {
-        self.current_revision(key).as_ref() == Some(&self.revision)
-    }
-
-    pub(crate) fn snapshot(&self) -> crate::analysis::V2Snapshot {
-        crate::analysis::V2Snapshot {
-            binding: self.scope.binding.clone(),
-            observation: Default::default(),
-            limited: Default::default(),
+        use antiburn_local::discovery::agents::opencode::db_session_fingerprint_snapshot_with_identity;
+        let Some(observed) = self.snapshot.observation.get() else {
+            return false;
+        };
+        let binding = &self.scope.binding;
+        if !binding.matches_file() {
+            return false;
         }
+        if observed.unchanged() {
+            return true;
+        }
+        // Admission samples recent headers. Older rows and data-only edits
+        // require a full family hash after any intervening database write.
+        db_session_fingerprint_snapshot_with_identity(
+            &binding.database_path,
+            key.provider_session_id(),
+            &binding.file_identity,
+            &|| false,
+        )
+        .is_some_and(|(revision, (hash, rows))| {
+            revision == self.revision && observed.fingerprint == format!("sv1:db:{hash}:{rows}")
+        })
     }
 
     /// Validate the current file after reading. A new activity revision
@@ -272,11 +287,44 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(Attempt {
+            pending_hash: state.pending,
+            snapshot: Arc::new(crate::analysis::V2Snapshot {
+                binding: scope.binding.clone(),
+                observation: Default::default(),
+                limited: Default::default(),
+            }),
             scope,
             revision: revision(&record.activity_cursor).context("missing V2 revision")?,
             started: now,
             selection: DetectorSelection::from_enabled(enabled),
         }))
+    }
+
+    /// A snapshot limit must not erase prior evidence or override a strict
+    /// hash that completed while this reader was running.
+    pub(crate) fn finish_limited_snapshot(
+        &self,
+        claim: &EvidenceClaim,
+        attempt: &Attempt,
+    ) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = &claim.key;
+        if State::read(&tx, key)?.is_some_and(|state| {
+            state.generation == claim.source_generation && state.pending == attempt.pending_hash
+        }) && self.assessment_is_current(&tx, key, attempt)?
+        {
+            tx.execute(
+                "UPDATE session_evidence SET status = 'failed', last_error = ?5,
+                    claimed_at_epoch = NULL, lease_expires_at_epoch = NULL, next_attempt_at_epoch = NULL
+                 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                   AND claim_fence = ?4 AND status = 'processing'",
+                params![key.environment_key, key.agent, key.session_id, claim.claim_fence, FINGERPRINT_SIZE_LIMIT_ERROR],
+            )?;
+        }
+        Self::discard_v2_attempt(&tx, key, claim.claim_fence, attempt)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Return true only for the original, strict claim. Otherwise discard
@@ -288,7 +336,11 @@ impl Store {
         observation: &OpenCodeV2Observation,
         evidence: &antiburn_local::analysis::SessionEvidence,
     ) -> Result<bool> {
-        let current = attempt.current_revision(&claim.key);
+        let current = if observation.unchanged() && attempt.scope.binding.matches_file() {
+            Some(observation.scope.clone())
+        } else {
+            attempt.current_revision(&claim.key)
+        };
         let payload =
             crate::commands::hygiene_snapshot(evidence, &attempt.selection, attempt.started);
         let mut connection = self.lock();

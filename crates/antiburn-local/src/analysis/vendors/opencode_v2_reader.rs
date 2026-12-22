@@ -42,6 +42,20 @@ pub struct OpenCodeV2SessionReader;
 pub struct OpenCodeV2Observation {
     pub fingerprint: String,
     pub scope: String,
+    connection: std::sync::Mutex<Connection>,
+    version: i64,
+}
+
+impl OpenCodeV2Observation {
+    /// SQLite data versions are comparable only on the same connection.
+    /// The read transaction has ended, so this check also sees WAL commits.
+    pub fn unchanged(&self) -> bool {
+        self.connection.lock().is_ok_and(|connection| {
+            connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .is_ok_and(|version| version == self.version)
+        })
+    }
 }
 
 /// Read a mutable V2 family for a local assessment. Discard the sink on
@@ -72,6 +86,7 @@ pub fn observe_opencode_v2(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     connection.busy_timeout(Duration::from_millis(250))?;
+    let version = connection.query_row("PRAGMA data_version", [], |row| row.get(0))?;
     connection.progress_handler(10_000, Some(move || Instant::now() >= deadline));
     let snapshot = connection.unchecked_transaction()?;
     if verify_database_identity(&snapshot, expected_identity).is_none()
@@ -106,7 +121,12 @@ pub fn observe_opencode_v2(
     snapshot.commit()?;
     sink.tool_result_gap();
     sink.finish(state.finish());
-    Ok(OpenCodeV2Observation { fingerprint, scope })
+    Ok(OpenCodeV2Observation {
+        fingerprint,
+        scope,
+        connection: std::sync::Mutex::new(connection),
+        version,
+    })
 }
 
 impl SessionReader for OpenCodeV2SessionReader {

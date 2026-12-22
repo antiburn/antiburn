@@ -193,7 +193,7 @@ impl Store {
                     .fingerprint
                     .as_deref()
                     .is_some_and(|old| old != fingerprint)
-                || evidence_source_missing_in(&transaction, &pending.key)?)
+                || evidence_source_failure_in(&transaction, &pending.key, true)?)
         {
             enroll_evidence_after_source_update_in(
                 &transaction,

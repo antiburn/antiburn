@@ -1203,7 +1203,7 @@ async fn process_next_with_progress(
         .await;
     }
     let mut signal = PassSignal::new();
-    signal.snapshot = attempt.as_ref().map(|attempt| Arc::new(attempt.snapshot()));
+    signal.snapshot = attempt.as_ref().map(|attempt| attempt.snapshot.clone());
     // Construct the runner inside the panic boundary as well as polling it.
     let pass =
         catch_pass_panic(async { run_pass(&record, signal.clone(), claim.claim_fence).await });
@@ -1296,13 +1296,7 @@ async fn process_next_with_progress(
             let task_store = store.clone();
             let task_claim = claim.clone();
             tokio::task::spawn_blocking(move || {
-                task_store.fail_evidence(
-                    &task_claim,
-                    EvidenceFailure::Failed {
-                        revisions: analysis::projection_revisions(),
-                    },
-                    crate::store::FINGERPRINT_SIZE_LIMIT_ERROR,
-                )
+                task_store.finish_limited_snapshot(&task_claim, &attempt)
             })
             .await??;
             (progress.hygiene)(&claim.key);

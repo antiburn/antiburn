@@ -156,7 +156,7 @@ export function MainActivityView({
     () => (readBadges ? sessionHygieneIdentities(entries ?? []) : []),
     [entries, readBadges],
   )
-  const localHygiene = useSessionHygieneResource(identities, readBadges)
+  const localHygiene = useSessionHygieneResource(identities, readBadges, "viewport")
   const sessionHygiene = sharedHygiene ?? localHygiene
   const snoozes = useSnoozedBurnChecks()
   const snoozedDetectors = useMemo(() => snoozedDetectorIds(snoozes.records), [snoozes.records])
@@ -746,6 +746,7 @@ export function MainActivityView({
               liveUsage={state.liveUsage}
               sessionLimitAllocations={state.allocations}
               hygieneBySession={hygieneBySession}
+              setVisibleSessions={sessionHygiene.setVisibleSessions}
               snoozedDetectors={snoozedDetectors}
             />
           )}

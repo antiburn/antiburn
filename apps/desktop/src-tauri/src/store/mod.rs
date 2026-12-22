@@ -2797,10 +2797,10 @@ impl Store {
         attempt: Option<&v2_assessment::Attempt>,
     ) -> Result<bool> {
         let source_sets = publication::SourceSets::new(sources)?;
-        let current = attempt.is_none_or(|attempt| attempt.source_is_current(&record.key));
         let remediation_secret = (completion.status == PublishedEvidence::Ready)
             .then(|| self.provider_account_secret())
             .transpose()?;
+        let current = attempt.is_none_or(|attempt| attempt.source_is_current(&record.key));
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
         if let Some(attempt) = attempt

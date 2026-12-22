@@ -427,7 +427,7 @@ pub(super) fn upsert_sessions_in(
         if evidence_agents.contains(&record.key.agent.as_str())
             && (generation_increased
                 || upserted.activity_cursor_changed
-                || (source_confirmed && evidence_source_missing_in(tx, &record.key)?))
+                || (source_confirmed && evidence_source_failure_in(tx, &record.key, false)?))
         {
             enroll_evidence_after_source_update_in(
                 tx,
@@ -883,21 +883,25 @@ pub(super) fn replace_relations_in(
     Ok(())
 }
 
-pub(super) fn evidence_source_missing_in(
+/// Only a successful full hash proves that a size failure has cleared.
+pub(super) fn evidence_source_failure_in(
     connection: &Connection,
     key: &SessionKey,
+    hashed: bool,
 ) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM session_evidence
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
-                AND status = 'failed' AND last_error = ?4
+                AND status = 'failed' AND (last_error = ?4 OR (?5 AND last_error = ?6))
          )",
         params![
             key.environment_key,
             key.agent,
             key.session_id,
             crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+            hashed,
+            FINGERPRINT_SIZE_LIMIT_ERROR,
         ],
         |row| row.get(0),
     )?)

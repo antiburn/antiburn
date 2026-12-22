@@ -38,6 +38,8 @@ function needsRecheck(payload: SessionHygienePayload) {
 export interface SessionHygieneResource {
   snapshot: SessionHygieneSnapshot
   getSnapshot: () => SessionHygieneSnapshot
+  /** The virtual list reports visible rows separately from the full filter inventory. */
+  setVisibleSessions?: (sessions: readonly LocalSessionIdentity[]) => void
   /** Publish retained results, mark missing reads as failed, and report whether the read was complete. */
   resolve: (
     identities: readonly LocalSessionIdentity[],
@@ -105,6 +107,8 @@ function createSessionHygieneStore() {
   const publishedReads = new Map<string, number>()
   let readSequence = 0
   let notifyLatest: (() => void) | undefined
+  let scheduleLatest: (() => void) | undefined
+  let visibleKeys = new Set<string>()
 
   function publish(
     batch: readonly LocalSessionIdentity[],
@@ -122,8 +126,11 @@ function createSessionHygieneStore() {
       publishedReads.set(key, sequence)
       // Only the backend can confirm that a previous result still applies.
       const result = payload ?? FAILED_HYGIENE_READ
-      if (needsRecheck(result)) awaitingResults.add(key)
-      else awaitingResults.delete(key)
+      // A transport failure invalidates the verdict but cannot settle unfinished work.
+      if (payload) {
+        if (needsRecheck(payload)) awaitingResults.add(key)
+        else awaitingResults.delete(key)
+      }
       const previous = snapshot.get(key)
       if (previous === result) return
       // Keep transport failures distinct. A later subscription retries those reads.
@@ -145,6 +152,12 @@ function createSessionHygieneStore() {
 
   return {
     getSnapshot: () => snapshot,
+    setVisibleSessions(sessions: readonly LocalSessionIdentity[]) {
+      visibleKeys = new Set(sessions.map(identityKey))
+      // React detaches the old ref before attaching the new range in the same commit.
+      // Check the final range so rerenders cannot keep resetting a pending timer.
+      queueMicrotask(() => scheduleLatest?.())
+    },
     async resolve(
       identities: readonly LocalSessionIdentity[],
       signal: AbortSignal,
@@ -163,7 +176,7 @@ function createSessionHygieneStore() {
       )
       return payloads?.length === identities.length
     },
-    subscribe(requestKey: string | null, notify: () => void) {
+    subscribe(requestKey: string | null, notify: () => void, visibleOnly: boolean) {
       if (requestKey === null) {
         // Keep the badges on screen. Recheck them after missed events on resume.
         for (const key of snapshot.keys()) unfinished.add(key)
@@ -176,6 +189,8 @@ function createSessionHygieneStore() {
       const missing = sessions.filter((session) => {
         const key = identityKey(session)
         const cached = snapshot.get(key)
+        // Resume pending rows only in the viewport. Their normal events still update filters.
+        if (visibleOnly && awaitingResults.has(key) && !visibleKeys.has(key)) return false
         return unfinished.has(key) || !cached || cached === FAILED_HYGIENE_READ
       })
       for (const key of unfinished) if (!identities.has(key)) unfinished.delete(key)
@@ -193,8 +208,13 @@ function createSessionHygieneStore() {
       const { signal } = controller
       let refreshing = false
       let timer: ReturnType<typeof setTimeout> | undefined
+      function hasVisibleWork() {
+        if (!visibleOnly) return awaitingResults.size > 0
+        for (const key of visibleKeys) if (awaitingResults.has(key)) return true
+        return false
+      }
       function scheduleRecheck() {
-        if (signal.aborted || document.hidden || !awaitingResults.size) {
+        if (signal.aborted || document.hidden || !hasVisibleWork()) {
           clearTimeout(timer)
           timer = undefined
         } else if (!refreshing && timer === undefined) {
@@ -208,6 +228,7 @@ function createSessionHygieneStore() {
         if (document.hidden || signal.aborted || refreshing) return
         const batch: LocalSessionIdentity[] = []
         for (const key of awaitingResults) {
+          if (visibleOnly && !visibleKeys.has(key)) continue
           const session = identities.get(key)
           if (session) batch.push(session)
           if (batch.length === RECHECK_BATCH_SIZE) break
@@ -220,6 +241,7 @@ function createSessionHygieneStore() {
         }
         if (batch.length) void refresh(batch)
       }
+      scheduleLatest = scheduleRecheck
       notifyLatest = () => {
         scheduleRecheck()
         notify()
@@ -277,6 +299,7 @@ function createSessionHygieneStore() {
       ).then(() => refresh(missing))
       return () => {
         notifyLatest = undefined
+        scheduleLatest = undefined
         controller.abort()
         clearTimeout(timer)
         document.removeEventListener("visibilitychange", recheck)
@@ -286,10 +309,14 @@ function createSessionHygieneStore() {
   }
 }
 
-/** Pause subscriptions while inactive and retain badges until the next active read. */
+/**
+ * Keep the full inventory for filters and navigation. A virtual list supplies the
+ * viewport through setVisibleSessions. Small views request only the rows they show.
+ */
 export function useSessionHygieneResource(
   requestedSessions: readonly LocalSessionIdentity[],
   active = true,
+  recheckScope: "requested" | "viewport" = "viewport",
 ): SessionHygieneResource {
   const requestKey = useMemo(
     () =>
@@ -312,11 +339,16 @@ export function useSessionHygieneResource(
   )
   const [store] = useState(createSessionHygieneStore)
   const subscribe = useCallback(
-    (notify: () => void) => store.subscribe(requestKey, notify),
-    [requestKey, store],
+    (notify: () => void) => store.subscribe(requestKey, notify, recheckScope === "viewport"),
+    [requestKey, store, recheckScope],
   )
   const snapshot = useSyncExternalStore(subscribe, store.getSnapshot, store.getSnapshot)
-  return { snapshot, getSnapshot: store.getSnapshot, resolve: store.resolve }
+  return {
+    snapshot,
+    getSnapshot: store.getSnapshot,
+    resolve: store.resolve,
+    setVisibleSessions: store.setVisibleSessions,
+  }
 }
 
 /** Reuse resolved hygiene for identities retained when the requested set changes. */
@@ -324,7 +356,7 @@ export function useSessionHygiene(
   requestedSessions: readonly LocalSessionIdentity[],
   active = true,
 ): SessionHygieneSnapshot {
-  return useSessionHygieneResource(requestedSessions, active).snapshot
+  return useSessionHygieneResource(requestedSessions, active, "requested").snapshot
 }
 
 /** Select one payload from a batched hygiene snapshot. */
