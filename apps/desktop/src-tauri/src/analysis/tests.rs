@@ -1629,9 +1629,13 @@ fn a_child_only_fast_signal_reaches_the_parents_evidence() {
 fn codex_spawn_parent_record(model: &str) -> String {
     format!(
         concat!(
+            r#"{{"timestamp":"2026-08-12T09:59:59Z","type":"session_meta","payload":{{"id":"spawn-parent","model_provider":"openai"}}}}"#,
+            "\n",
             r#"{{"timestamp":"2026-08-12T10:00:00Z","type":"turn_context","payload":{{"model":"{model}","effort":"medium"}}}}"#,
             "\n",
             r#"{{"timestamp":"2026-08-12T10:00:01Z","type":"response_item","payload":{{"type":"function_call","name":"spawn_agent","arguments":"{{\"agent_type\":\"worker\"}}","call_id":"call-spawn"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"event_msg","payload":{{"type":"collab_agent_spawn_end","sender_thread_id":"spawn-parent","new_thread_id":"spawn-child","call_id":"call-spawn"}}}}"#,
             "\n",
         ),
         model = model,
@@ -1645,7 +1649,7 @@ fn codex_spawn_parent_record(model: &str) -> String {
 fn codex_spawn_child_record(model: &str) -> String {
     format!(
         concat!(
-            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"session_meta","payload":{{"id":"synthetic-spawn-child","thread_source":"subagent","agent_path":"worker","source":"cli"}}}}"#,
+            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"session_meta","payload":{{"id":"spawn-child","model_provider":"openai","thread_source":"subagent","agent_path":"worker","source":"cli"}}}}"#,
             "\n",
             r#"{{"timestamp":"2026-08-12T10:00:03Z","type":"event_msg","payload":{{"type":"task_started"}}}}"#,
             "\n",
