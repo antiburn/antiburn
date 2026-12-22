@@ -126,11 +126,9 @@ function createSessionHygieneStore() {
       publishedReads.set(key, sequence)
       // Only the backend can confirm that a previous result still applies.
       const result = payload ?? FAILED_HYGIENE_READ
-      // A transport failure invalidates the verdict but cannot settle unfinished work.
-      if (payload) {
-        if (needsRecheck(payload)) awaitingResults.add(key)
-        else awaitingResults.delete(key)
-      }
+      // Retry missing results even when the first read fails.
+      if (!payload || needsRecheck(payload)) awaitingResults.add(key)
+      else awaitingResults.delete(key)
       const previous = snapshot.get(key)
       if (previous === result) return
       // Keep transport failures distinct. A later subscription retries those reads.

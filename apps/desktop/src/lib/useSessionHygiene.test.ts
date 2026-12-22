@@ -152,6 +152,26 @@ async function advanceClock(ms: number) {
 }
 
 describe("useSessionHygiene", () => {
+  it("retries only visible rows after the first transport read fails", async () => {
+    vi.useFakeTimers()
+    ipcMocks.invoke
+      .mockRejectedValueOnce(new Error("Transport unavailable"))
+      .mockResolvedValueOnce([payload("finding")])
+    const { result } = renderHook(() => useSessionHygieneResource([FIRST, SECOND]))
+    result.current.setVisibleSessions!([SECOND])
+    await advanceClock(0)
+    expect(sessionHygieneFor(result.current.snapshot, SECOND).evidenceState).toBe("failed")
+    await advanceClock(14_999)
+    expect(ipcMocks.invoke).toHaveBeenCalledOnce()
+    await advanceClock(1)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: [SECOND],
+    })
+    expect(sessionHygieneFor(result.current.snapshot, SECOND).badges[0]?.status).toBe("finding")
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
+  })
+
   it("retries a failed transport read for unfinished work but stops on a backend failure", async () => {
     vi.useFakeTimers()
     ipcMocks.invoke
