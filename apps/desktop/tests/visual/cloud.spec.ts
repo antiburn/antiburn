@@ -27,9 +27,7 @@ for (const theme of ["light", "dark"] as const) {
     const folders = page.locator('[data-settings-control="cloudFolders"]')
     await expect(upload.getByRole("switch")).toBeChecked()
     const sync = upload.getByRole("button", { name: "Syncing.." })
-    const status = upload.getByTitle(
-      "42 sessions uploaded · 3 left · 2 uploading · 8 MB remaining",
-    )
+    const status = upload.getByTitle("42 sessions uploaded · 3 left · 8 MB remaining")
     await expect(sync).toBeDisabled()
     await expect(status).toBeVisible()
     await expect(folders.getByRole("heading", { name: "Folders to sync" })).toBeVisible()
@@ -54,11 +52,13 @@ test("a skipped session leaves Sync now available after a manual check", async (
   )
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const upload = page.locator('[data-settings-control="cloudUpload"]')
-  await expect(upload.getByTitle("Check complete · 42 sessions uploaded")).toBeVisible()
+  await expect(
+    upload.getByTitle("Some sessions could not be checked · 42 sessions uploaded"),
+  ).toBeVisible()
   const sync = upload.getByRole("button", { name: "Sync now" })
   await sync.click()
   await expect(page.locator("body")).toHaveAttribute("data-sync-request", "1")
-  await expect(upload.getByRole("status")).toHaveText("Check complete")
+  await expect(upload.getByRole("status")).toHaveText("Some sessions could not be checked")
   await expect(sync).toBeEnabled()
   await sync.click()
   await expect(page.locator("body")).toHaveAttribute("data-sync-request", "2")
@@ -77,8 +77,7 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const toggle = page.getByRole("switch", { name: "Upload sessions" })
   const sync = page.getByRole("button", { name: "Syncing.." })
-  const statusText =
-    "42 sessions uploaded · at least 12,345 left · 2 uploading · at least 8 MB remaining"
+  const statusText = "42 sessions uploaded · at least 12,345 left · at least 8 MB remaining"
   const status = page.getByTitle(statusText)
   await expect(sync).toBeDisabled()
   await expect(status).toHaveCSS("white-space", "nowrap")

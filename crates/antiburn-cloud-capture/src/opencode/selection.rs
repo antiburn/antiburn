@@ -188,7 +188,7 @@ impl Schema {
                 columns.insert(name, BTreeSet::new());
                 continue;
             }
-            if name == "automation" {
+            if name.eq_ignore_ascii_case("automation") {
                 // The creator session does not own scheduler state.
                 let fields = table_columns(connection, &name, &mut schema_bytes)?;
                 validate_automation_table(connection, &fields)?;
@@ -713,11 +713,34 @@ fn excluded_table(name: &str) -> bool {
     matches!(name, "session" | "message" | "part" | "schedule")
 }
 
-/// Exclude the producer's scheduler table without accepting another layout
-/// that reuses its name. The event-position migration adds one optional column.
+/// OpenCode 2.6.6 adds `timeout` to the scheduler layout with `event_position`.
+/// Check the extension without reading scheduler rows.
 fn validate_automation_table(connection: &Connection, columns: &BTreeSet<String>) -> Result<()> {
     ordinary_table(connection, "automation")?;
-    if columns.len() != AUTOMATION_COLUMNS.len() + usize::from(columns.contains("event_position"))
+    let extensions = if columns.contains("timeout") {
+        let supported: bool = connection
+            .query_row(
+                "SELECT count(*) = 2 AND NOT EXISTS (
+                     SELECT 1 FROM pragma_foreign_key_list('automation')
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM pragma_index_list('automation') AS idx
+                     JOIN pragma_index_info(idx.name) AS col
+                     WHERE idx.\"unique\" = 1 AND col.name IN ('event_position', 'timeout')
+                 ) FROM pragma_table_xinfo('automation')
+                 WHERE name IN ('event_position', 'timeout') AND upper(type) = 'TEXT'
+                   AND \"notnull\" = 0 AND pk = 0 AND dflt_value IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !supported {
+            return Err(Error::UnsupportedSource);
+        }
+        2
+    } else {
+        usize::from(columns.contains("event_position"))
+    };
+    if columns.len() != AUTOMATION_COLUMNS.len() + extensions
         || !AUTOMATION_COLUMNS
             .iter()
             .all(|name| columns.contains(*name))

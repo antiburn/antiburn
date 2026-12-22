@@ -217,21 +217,12 @@ pub(super) fn root_limits(kind: SourceKind, mut limits: Limits) -> Limits {
     limits
 }
 
-/// Return one native candidate per unambiguous filename ID, within the directory
+/// Return one Codex candidate per unambiguous filename ID, within the directory
 /// budget. Do not follow links or guess at a source from a conflicting filename.
-fn paths(
-    kind: SourceKind,
-    root: &Path,
-    limits: &Limits,
-) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
+fn codex_paths(root: &Path, limits: &Limits) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
     if !root.is_absolute() || !is_canonical_source(root) {
         return Err(Error::InvalidSource);
     }
-    let (explorer, max_depth): (&dyn AgentExplorer, usize) = match kind {
-        SourceKind::CodexJsonl => (&CodexExplorer, 3),
-        SourceKind::PiJsonl => (&PiExplorer, 1),
-        _ => return Err(Error::InvalidSource),
-    };
     let mut directories = vec![(root.to_owned(), 0)];
     let mut entries = 0;
     let mut files = BTreeMap::new();
@@ -244,11 +235,11 @@ fn paths(
             let entry = entry.map_err(|_| Error::InvalidSource)?;
             let file_type = entry.file_type().map_err(|_| Error::InvalidSource)?;
             let path = entry.path();
-            if file_type.is_dir() && depth < max_depth {
+            if file_type.is_dir() && depth < 3 {
                 directories.push((path, depth + 1));
             } else if file_type.is_file()
                 && path.extension().is_some_and(|ext| ext == "jsonl")
-                && let Some(id) = explorer.recover_session_id_from_path(&path)
+                && let Some(id) = CodexExplorer.recover_session_id_from_path(&path)
             {
                 files
                     .entry(id)
@@ -365,13 +356,22 @@ pub(super) fn discover_page(
                 visited: page.visited,
             });
         }
-        _ => {}
+        SourceKind::PiJsonl => {
+            if !is_canonical_source(root) {
+                return Err(Error::InvalidSource);
+            }
+            let mut scan = TreeScan::new(kind, root)?;
+            scan.scan_bounded(limits)?;
+            return scan.unique_page(after, limits.discovery_sessions, limits);
+        }
+        SourceKind::CodexJsonl => {}
+        _ => return Err(Error::InvalidSource),
     }
     let mut candidates = Vec::new();
     let mut cursor = None;
     let mut partial = false;
     let mut visited = 0;
-    let files = paths(kind, root, limits)?;
+    let files = codex_paths(root, limits)?;
     for (id, path) in files.into_iter().rev() {
         if after.is_some_and(|after| id.as_str() >= after) {
             continue;

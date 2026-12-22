@@ -9,8 +9,9 @@ use super::super::{
     is_ignored,
 };
 use super::source_scan::{matches_open_store, matching_store};
+use crate::cloud::work::BlockingWork;
 use crate::store::{Store, read_repository_policy_generation};
-use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
+use antiburn_cloud_capture::{Candidate, CaptureSourceKind, Limits, SourceLocator, TransportError};
 use antiburn_cloud_sync::{
     policy::{ApprovalRule, PolicyOwner, PolicyStore, route_path_is_under},
     queue::{Delivery, LiveOriginProof, Queue, Service},
@@ -22,9 +23,115 @@ use tauri::{AppHandle, Manager};
 
 /// Only the Desktop shell can open the device credentials. The worker asks
 /// for current authority for the exact original delivery before each request.
-pub(super) struct DesktopAuthority(pub(super) AppHandle);
+#[derive(Clone)]
+pub(super) struct DesktopAuthority {
+    store: Store,
+    reads: BlockingWork,
+    account: Account,
+}
+
+#[derive(Clone)]
+enum Account {
+    Desktop(AppHandle),
+    #[cfg(test)]
+    Loopback(PolicyOwner, String, String),
+    #[cfg(all(test, debug_assertions))]
+    Synthetic(std::sync::Arc<std::sync::Mutex<crate::cloud::engine::Engine>>),
+}
+
+impl Account {
+    fn app(&self) -> Option<&AppHandle> {
+        match self {
+            Self::Desktop(app) => Some(app),
+            #[cfg(test)]
+            Self::Loopback(..) => None,
+            #[cfg(all(test, debug_assertions))]
+            Self::Synthetic(_) => None,
+        }
+    }
+
+    fn bearer(
+        &self,
+        store: &Store,
+        generation: u64,
+        delivery: &Delivery,
+        reconcile: bool,
+    ) -> Result<String, TransportError> {
+        let authorized = || reconcile || upload_allowed(store, delivery).unwrap_or(false);
+        match self {
+            Self::Desktop(app) => {
+                let controller = app.state::<Controller>();
+                let current =
+                    || controller.account_generation.load(Ordering::Acquire) == generation;
+                SharedEngine::new(&controller.engine, generation)
+                    .with_session_sync_app(app)
+                    .with_background_auth_notifications()
+                    .capture_token(delivery, &current, &|| current() && authorized())
+            }
+            #[cfg(test)]
+            Self::Loopback(expected, destination, token) => {
+                if owner(delivery) != *expected
+                    || delivery.identity.destination_id != *destination
+                    || !authorized()
+                {
+                    return Err(TransportError::Unauthorized);
+                }
+                Ok(token.clone())
+            }
+            #[cfg(all(test, debug_assertions))]
+            Self::Synthetic(engine) => {
+                SharedEngine::new(engine, generation).capture_token(delivery, &|| true, &authorized)
+            }
+        }
+    }
+}
 
 impl DesktopAuthority {
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn synthetic(store: Store, engine: crate::cloud::engine::Engine) -> Self {
+        Self {
+            store,
+            reads: BlockingWork::new(4),
+            account: Account::Synthetic(std::sync::Arc::new(std::sync::Mutex::new(engine))),
+        }
+    }
+
+    pub(super) fn new(app: AppHandle) -> Self {
+        Self {
+            store: app.state::<Store>().inner().clone(),
+            reads: app.state::<Controller>().reads.clone(),
+            account: Account::Desktop(app),
+        }
+    }
+
+    /// Replace only the shell account and UI notifications. Keep the same
+    /// source checks, queue policy, checkout reads and dispatch fence.
+    #[cfg(test)]
+    pub(super) fn for_test(store: Store, owner: PolicyOwner, destination: String) -> Self {
+        Self::loopback(store, owner, destination, "synthetic-access".into())
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback(
+        store: Store,
+        owner: PolicyOwner,
+        destination: String,
+        token: String,
+    ) -> Self {
+        assert!(
+            owner
+                .resource
+                .strip_prefix("http://127.0.0.1:")
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|p| p > 0))
+        );
+        assert_eq!(owner.resource, owner.issuer);
+        Self {
+            store,
+            reads: BlockingWork::new(4),
+            account: Account::Loopback(owner, destination, token),
+        }
+    }
+
     /// Lookups have no queued capture ID. Recheck their approved route instead
     /// of looking for the policy row that only a reserved delivery can have.
     pub(super) fn lookup_metadata(
@@ -32,8 +139,9 @@ impl DesktopAuthority {
         delivery: &Delivery,
         candidate: &Candidate,
     ) -> Option<CaptureObservations> {
-        let generation = lookup_generation(&self.0, delivery)?;
-        let current = || lookup_generation(&self.0, delivery) == Some(generation);
+        let app = self.account.app()?;
+        let generation = lookup_generation(app, delivery)?;
+        let current = || lookup_generation(app, delivery) == Some(generation);
         let metadata = self.metadata(delivery, candidate, current);
         current().then_some(metadata)
     }
@@ -46,7 +154,7 @@ impl DesktopAuthority {
     ) -> CaptureObservations {
         let mut observed = CaptureObservations::default();
         match checkout_section(candidate, |cwd| {
-            let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
+            let (root, source) = approved_checkout(&self.store, delivery, cwd)?;
             Ok((root, source.local_generation, source.ignored_paths))
         }) {
             Ok(section) => {
@@ -57,14 +165,17 @@ impl DesktopAuthority {
             Err(CheckoutError::Retry) => observed.retry_checkout = true,
             Err(CheckoutError::Absent) => {}
         }
-        if delivery.selected_title_fingerprint().is_some() && authorized() {
-            let controller = self.0.state::<Controller>();
+        if delivery.selected_title_fingerprint().is_some()
+            && authorized()
+            && let Some(app) = self.account.app()
+        {
+            let controller = app.state::<Controller>();
             let generation = controller.account_generation.load(Ordering::Acquire);
             let current = || controller.account_generation.load(Ordering::Acquire) == generation;
             let owner = owner(delivery);
-            let codex_title_home = saved_title_home(&self.0, &owner, delivery);
+            let codex_title_home = saved_title_home(app, &owner, delivery);
             if let Some(section) = super::source_scan::observe_title(
-                &self.0,
+                app,
                 &owner,
                 &delivery.locator,
                 candidate,
@@ -83,7 +194,7 @@ impl DesktopAuthority {
 }
 
 struct AccountRequestFence {
-    app: AppHandle,
+    account: Account,
     generation: u64,
     verified_policy: Option<VerifiedPolicy>,
     upload: Option<(Service, String, String)>,
@@ -120,7 +231,10 @@ impl RequestFence for AccountRequestFence {
     }
 
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
-        let controller = self.app.state::<Controller>();
+        let Some(app) = self.account.app() else {
+            return self.admit_body(start);
+        };
+        let controller = app.state::<Controller>();
         let _admission = controller
             .account_admission
             .try_lock()
@@ -139,8 +253,13 @@ impl RequestFence for AccountRequestFence {
     }
 
     fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
-        let controller = self.app.state::<Controller>();
-        if controller.account_generation.load(Ordering::Acquire) != self.generation {
+        if let Some(app) = self.account.app()
+            && app
+                .state::<Controller>()
+                .account_generation
+                .load(Ordering::Acquire)
+                != self.generation
+        {
             return Err(TransportError::Unauthorized);
         }
         start();
@@ -153,7 +272,10 @@ impl RequestFence for AccountRequestFence {
     }
 
     fn bearer_rejected(&self, bearer: &str) {
-        let controller = self.app.state::<Controller>();
+        let Some(app) = self.account.app() else {
+            return;
+        };
+        let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == self.generation;
         if current()
             && let Ok(mut engine) = controller.engine.lock()
@@ -169,7 +291,7 @@ impl AccountRequestFence {
     fn activity(&self, finalizing: bool) -> Option<super::status::UploadActivity> {
         let (service, account_id, capture_id) = self.upload.as_ref()?;
         Some(super::status::UploadActivity::start(
-            &self.app,
+            self.account.app()?,
             super::status::ActiveUpload {
                 generation: self.generation,
                 service: service.clone(),
@@ -184,14 +306,14 @@ impl AccountRequestFence {
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
-        if !upload_allowed(&self.0, delivery)? {
+        if !upload_allowed(&self.store, delivery)? {
             return Err(TransportError::Unauthorized);
         }
-        let proofs = current_source(&self.0, delivery)?.ok_or(TransportError::Unauthorized)?;
+        let proofs = current_source(&self.store, delivery)?.ok_or(TransportError::Unauthorized)?;
         if delivery.locator.format == CaptureSourceKind::CodexJsonl {
             // Codex admission reads the native state DB. Verify the full route
             // before that read, even when no upload request will follow.
-            tauri::async_runtime::block_on(verify_source_policy(&self.0, delivery, proofs))?;
+            tauri::async_runtime::block_on(verify_source_policy(self, delivery, proofs))?;
         }
         Ok(())
     }
@@ -201,11 +323,26 @@ impl Authority for DesktopAuthority {
         delivery: &Delivery,
         candidate: &Candidate,
     ) -> Result<(), TransportError> {
-        if matches_open_store(&owner(delivery), &delivery.locator, candidate) {
-            Ok(())
-        } else {
-            Err(TransportError::Unauthorized)
+        if !matches_open_store(&owner(delivery), &delivery.locator, candidate) {
+            return Err(TransportError::Unauthorized);
         }
+        let local = self
+            .store
+            .repository_policy_snapshot()
+            .map_err(|_| TransportError::Offline)?;
+        let allowed = |path: &Path| source_allowed(path, &local.ignored_paths);
+        if candidate.source_kind() == CaptureSourceKind::ClaudeJsonl {
+            candidate
+                .check_claude_access(&allowed)
+                .map_err(|_| TransportError::Unauthorized)?;
+        } else if candidate.source_kind() == CaptureSourceKind::CursorCliAgentJsonl {
+            candidate
+                .check_cursor_cli_access(&allowed)
+                .map_err(|_| TransportError::Unauthorized)?;
+        } else if !allowed(candidate.source_path()) {
+            return Err(TransportError::Unauthorized);
+        }
+        Ok(())
     }
 
     fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
@@ -221,38 +358,31 @@ impl Authority for DesktopAuthority {
             operation,
             Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
         );
-        // A saved plan can return its receipt even after local access is lost.
-        let needs_source = !reconcile && operation != Operation::Status;
-        let app = self.0.clone();
+        let needs_source = requires_source_access(operation);
+        let host = self.clone();
         let selected = delivery.clone();
-        let generation = app
-            .state::<Controller>()
-            .account_generation
-            .load(Ordering::Acquire);
-        let read = app.state::<Controller>().reads.clone();
-        let (bearer, proofs) = read
+        let generation = self.account.app().map_or(0, |app| {
+            app.state::<Controller>()
+                .account_generation
+                .load(Ordering::Acquire)
+        });
+        let (bearer, proofs) = self
+            .reads
             .run({
-                let app = app.clone();
                 move || {
                     let delivery = selected;
-                    let controller = app.state::<Controller>();
-                    let account_current =
-                        || controller.account_generation.load(Ordering::Acquire) == generation;
-                    let current = || {
-                        account_current()
-                            && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
-                    };
-                    let mut engine = SharedEngine::new(&controller.engine, generation)
-                        .with_session_sync_app(&app)
-                        .with_background_auth_notifications();
-                    let bearer = match engine.capture_token(&delivery, &account_current, &current) {
-                        Ok(bearer) => bearer,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                    let bearer =
+                        match host
+                            .account
+                            .bearer(&host.store, generation, &delivery, reconcile)
+                        {
+                            Ok(bearer) => bearer,
+                            Err(error) => return Ok(Err(error)),
+                        };
                     if !needs_source {
                         return Ok(Ok((bearer, None)));
                     }
-                    Ok(current_source(&app, &delivery)
+                    Ok(current_source(&host.store, &delivery)
                         .and_then(|proofs| proofs.ok_or(TransportError::Unauthorized))
                         .map(|proofs| (bearer, Some(proofs))))
                 }
@@ -260,12 +390,12 @@ impl Authority for DesktopAuthority {
             .await
             .map_err(|_| TransportError::Offline)??;
         let verified_policy = if let Some(proofs) = proofs {
-            Some(verify_source_policy(&app, delivery, proofs).await?)
+            Some(verify_source_policy(self, delivery, proofs).await?)
         } else {
             None
         };
         let fence = AccountRequestFence {
-            app,
+            account: self.account.clone(),
             generation,
             verified_policy,
             finalization: std::sync::Mutex::default(),
@@ -291,7 +421,7 @@ impl Authority for DesktopAuthority {
         // this signed target. The transport checks the full request binding.
         if path.starts_with('/')
             && upload_origin_allowed(&delivery.service.resource, origin)
-            && upload_allowed(&self.0, delivery)?
+            && upload_allowed(&self.store, delivery)?
         {
             Ok(())
         } else {
@@ -393,7 +523,7 @@ fn checkout_section<'a>(
 /// folder approval that covers it. Approval for a subfolder alone grants no
 /// checkout observation.
 fn approved_checkout<'a>(
-    app: &AppHandle,
+    store: &Store,
     delivery: &'a Delivery,
     cwd: &Path,
 ) -> Result<(&'a Path, SourceProofs), CheckoutError> {
@@ -405,82 +535,115 @@ fn approved_checkout<'a>(
         .filter(|proof| proof.checkout_root && route_path_is_under(cwd, &proof.path))
         .max_by_key(|proof| proof.path.components().count())
         .ok_or(Absent)?;
-    if !upload_allowed(app, delivery).map_err(|_| Retry)? {
-        return Err(Retry);
-    }
-    let source = current_source(app, delivery)
+    let source = current_source(store, delivery)
         .map_err(|_| Retry)?
         .ok_or(Retry)?;
     if !source.cwd {
         return Err(Absent);
     }
-    let store = app.state::<Store>();
     let owner = owner(delivery);
     let mut connection = store.lock();
     let tx = connection.transaction().map_err(|_| Retry)?;
     if read_repository_policy_generation(&tx).map_err(|_| Retry)? != source.local_generation {
         return Err(Retry);
     }
-    let saved = super::read_saved(&tx, &owner).map_err(|_| Retry)?;
-    let policy = PolicyStore::load(&tx, &owner).map_err(|_| Retry)?;
-    let approved = policy.approvals.iter().any(|approval| {
-        let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
-            return false;
-        };
-        delivery.approval_ids.contains(&approval.id)
-            && approval.workspace.owner == owner
-            && approval.workspace.id == delivery.identity.destination_id
-            && approval.workspace.membership_generation == delivery.membership_generation
-            && approval.source_scope == delivery.locator.source_scope_id
-            && super::selection::choice_at(&saved, &policy, &root.path)
-                .is_ok_and(|choice| choice.is_some_and(|choice| &choice.id == folder_id))
-    });
-    approved
+    let (rules, root_id) =
+        selected_rules_in(&tx, &owner, delivery, Some(&root.path)).map_err(|_| Retry)?;
+    if rules.is_empty() {
+        return Err(Retry);
+    }
+    checkout_approved(&rules, root_id.as_deref())
         .then_some((root.path.as_path(), source))
         .ok_or(Absent)
 }
 
-fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
-    Ok(!selected_rules(app, delivery)?.is_empty())
+fn checkout_approved(rules: &[ApprovalRule], root_id: Option<&str>) -> bool {
+    rules.iter().any(
+        |rule| matches!(rule, ApprovalRule::OwnedCwd(folder) if Some(folder.as_str()) == root_id),
+    )
+}
+
+#[test]
+fn only_a_direct_root_grant_permits_checkout_metadata() {
+    use antiburn_cloud_sync::policy::RepositoryId;
+    let origin = ApprovalRule::Origin(RepositoryId("github.com/example/project".into()));
+    let child = ApprovalRule::OwnedCwd("root/src".into());
+    let root = ApprovalRule::OwnedCwd("root".into());
+    assert!(!checkout_approved(
+        std::slice::from_ref(&origin),
+        Some("root")
+    ));
+    assert!(!checkout_approved(&[origin, child], Some("root")));
+    assert!(!checkout_approved(std::slice::from_ref(&root), None));
+    assert!(checkout_approved(&[root], Some("root")));
+}
+
+fn upload_allowed(store: &Store, delivery: &Delivery) -> Result<bool, TransportError> {
+    Ok(!selected_rules(store, delivery)?.is_empty())
 }
 
 /// Keep only active grants that the queue selected for this exact destination.
-fn selected_rules(
-    app: &AppHandle,
-    delivery: &Delivery,
-) -> Result<Vec<ApprovalRule>, TransportError> {
+fn selected_rules(store: &Store, delivery: &Delivery) -> Result<Vec<ApprovalRule>, TransportError> {
     let owner = owner(delivery);
-    let store = app.state::<crate::store::Store>();
     let mut connection = store.lock();
     let transaction = connection
         .transaction()
         .map_err(|_| TransportError::Offline)?;
-    if antiburn_cloud_sync::queue::Queue::paused_in(&transaction, &owner)
-        .map_err(|_| TransportError::Offline)?
-    {
-        return Ok(Vec::new());
+    Ok(selected_rules_in(&transaction, &owner, delivery, None)?.0)
+}
+
+/// Read pause, grants and the optional checkout choice in one snapshot.
+fn selected_rules_in(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &PolicyOwner,
+    delivery: &Delivery,
+    checkout: Option<&Path>,
+) -> Result<(Vec<ApprovalRule>, Option<String>), TransportError> {
+    if Queue::paused_in(tx, owner).map_err(|_| TransportError::Offline)? {
+        return Ok((Vec::new(), None));
     }
-    let policy = PolicyStore::load(&transaction, &owner).map_err(|_| TransportError::Offline)?;
-    let saved = super::read_saved(&transaction, &owner).map_err(|_| TransportError::Offline)?;
+    let saved = super::read_saved(tx, owner).map_err(|_| TransportError::Offline)?;
+    // The oldest approval across all scopes breaks ties for duplicate paths.
+    let duplicate = checkout.is_some_and(|root| {
+        saved
+            .folders
+            .values()
+            .filter(|folder| antiburn_cloud_sync::policy::route_paths_equal(root, &folder.path))
+            .nth(1)
+            .is_some()
+    });
+    let policy = if duplicate {
+        PolicyStore::load(tx, owner)
+    } else {
+        PolicyStore::load_for_scope(tx, owner, &delivery.locator.source_scope_id)
+    }
+    .map_err(|_| TransportError::Offline)?;
     if delivery
         .folder_proofs
         .iter()
         .any(|proof| super::selection::choice_at(&saved, &policy, &proof.path).is_err())
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
-    Ok(policy
+    let root_id = checkout.and_then(|path| {
+        super::selection::choice_at(&saved, &policy, path)
+            .ok()
+            .flatten()
+            .map(|choice| choice.id.clone())
+    });
+    let rules = policy
         .approvals
         .into_iter()
         .filter(|approval| {
             delivery.approval_ids.contains(&approval.id)
-                && approval.workspace.owner == owner
+                && &approval.workspace.owner == owner
                 && approval.workspace.id == delivery.identity.destination_id
                 && approval.workspace.membership_generation == delivery.membership_generation
                 && approval.source_scope == delivery.locator.source_scope_id
         })
         .map(|approval| approval.rule)
-        .collect())
+        .collect();
+    Ok((rules, root_id))
 }
 
 struct SourceProofs {
@@ -493,11 +656,12 @@ struct SourceProofs {
 /// Recheck an unqueued lookup selection against the same local permissions
 /// as an upload. The caller checks the policy revisions again at dispatch.
 pub(super) fn lookup_generation(app: &AppHandle, delivery: &Delivery) -> Option<u64> {
-    let rules = selected_rules(app, delivery).ok()?;
+    let store = app.state::<Store>();
+    let rules = selected_rules(&store, delivery).ok()?;
     if rules.is_empty() {
         return None;
     }
-    let proofs = current_source(app, delivery).ok()??;
+    let proofs = current_source(&store, delivery).ok()??;
     if !delivery.live_origins.is_empty() {
         let origins =
             tauri::async_runtime::block_on(verified_origins(delivery, proofs.live_origins));
@@ -540,56 +704,107 @@ async fn verified_origins(
 
 /// Verify live checkout origins and bind a surviving route to both revisions.
 async fn verify_source_policy(
-    app: &AppHandle,
+    host: &DesktopAuthority,
     delivery: &Delivery,
     proofs: SourceProofs,
 ) -> Result<VerifiedPolicy, TransportError> {
     let origins = verified_origins(delivery, proofs.live_origins).await;
-    let app = app.clone();
+    let store = host.store.clone();
     let delivery = delivery.clone();
-    let read = app.state::<Controller>().reads.clone();
-    read.run(move || {
-        let owner = owner(&delivery);
-        if matching_store(&owner, &delivery.locator).is_none() {
-            return Ok(None);
+    host.reads
+        .run(move || {
+            let owner = owner(&delivery);
+            if matching_store(&owner, &delivery.locator).is_none() {
+                return Ok(None);
+            }
+            let mut connection = store.lock();
+            let tx = connection
+                .transaction()
+                .map_err(|_| "Could not check Cloud policy.")?;
+            let local_generation = read_repository_policy_generation(&tx)
+                .map_err(|_| "Could not check local source policy.")?;
+            if local_generation != proofs.local_generation {
+                return Ok(None);
+            }
+            let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
+                .map_err(|_| "Could not check Cloud policy.")?;
+            Ok(revision.map(|cloud_revision| VerifiedPolicy {
+                owner,
+                cloud_revision,
+                local_generation,
+            }))
+        })
+        .await
+        .map_err(|_| TransportError::Offline)?
+        .ok_or(TransportError::Unauthorized)
+}
+
+fn source_allowed(path: &Path, ignored: &std::collections::HashSet<String>) -> bool {
+    !is_ignored(path, ignored) && antiburn_local::discovery::source_path_access(path).is_allowed()
+}
+
+/// A saved plan can return its receipt or be cancelled after local access is lost.
+fn requires_source_access(operation: Operation) -> bool {
+    !matches!(
+        operation,
+        Operation::Status
+            | Operation::ReconcileReserve
+            | Operation::ReconcileStatus
+            | Operation::Cancel
+    )
+}
+
+/// Check the files behind a saved locator, including locators that name only
+/// a store. Reopen and each content request use the same local policy snapshot
+/// for the exact files and their route proofs.
+fn source_files_allowed(
+    locator: &SourceLocator,
+    recorded_cwds: Option<&[std::path::PathBuf]>,
+    includes_title: bool,
+    ignored: &std::collections::HashSet<String>,
+) -> bool {
+    let allowed = |path: &Path| source_allowed(path, ignored);
+    if !allowed(&locator.location) {
+        return false;
+    }
+    match locator.format {
+        CaptureSourceKind::ClaudeJsonl => locator
+            .check_claude_access(&Limits::default(), &allowed)
+            .is_ok(),
+        CaptureSourceKind::CursorCliAgentJsonl => {
+            let Some([cwd]) = recorded_cwds else {
+                return false;
+            };
+            locator
+                .check_cursor_cli_access(&Limits::default(), cwd, includes_title, &allowed)
+                .is_ok()
         }
-        let store = app.state::<Store>();
-        let mut connection = store.lock();
-        let tx = connection
-            .transaction()
-            .map_err(|_| "Could not check Cloud policy.")?;
-        let local_generation = read_repository_policy_generation(&tx)
-            .map_err(|_| "Could not check local source policy.")?;
-        if local_generation != proofs.local_generation {
-            return Ok(None);
+        CaptureSourceKind::CursorIdeComposer => {
+            antiburn_cloud_capture::CursorIdeDiscoveryPage::check_workspace_access(
+                &locator.location,
+                &allowed,
+            )
+            .is_ok()
         }
-        let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
-            .map_err(|_| "Could not check Cloud policy.")?;
-        Ok(revision.map(|cloud_revision| VerifiedPolicy {
-            owner,
-            cloud_revision,
-            local_generation,
-        }))
-    })
-    .await
-    .map_err(|_| TransportError::Offline)?
-    .ok_or(TransportError::Unauthorized)
+        CaptureSourceKind::OpenCodeSqliteV2 => {
+            antiburn_cloud_capture::title::database_allowed(&locator.location, &allowed)
+        }
+        CaptureSourceKind::PiJsonl | CaptureSourceKind::CodexJsonl => true,
+    }
 }
 
 fn current_source(
-    app: &AppHandle,
+    store: &Store,
     delivery: &Delivery,
 ) -> Result<Option<SourceProofs>, TransportError> {
     use antiburn_local::discovery::{agents::codex::codex_home_from_rollout, source_path_access};
     let path = &delivery.locator.location;
-    let store = app.state::<crate::store::Store>();
     let local = store
         .repository_policy_snapshot()
         .map_err(|_| TransportError::Offline)?;
     let excluded = |path: &Path| is_ignored(path, &local.ignored_paths);
-    if !source_path_access(path).is_allowed()
-        || excluded(path)
-        || (!delivery.approved_folders.is_empty() && delivery.recorded_cwds.is_none())
+    if (!delivery.approved_folders.is_empty() && delivery.recorded_cwds.is_none())
+        || !source_allowed(path, &local.ignored_paths)
     {
         return Ok(None);
     }
@@ -621,6 +836,23 @@ fn current_source(
     let Some(root) = matching_store(&owner(delivery), &delivery.locator) else {
         return Ok(None);
     };
+    if !source_files_allowed(
+        &delivery.locator,
+        delivery.recorded_cwds.as_deref(),
+        delivery.selected_title_fingerprint().is_some(),
+        &local.ignored_paths,
+    ) {
+        return Ok(None);
+    }
+    let parents = delivery
+        .locator
+        .pi_parent_paths()
+        .map_err(|_| TransportError::Unauthorized)?;
+    if parents.iter().any(|path| {
+        !path.starts_with(&root) || excluded(path) || !source_path_access(path).is_allowed()
+    }) {
+        return Ok(None);
+    }
     let proofs = SourceProofs {
         local_generation: local.generation,
         ignored_paths: local.ignored_paths,
@@ -636,7 +868,13 @@ fn current_source(
     };
     // The capture policy verifies the live or frozen header against this store.
     // Keep the existing fence for a previously observed state DB that disappears.
-    let state = home.join("state_5.sqlite").symlink_metadata();
+    let state_path = home.join("state_5.sqlite");
+    if !antiburn_cloud_capture::title::database_allowed(&state_path, &|path| {
+        source_allowed(path, &proofs.ignored_paths)
+    }) {
+        return Ok(None);
+    }
+    let state = state_path.symlink_metadata();
     let scope = &delivery.locator.source_scope_id;
     let db = store.lock();
     let included = match state {

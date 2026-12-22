@@ -9,7 +9,7 @@
 //! transcript do not share an atomic snapshot.
 
 #[cfg(any(unix, windows))]
-mod files;
+pub(crate) mod files;
 #[cfg(any(unix, windows))]
 mod timestamp;
 
@@ -52,9 +52,9 @@ impl Candidate {
             limits.validate()?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             match &self.source {
-                CandidateSource::Claude(source) => files::claude(source, limits, deadline),
+                CandidateSource::Claude(source) => files::claude(source, limits, deadline, None),
                 CandidateSource::Codex(source, policy) => {
-                    files::codex(source, *policy, limits, deadline)
+                    files::codex(source, *policy, limits, deadline, |_| {})
                 }
                 CandidateSource::Pi(source) => files::pi(source, limits, deadline),
                 CandidateSource::OpenCode(source) => source.activity_evidence(limits, deadline),

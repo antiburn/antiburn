@@ -1576,7 +1576,9 @@ fn large_resumed_publication_reports_contention() {
     use std::time::Instant;
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
-    let record = session("synthetic-large-session", 1_000);
+    let fingerprint = "sv1:synthetic-large-session";
+    let mut record = session("synthetic-large-session", 1_000);
+    record.source_fingerprint = Some(fingerprint.into());
     store
         .upsert_sessions(
             std::slice::from_ref(&record),
@@ -1628,7 +1630,7 @@ fn large_resumed_publication_reports_contention() {
         .lock()
         .query_row("SELECT source_generation FROM session", [], |r| r.get(0))
         .unwrap();
-    let projection = projection_record(record.key.clone(), "synthetic", generation);
+    let projection = projection_record(record.key.clone(), fingerprint, generation);
     let completion = EvidenceCompletion {
         claim_fence: 2,
         status: PublishedEvidence::Ready,

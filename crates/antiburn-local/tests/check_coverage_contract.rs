@@ -413,7 +413,13 @@ fn non_core_control_and_cache_checks_do_not_gain_clean_applicability() {
 fn coverage_documents_list_every_source_format_once_with_valid_statuses() {
     let check_coverage = coverage_document("check-coverage.md");
     let session_coverage = coverage_document("session-coverage.md");
-    const CHECK_STATUSES: &[&str] = &["Assessable", "Partial", "Unsupported", "Unknown"];
+    const CHECK_STATUSES: &[&str] = &[
+        "Assessable",
+        "Clean only",
+        "Partial",
+        "Unsupported",
+        "Unknown",
+    ];
 
     let expected: BTreeSet<_> = SOURCE_FORMATS
         .iter()
@@ -635,7 +641,11 @@ fn first_tier_matrix_matches_engine_gates_and_reachable_routes() {
             let evidence = complete_evidence(source);
             // M/B/K product cells can be supplied by the desktop's current
             // inventory. The engine session gate covers the other checks.
-            if !matches!(
+            if agent == AgentKind::Codex && detector == DetectorId::OverpoweredSubagents {
+                // A complete session can pass. The reader cannot bind a worker model to its call.
+                assert!(eligible(detector, &evidence));
+                assert_eq!(documented.finding, FindingSupport::Unavailable);
+            } else if !matches!(
                 detector,
                 DetectorId::UnusedMcpServers
                     | DetectorId::UnusedBuiltInTools

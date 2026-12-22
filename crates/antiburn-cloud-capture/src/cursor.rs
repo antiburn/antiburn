@@ -143,7 +143,10 @@ impl CursorSource {
             version_observations: Vec::new(),
             version_scan_complete: false,
             owned_version_complete: false,
-            relationship: Relationship::Unknown,
+            relationship: match &self.0 {
+                CursorProvider::Cli(source) => source.relationship(),
+                CursorProvider::Ide(_) => Relationship::Unknown,
+            },
             history_completeness: "unknown".into(),
             sections,
         }
@@ -226,27 +229,35 @@ pub fn reopen_cursor_ide(workspace: &Path, id: &str, limits: &Limits) -> Result<
     Ok(CursorSource(CursorProvider::Ide(ide::reopen(workspace, id)?)).candidate())
 }
 
-/// Reopen an exact CLI transcript below the authorized `agent-transcripts` root.
+/// Pass the authorized `agent-transcripts` root for a top-level CLI session.
+/// For a child, pass its exact `<parent>/subagents/<id>.jsonl` file path.
 ///
 /// Authorize the paired chat metadata root under the same `.cursor` first.
 /// Scope and admit under the current folder policy before capture. Run on a
 /// bounded blocking worker.
-pub fn reopen_cursor_cli(root: &Path, id: &str, limits: &Limits) -> Result<Candidate> {
+pub fn reopen_cursor_cli(path: &Path, id: &str, limits: &Limits) -> Result<Candidate> {
     limits.validate()?;
     if !safe_id(id) {
         return Err(Error::InvalidIdentity);
     }
+    let (root, parent) = cli::locator(path, id)?;
     let root = cli::CliRoot::open(root)?;
+    let deadline = Instant::now() + SOURCE_TIME;
+    let index = root.index(limits, deadline, Some(id))?;
+    if index.parent(id)? != parent {
+        return Err(Error::IdentityMismatch);
+    }
     let source = root
-        .reopen(id, limits, Instant::now() + SOURCE_TIME)?
+        .reopen(id, parent, limits, deadline)?
         .ok_or(Error::UnsupportedSource)?;
     Ok(CursorSource(CursorProvider::Cli(source)).candidate())
 }
 
 /// List exact CLI transcripts in one authorized `agent-transcripts` root.
 ///
-/// It visits at most 16 session entries per page to bound retained directory
-/// handles. It reads only same-ID metadata, never transcript content. Transcripts
+/// It indexes bounded names and checks metadata for up to 16 IDs per page.
+/// The chat grant must include the child's `store.db` and SQLite sidecars.
+/// It reads only same-ID metadata, never transcript content. Transcripts
 /// without that sidecar or with no conversation are not candidates. Ambiguous
 /// sources mark the page partial without blocking a healthy sibling.
 /// Run on a bounded blocking worker. Scope and admit candidates independently.
@@ -255,39 +266,5 @@ pub fn discover_cursor_cli_page(
     after: Option<&str>,
     limits: &Limits,
 ) -> Result<CursorCliDiscoveryPage> {
-    limits.validate()?;
-    if after.is_some_and(|id| !safe_id(id)) {
-        return Err(Error::InvalidIdentity);
-    }
-    let root = cli::CliRoot::open(root)?;
-    let mut names = root.ids(limits)?;
-    names.retain(|name| after.is_none_or(|after| name.as_str() > after));
-    let page_size = limits.discovery_sessions.min(MAX_CLI_PAGE);
-    let next_cursor = if names.len() > page_size {
-        names.truncate(page_size);
-        names.last().cloned()
-    } else {
-        None
-    };
-    let mut candidates = Vec::new();
-    let mut partial = false;
-    let deadline = Instant::now() + SOURCE_TIME;
-    let visited = names.len();
-    for id in names {
-        crate::opencode::check_deadline(deadline)?;
-        match root.reopen(&id, limits, deadline) {
-            Ok(Some(source)) => {
-                candidates.push(CursorSource(CursorProvider::Cli(source)).candidate());
-            }
-            Ok(None) | Err(Error::Io(std::io::ErrorKind::NotFound)) => {}
-            Err(Error::Limit) => return Err(Error::Limit),
-            Err(_) => partial = true,
-        }
-    }
-    Ok(CursorCliDiscoveryPage {
-        candidates,
-        next_cursor,
-        visited,
-        partial,
-    })
+    CursorCliDiscoveryPage::discover_with_access(root, after, limits, &|_| true)
 }

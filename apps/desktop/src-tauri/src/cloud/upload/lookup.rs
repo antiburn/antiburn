@@ -1,16 +1,15 @@
 //! Check one approved batch against Cloud before reading full source bytes.
 
 use super::{ApiRequest, ApiResponse, RequestAuthority, TransportError};
-use crate::cloud::{Controller, auth::Session, engine::SharedEngine};
+use crate::cloud::auth::Session;
 use antiburn_cloud_sync::policy::{PolicyOwner, Workspace};
 use reqwest::header::{DATE, HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    sync::{Mutex, atomic::Ordering},
+    sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager};
 
 /// Source identity and local evidence for one approved destination.
 #[derive(Clone, Serialize)]
@@ -228,19 +227,15 @@ impl CachedSupport {
 /// Run on a blocking worker without a store lock or SQLite write transaction.
 /// `current` can read policy in a short transaction outside the engine mutex.
 /// `None` selects normal capture when the service cannot use this batch.
-pub fn lookup(
-    app: &AppHandle,
-    generation: u64,
+pub(in crate::cloud) fn lookup(
+    engine: &mut impl RequestAuthority,
     workspace: &Workspace,
     items: &[Item],
+    account_current: &dyn Fn() -> bool,
     current: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<Match>>, Failure> {
-    let controller = app.state::<Controller>();
-    let account_current = || controller.account_generation.load(Ordering::Acquire) == generation;
+    let generation = engine.expected_generation();
     let live = || account_current() && current();
-    let mut engine = SharedEngine::new(&controller.engine, generation)
-        .with_session_sync_app(app)
-        .with_background_auth_notifications();
     let owner = &workspace.owner;
     let batch = Batch {
         version: 1,
@@ -272,7 +267,7 @@ pub fn lookup(
             batch.account_id,
             (batch.destination_id, batch.membership_generation),
             &owner.resource,
-            (&account_current, &live),
+            (account_current, &live),
             operation,
         )
     };

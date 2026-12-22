@@ -734,13 +734,10 @@ impl HttpTransport {
         });
         let response = match self.request(Route::PartGrant, &grant, check_spool) {
             Err(error) if error.is_conflict() => {
-                let previous_attempt = self.known_attempt.clone();
                 self.renew(&Binding::new(reservation, Some(plan)), check_spool)?;
-                if self.known_attempt != previous_attempt {
-                    // The spool saves the renewal and checks status before another part.
-                    return Err(TransportError::Offline.into());
-                }
-                self.request(Route::PartGrant, &grant, check_spool)?
+                // Even a renewal with the same ID can follow a change in
+                // provisional parts. Reconcile status before another grant.
+                return Err(TransportError::Offline.into());
             }
             result => result?,
         };
@@ -1310,6 +1307,16 @@ async fn read_api(
         });
     }
     if !response.status().is_success() {
+        if status == 400
+            && serde_json::from_slice::<ApiError>(&body)
+                .is_ok_and(|error| error.code == "invalid_capture" && !error.retryable)
+        {
+            *retry_wait = match route {
+                Route::Status(_) => Some(RetryWait::StatusRejected),
+                Route::Cancel => Some(RetryWait::CancellationRejected),
+                _ => None,
+            };
+        }
         return Err(TransportError::Rejected);
     }
     let attempt = if matches!(route, Route::Capabilities | Route::Cancel) {
@@ -1384,16 +1391,17 @@ async fn read_bounded(response: &mut Response) -> Result<Vec<u8>, TransportError
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+struct ApiError {
+    code: String,
+    retryable: bool,
+    #[serde(rename = "message")]
+    _message: String,
+    #[serde(rename = "request_id")]
+    _request_id: String,
+}
+
 fn capacity_refused(body: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct ApiError {
-        code: String,
-        retryable: bool,
-        #[serde(rename = "message")]
-        _message: String,
-        #[serde(rename = "request_id")]
-        _request_id: String,
-    }
     serde_json::from_slice::<ApiError>(body)
         .is_ok_and(|error| error.code == "capture_limit" && error.retryable)
 }

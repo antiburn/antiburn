@@ -20,6 +20,7 @@ fn test_delivery(directory: &Path) -> Delivery {
         },
         membership_generation: None,
         locator: SourceLocator {
+            pi_parent_ids: Vec::new(),
             format: CaptureSourceKind::PiJsonl,
             location: directory.join("test.journal"),
             native_session_id: "test-id".into(),

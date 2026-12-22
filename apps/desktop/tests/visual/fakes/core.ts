@@ -601,6 +601,10 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         sessionsUploaded: 42,
         preparing: false,
         waitingForCloud: false,
+        hasHeldRecovery: false,
+        hasHeldUpload: false,
+        awaitingConfirmation: 0,
+        retrying: false,
         uploading: skipped ? 0 : 2,
         lastCheckedAt: 200,
         check: syncRequest

@@ -1,15 +1,15 @@
 //! Check receipts after Desktop saves a folder and reads provider evidence.
 
 use super::*;
-use crate::cloud::folder_catalog::{FolderAccess, inspect_folder, verify_delivery_folders};
+use crate::cloud::folder_catalog::{FolderAccess, inspect_folder};
 use crate::cloud::work::BlockingWork;
 use crate::store::cloud_capture::{RootScope, SourceKind};
-use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
+use antiburn_cloud_capture::{CaptureSourceKind, Limits, Relationship};
 use antiburn_cloud_sync::{
     policy::{Coverage, FolderRoutes, route_paths_equal},
     queue::{AcceptedSource, Delivery, SourcePage},
     runtime::{DeliveryActivity, Runtime, SyncObserver},
-    transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
+    transport::HttpTransportFactory,
 };
 use std::{
     collections::HashSet,
@@ -19,10 +19,14 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[path = "family_replay.rs"]
+mod family_replay;
 #[path = "../../../../../../../fixtures/cloud/six-routes/materialize.rs"]
 mod fixtures;
 #[path = "../../../../../../../crates/antiburn-cloud-sync/tests/support/loopback.rs"]
 mod loopback;
+#[path = "upload_throughput_integration_tests.rs"]
+mod upload_throughput;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -32,6 +36,8 @@ const APPROVED_AT: i64 = 1_767_225_599_000;
 const READ_AT: i64 = APPROVED_AT + 10_000;
 const CODEX_ROOT_ID: &str = "019b76da-a801-7000-8000-000000000002";
 const CODEX_CHILD_ID: &str = "019b76da-a801-7000-8000-000000000003";
+const PI_PARENT_ID: &str = "synthetic-pi-parent";
+const PI_CHILD_ID: &str = "synthetic-pi-child";
 const LEGACY_DRAFT: &str = r#"{"screen":"folders","folderSync":{"roots":[]}}"#;
 const LEGACY_REQUEST: &str = r#"{"request_id":"legacy","account_id":"synthetic-account","destination_id":"synthetic-personal","consent_version":"native-full-content-v1","roots":[],"sources":[],"discovery_complete":false,"cancelled":false}"#;
 
@@ -64,11 +70,6 @@ fn seed_legacy_data(database: &Path) {
         .unwrap();
 }
 
-struct TestAuthority {
-    observe_checkout: bool,
-}
-struct TestFence;
-
 #[derive(Clone, Default)]
 struct ReceiptLog(Arc<Mutex<Vec<AcceptedSource>>>);
 
@@ -86,68 +87,6 @@ impl SyncObserver for ReceiptLog {
 impl DeliveryActivity for ReceiptLog {
     fn accepted(&self, source: AcceptedSource) {
         self.0.lock().unwrap().push(source);
-    }
-}
-
-impl RequestFence for TestFence {
-    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
-        start();
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Authority for TestAuthority {
-    fn capture_sections(
-        &self,
-        delivery: &Delivery,
-        candidate: &antiburn_cloud_capture::Candidate,
-    ) -> antiburn_cloud_capture::MetadataSections {
-        if !self.observe_checkout {
-            return Default::default();
-        }
-        self.check_source(delivery).unwrap();
-        let root = candidate.admitted_project_path().unwrap();
-        let section = tauri::async_runtime::block_on(
-            crate::cloud::repository_checkout::capture_section(root, root, HashSet::new()),
-        )
-        .unwrap();
-        [("antiburn.git-checkout".into(), section)].into()
-    }
-
-    fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
-        if !verify_delivery_folders(delivery, &HashSet::new()) {
-            return Err(TransportError::Unauthorized);
-        }
-        Ok(())
-    }
-
-    async fn authorize(
-        &self,
-        delivery: &Delivery,
-        _: Operation,
-    ) -> Result<RequestAuthorization, TransportError> {
-        assert_eq!(delivery.identity.account_id, "synthetic-account");
-        assert_eq!(delivery.identity.destination_id, "synthetic-personal");
-        assert!(!delivery.approval_ids.is_empty());
-        Ok(RequestAuthorization::new(
-            "synthetic-access".into(),
-            TestFence,
-        ))
-    }
-
-    fn authorize_upload_target(
-        &self,
-        delivery: &Delivery,
-        origin: &str,
-        path: &str,
-    ) -> Result<(), TransportError> {
-        if !authority::upload_origin_allowed(&delivery.service.resource, origin)
-            || !path.starts_with("/parts/")
-        {
-            return Err(TransportError::Unauthorized);
-        }
-        Ok(())
     }
 }
 
@@ -238,6 +177,74 @@ fn seed_codex_child(sessions: &Path, project: &Path) {
     .unwrap();
 }
 
+// Keep the branched Pi fixture separate from the parent that launches this child.
+fn seed_pi_child(sessions: &Path, project: &Path) {
+    use serde_json::json;
+
+    let parent = sessions.join(format!("2026-01-01T00-00-01-000Z_{PI_PARENT_ID}.jsonl"));
+    let child = parent
+        .with_extension("")
+        .join("review")
+        .join("run-0")
+        .join("session.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    let header = json!({"type":"session","version":3,"id":PI_PARENT_ID,"cwd":project});
+    let prompt = json!({"type":"message","id":"prompt","parentId":null,
+        "timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"Review the fixture."}});
+    let call = json!({"type":"message","id":"launch","parentId":"prompt",
+        "timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[
+            {"type":"toolCall","name":"subagent","id":"worker","arguments":{}}]}});
+    let result = json!({"type":"message","id":"result","parentId":"launch",
+        "timestamp":"2026-01-01T00:00:04Z","message":{"role":"toolResult","toolName":"subagent",
+            "toolCallId":"worker","details":{"runId":"review","results":[{"index":0,"sessionFile":child}]}}});
+    fs::write(&parent, format!("{header}\n{prompt}\n{call}\n{result}\n")).unwrap();
+    let header = json!({"type":"session","version":3,"id":PI_CHILD_ID,
+        "cwd":project,"parentSession":parent});
+    let task = json!({"type":"message","id":"task","parentId":null,
+        "timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"Check the receipt."}});
+    fs::write(child, format!("{header}\n{task}\n")).unwrap();
+}
+
+fn assert_family_proof(scope: &str, read: &sources::SourceRead) {
+    if read.locator.format == CaptureSourceKind::CursorIdeComposer {
+        assert_eq!(read.relationship.relationship(), &Relationship::Unknown);
+        return;
+    }
+    let (child, parent, proof) = match (
+        read.locator.native_session_id.as_str(),
+        read.locator.native_agent_id.as_deref(),
+    ) {
+        ("synthetic-main-session", Some("synthetic-worker")) => (
+            "synthetic-main-session/subagents/agent-synthetic-worker".to_owned(),
+            "synthetic-main-session".to_owned(),
+            "claude-subagents-layout-v1",
+        ),
+        (CODEX_CHILD_ID, None) => (
+            format!("codex/{CODEX_CHILD_ID}"),
+            format!("codex/{CODEX_ROOT_ID}"),
+            "codex-session-meta-thread-spawn-v1",
+        ),
+        (PI_CHILD_ID, None) => {
+            assert_eq!(read.locator.pi_parent_ids, [PI_PARENT_ID]);
+            (
+                format!("pi/{PI_CHILD_ID}"),
+                format!("pi/{PI_PARENT_ID}"),
+                "pi-subagents-v1",
+            )
+        }
+        _ => return,
+    };
+    assert_eq!(read.candidate.source_id(), format!("{scope}/{child}"));
+    assert_eq!(
+        read.relationship.relationship(),
+        &Relationship::Child {
+            parent_source_id: format!("{scope}/{parent}"),
+            proof: proof.into(),
+        }
+    );
+    assert!(read.relationship.digest().is_some());
+}
+
 async fn scan_sources(
     queue: &Queue,
     owner: &PolicyOwner,
@@ -278,6 +285,7 @@ async fn scan_with_index(
                     .unwrap()
                     .unwrap();
                 let read = sources::read_source(source, &limits, &|| true).unwrap();
+                assert_family_proof(&scope, &read);
                 assert!(source_scan::matches_open_store(
                     owner,
                     &read.locator,
@@ -415,6 +423,257 @@ async fn reviewed_desktop_folder_reaches_provider_receipts() {
     assert_reviewed_folder_receipts(selection::Mode::Settings).await;
 }
 
+async fn approve_project(
+    queue: &Queue,
+    workspace: &Workspace,
+    project: &Path,
+    sources: &[RootScope],
+    onboarding: Option<Binding>,
+) {
+    let source_scopes: BTreeSet<_> = sources
+        .iter()
+        .map(|source| source.source_scope_id.clone())
+        .collect();
+    let row = inspect_folder(project, &HashSet::new()).await;
+    assert_eq!(row.access, FolderAccess::Ready);
+    let id = row.id.as_str().to_owned();
+    let review = FolderReview {
+        expected_revision: 0,
+        policy_revision: 0,
+        selection: Selection {
+            roots: vec![selection::Root {
+                folder_id: id.clone(),
+                workspace_id: workspace.id.clone(),
+            }],
+            reviewed_ids: [id.clone()].into(),
+            ..Selection::default()
+        },
+        folders: [(id.clone(), SavedFolder { path: row.path })].into(),
+        choices: [(
+            id.clone(),
+            FolderChoice {
+                id: id.clone(),
+                parent: None,
+                decision: FolderDecision::Approved {
+                    workspace: workspace.clone(),
+                    source_scopes: source_scopes.clone(),
+                    inherited: false,
+                    routes: FolderRoutes::Full { origin: None },
+                },
+            },
+        )]
+        .into(),
+        authority: SaveAuthority {
+            workspaces: [workspace.clone()].into(),
+            folder_scopes: source_scopes
+                .into_iter()
+                .map(|scope| (id.clone(), scope))
+                .collect(),
+            ..SaveAuthority::default()
+        },
+        codex_title_homes: Default::default(),
+        onboarding,
+    };
+    let account = workspace.owner.clone();
+    queue
+        .write(move |tx| review.commit(tx, &account, APPROVED_AT))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Recreate an old approval that stopped before the last Claude store.
+/// The caller checks all receipts and repeats discovery after restart.
+async fn approve_large_inventory(
+    queue: &Queue,
+    store: &crate::store::Store,
+    root: &Path,
+    project: &Path,
+    workspace: &Workspace,
+    sources: &[RootScope],
+    binding: Binding,
+) -> RootScope {
+    use crate::store::cloud_capture::SourceSelection;
+    use antiburn_cloud_sync::policy::CoverageGap;
+    let owner = &workspace.owner;
+    let unrelated = root.join("unapproved");
+    fs::create_dir(&unrelated).unwrap();
+    let neighbor = fixtures::materialize(
+        Path::new(PACKAGE),
+        &root.join("0-neighbor"),
+        &unrelated,
+        CaptureSourceKind::ClaudeJsonl,
+    );
+    let last = sources
+        .iter()
+        .find(|r| r.source_kind == SourceKind::ClaudeJsonl)
+        .unwrap();
+    let projects = Path::new(&last.path).parent().unwrap();
+    let mut paths = Vec::new();
+    for n in 0..511 {
+        let path = projects.join(format!("store-{n}"));
+        fs::create_dir(&path).unwrap();
+        paths.push(path);
+    }
+    paths.insert(12, projects.join("unreadable"));
+    paths.push(neighbor.clone());
+    paths.push(PathBuf::from(&last.path));
+    let mut discovery = sources::RootDiscovery::synthetic(
+        paths
+            .into_iter()
+            .map(|path| SourceSelection {
+                source_kind: SourceKind::ClaudeJsonl,
+                path: path.to_str().unwrap().into(),
+            })
+            .collect(),
+    );
+    let generation = store.repository_policy_snapshot().unwrap().generation;
+    let mut inventory = source_scan::Inventory::new(HashSet::new(), generation);
+    let mut ordered = Vec::new();
+    while inventory.coverage.discovering {
+        // Exhaust the first page budget after one lookup. The last store must
+        // still reach the receipt checks without repeating the first lookup.
+        let budget = std::cell::Cell::new(true);
+        let page = discovery
+            .next_page(
+                &BTreeSet::new(),
+                &|| true,
+                &|| budget.get(),
+                &mut |selection| {
+                    budget.set(!ordered.is_empty());
+                    source_scan::scope_at(owner, selection.source_kind, Path::new(&selection.path))
+                        .map(Some)
+                },
+            )
+            .unwrap();
+        if ordered.is_empty() {
+            assert_eq!(page.roots.len(), 1);
+            assert!(!page.complete);
+        }
+        assert!(page.roots.len() <= sources::ROOT_PAGE_SIZE);
+        ordered.extend(page.roots.iter().cloned());
+        inventory
+            .admit_page(store, owner, page, &|| Some(()))
+            .unwrap();
+    }
+    assert_eq!(inventory.roots.len(), 513);
+    assert!(inventory.coverage.gaps.remove(&CoverageGap::SourceAccess));
+    assert!(inventory.projects.contains(&last.source_scope_id));
+    assert_eq!(ordered.pop().as_ref(), Some(last));
+    assert_eq!(ordered.len(), 512);
+    let neighbor = ordered
+        .iter()
+        .find(|r| Path::new(&r.path) == neighbor)
+        .unwrap()
+        .clone();
+    let mut other_roots: Vec<_> = sources
+        .iter()
+        .filter(|r| r.source_kind != SourceKind::ClaudeJsonl)
+        .cloned()
+        .collect();
+    ordered.extend(other_roots.iter().cloned());
+    approve_project(queue, workspace, project, &ordered, Some(binding)).await;
+    let policy = queue.load_policy(owner).await.unwrap();
+    assert!(
+        policy
+            .approvals
+            .iter()
+            .all(|grant| grant.source_scope != last.source_scope_id)
+    );
+    // Until the other approved IDs are accounted for, the new path could
+    // belong to a replacement. No store can inherit the old approval.
+    let (pending, _) = worker::pending_projects(&policy, &inventory.projects);
+    assert!(matches!(
+        worker::eligible_projects(&policy, &mut inventory, pending),
+        Err(CoverageGap::SourceAccess)
+    ));
+    let foreign = root.join("new-home/projects/foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    let rejected = source_scan::scope_at(owner, SourceKind::ClaudeJsonl, &foreign).unwrap();
+    other_roots.push(RootScope {
+        path: foreign.to_str().unwrap().into(),
+        source_kind: SourceKind::ClaudeJsonl,
+        source_scope_id: rejected.clone(),
+    });
+    inventory
+        .admit_page(
+            store,
+            owner,
+            sources::RootPage {
+                roots: other_roots,
+                complete: true,
+                partial: false,
+            },
+            &|| Some(()),
+        )
+        .unwrap();
+    assert!(inventory.coverage.gaps.is_empty());
+    let (pending, folders) = worker::pending_projects(&policy, &inventory.projects);
+    assert_eq!(
+        pending,
+        BTreeSet::from([last.source_scope_id.clone(), rejected.clone()])
+    );
+    let mut groups = worker::eligible_projects(&policy, &mut inventory, pending).unwrap();
+    assert!(inventory.coverage.gaps.contains(&CoverageGap::SourceAccess));
+    assert_eq!(groups.len(), 1);
+    let group = groups.pop().unwrap();
+    assert_eq!(Some(group.home), source_scan::project_home(owner, projects));
+    let scopes = BTreeSet::from_iter(group.scopes);
+    assert_eq!(scopes, BTreeSet::from([last.source_scope_id.clone()]));
+    let id = folders.keys().next().unwrap().clone();
+    assert_eq!(group.folders, BTreeSet::from([id.clone()]));
+    assert_eq!(&folders[&id], workspace);
+    let workspace = workspace.clone();
+    let scope = last.source_scope_id.clone();
+    queue
+        .write(move |tx| {
+            let mut stale = workspace.clone();
+            stale.membership_generation = Some("stale".into());
+            let extend = |revision, destination| {
+                Queue::extend_folder_scopes_in(
+                    tx,
+                    &workspace.owner,
+                    revision,
+                    &BTreeMap::from([(id.clone(), destination)]),
+                    &scopes,
+                )
+            };
+            assert!(extend(policy.revision, stale).is_err());
+            assert!(extend(policy.revision - 1, workspace.clone()).is_err());
+            let updated = extend(policy.revision, workspace.clone())?;
+            assert!(updated.revision > policy.revision);
+            let (pending, _) = worker::pending_projects(&updated, &inventory.projects);
+            assert_eq!(pending, BTreeSet::from([rejected.clone()]));
+            assert!(
+                worker::eligible_projects(&updated, &mut inventory, pending)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                PolicyStore::load_for_scope(tx, &workspace.owner, &rejected)?
+                    .approvals
+                    .is_empty()
+            );
+            let updated = PolicyStore::load_for_scope(tx, &workspace.owner, &scope)?;
+            assert!(
+                updated
+                    .approvals
+                    .iter()
+                    .any(|grant| grant.source_scope == scope)
+            );
+            assert!(
+                updated
+                    .approvals
+                    .iter()
+                    .all(|grant| grant.approved_at_ms == APPROVED_AT)
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    neighbor
+}
+
 async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::cloud::tests::desktop_profile_with(&temp, seed_legacy_data);
@@ -424,7 +683,8 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     if matches!(mode, selection::Mode::Settings) {
         fs::create_dir_all(git.join("objects")).unwrap();
         fs::create_dir(git.join("refs")).unwrap();
-        fs::write(git.join("HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        // Keep the checkout boundary stable until the first commit is available.
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     }
     let server = loopback::Loopback::start().await;
     {
@@ -468,67 +728,33 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     drop(queue);
     let queue = open_queue(database.clone()).await.unwrap();
-    let sources = materialize_sources(&root, &project, &owner);
+    let mut sources = materialize_sources(&root, &project, &owner);
     // The selected folder is empty at approval. Add its first Pi session
     // after reopening the queue under the same approved store identity.
     let pi_store = sources
         .iter()
         .find(|source| source.source_kind == SourceKind::PiJsonl)
+        .cloned()
         .unwrap();
     let journal =
         Path::new(&pi_store.path).join("2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl");
     let pending_journal = fs::read(&journal).unwrap();
     fs::remove_file(&journal).unwrap();
-    let source_scopes: BTreeSet<_> = sources
-        .iter()
-        .map(|source| source.source_scope_id.clone())
-        .collect();
-    let row = inspect_folder(&project, &HashSet::new()).await;
-    assert_eq!(row.access, FolderAccess::Ready);
-    let id = row.id.as_str().to_owned();
-    let review = FolderReview {
-        expected_revision: 0,
-        policy_revision: 0,
-        selection: Selection {
-            roots: vec![selection::Root {
-                folder_id: id.clone(),
-                workspace_id: workspace.id.clone(),
-            }],
-            reviewed_ids: [id.clone()].into(),
-            ..Selection::default()
-        },
-        folders: [(id.clone(), SavedFolder { path: row.path })].into(),
-        choices: [(
-            id.clone(),
-            FolderChoice {
-                id: id.clone(),
-                parent: None,
-                decision: FolderDecision::Approved {
-                    workspace: workspace.clone(),
-                    source_scopes: source_scopes.clone(),
-                    inherited: false,
-                    routes: FolderRoutes::Full { origin: None },
-                },
-            },
-        )]
-        .into(),
-        authority: SaveAuthority {
-            workspaces: [workspace.clone()].into(),
-            folder_scopes: source_scopes
-                .into_iter()
-                .map(|scope| (id.clone(), scope))
-                .collect(),
-            ..SaveAuthority::default()
-        },
-        codex_title_homes: Default::default(),
-        onboarding: onboarding.then(|| binding.clone()),
-    };
-    let account = owner.clone();
-    queue
-        .write(move |tx| review.commit(tx, &account, APPROVED_AT))
-        .await
-        .unwrap()
-        .unwrap();
+    if onboarding {
+        let neighbor = approve_large_inventory(
+            &queue,
+            &store,
+            &root,
+            &project,
+            &workspace,
+            &sources,
+            binding.clone(),
+        )
+        .await;
+        sources.push(neighbor);
+    } else {
+        approve_project(&queue, &workspace, &project, &sources, None).await;
+    }
     let queue = open_queue(database.clone()).await.unwrap();
     let draft =
         SavedDraft::decode(store.cloud_draft(&owner.account_id, &workspace.id).unwrap()).unwrap();
@@ -539,14 +765,22 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     };
     assert!(draft.screen_for(&binding.draft_grant()) == expected_screen);
     fs::write(journal, pending_journal).unwrap();
+    seed_pi_child(Path::new(&pi_store.path), &project);
+    let pi_child_source = format!("{}/pi/{PI_CHILD_ID}", pi_store.source_scope_id);
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
-    let mut expected = scan_sources(&queue, &owner, sources.clone()).await;
+    let (later, first): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .cloned()
+        .partition(|source| onboarding && source.source_kind == SourceKind::ClaudeJsonl);
+    let mut expected = scan_sources(&queue, &owner, first).await;
     let expected_ids = [
         ("synthetic-main-session", None),
         ("synthetic-main-session", Some("synthetic-worker")),
         (CODEX_ROOT_ID, None),
         (CODEX_CHILD_ID, None),
         ("synthetic-pi-session", None),
+        (PI_PARENT_ID, None),
+        (PI_CHILD_ID, None),
         ("synthetic-opencode-session", None),
         ("synthetic-ide-composer", None),
         (fixtures::CURSOR_DESKTOP_SESSION_ID, None),
@@ -554,17 +788,9 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     ];
     let count = expected_ids.len();
     let confirmation_count = u64::try_from(count).unwrap();
-    assert_eq!(expected.len(), count);
-    for (native_id, child) in expected_ids {
-        assert!(
-            expected
-                .values()
-                .any(|(id, agent)| id == native_id && agent.as_deref() == child)
-        );
-    }
     assert_eq!(
         queue.policy_progress(&owner).await.unwrap().uploads_left,
-        count
+        expected.len()
     );
 
     let service = server.service.clone();
@@ -586,37 +812,48 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         worker::providers(),
         HttpTransportFactory::new(
             server.service.clone(),
-            Arc::new(TestAuthority {
-                observe_checkout: false,
-            }),
+            Arc::new(authority::DesktopAuthority::for_test(
+                store.clone(),
+                owner.clone(),
+                workspace.id.clone(),
+            )),
         )
         .unwrap(),
     )
     .await
     .unwrap()
     .with_observer(Arc::new(receipts.clone()));
-    let first_id: String = queue
-        .read(|tx| {
-            Ok::<_, anyhow::Error>(tx.query_row(
-                "SELECT capture_id FROM sync_deliveries ORDER BY capture_id LIMIT 1",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    let release = server.stall_first_put(&first_id);
+    let release = server.stall_first_put(loopback::ANY_CAPTURE);
     server.state.lock().unwrap().hold_integrity = true;
     let (stop, stopping) = watch::channel(false);
     let task = tokio::spawn(worker.run(stopping));
     tokio::time::timeout(Duration::from_secs(15), async {
-        while !server.state.lock().unwrap().put_order.contains(&first_id) {
+        while server.state.lock().unwrap().put_order.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the selected capture should send a part");
+    .expect("the worker should send the first part");
     assert!(queue.policy_progress(&owner).await.unwrap().uploads_left > 0);
+    // The last project and its unrelated neighbor can finish discovery
+    // while another store still has an active upload.
+    if onboarding {
+        let found = scan_sources(&queue, &owner, later).await;
+        assert_eq!(found.len(), 2);
+        expected.extend(found);
+    }
+    assert_eq!(expected.len(), count);
+    for (native_id, child) in expected_ids {
+        assert!(
+            expected
+                .values()
+                .any(|(id, agent)| id == native_id && agent.as_deref() == child)
+        );
+    }
+    assert_eq!(
+        queue.policy_progress(&owner).await.unwrap().uploads_left,
+        count
+    );
     release.add_permits(1);
     // A slow host can take more than 20 seconds for the batch. Only a
     // new capture ID counts as progress, so retries cannot hide a stall.
@@ -665,6 +902,13 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     task.await.unwrap().unwrap();
     let proofs = std::mem::take(&mut *receipts.0.lock().unwrap());
     assert_eq!(proofs.len(), count);
+    assert_eq!(
+        proofs
+            .iter()
+            .map(|proof| &proof.source_id)
+            .collect::<BTreeSet<_>>(),
+        expected.keys().collect::<BTreeSet<_>>()
+    );
     status::integration_tests::assert_receipts_publish_during_discovery(
         &queue,
         owner.clone(),
@@ -677,6 +921,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     for (request, _) in reservations {
         let (native_id, _) = expected.remove(&request.identity.source_id).unwrap();
         assert_eq!(request.native_session_id, native_id);
+        assert_eq!(request.identity.account_id, owner.account_id);
         assert_eq!(request.identity.destination_id, workspace.id);
         let receipt = queue
             .status(&request.identity.capture_id)
@@ -687,6 +932,9 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
             .unwrap();
         assert_eq!(receipt.status.identity, request.identity);
         assert!(receipt.status.integrity_accepted);
+        if native_id == PI_CHILD_ID {
+            assert_eq!(receipt.status.identity.source_id, pi_child_source);
+        }
     }
     assert!(expected.is_empty());
     let queue = open_queue(database).await.unwrap();
@@ -700,6 +948,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         assert_late_opencode_index(&queue, &owner, &store, opencode).await;
     }
     if !onboarding {
+        fs::write(git.join("HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
         // Simulate receipts from a host that could not observe this checkout.
         queue
             .write(|tx| {
@@ -726,9 +975,11 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
             worker::providers(),
             HttpTransportFactory::new(
                 server.service.clone(),
-                Arc::new(TestAuthority {
-                    observe_checkout: true,
-                }),
+                Arc::new(authority::DesktopAuthority::for_test(
+                    store.clone(),
+                    owner.clone(),
+                    workspace.id.clone(),
+                )),
             )
             .unwrap(),
         )

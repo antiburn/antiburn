@@ -95,6 +95,9 @@ mod privacy_tests;
 mod publication;
 #[cfg(test)]
 mod publish_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tests/recorded_cli_integration_tests.rs"]
+mod recorded_cli_integration_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

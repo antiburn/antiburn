@@ -685,6 +685,7 @@ async fn cursor_cli_requires_the_exact_inline_transcript() {
     let candidate =
         antiburn_cloud_capture::reopen_cursor_cli(&transcripts, ID, &Limits::default()).unwrap();
     let locator = SourceLocator {
+        pi_parent_ids: Vec::new(),
         format: CaptureSourceKind::CursorCliAgentJsonl,
         location: transcripts,
         native_session_id: ID.into(),
@@ -804,6 +805,7 @@ async fn codex_binding_resolves_the_desktop_key_for_the_exact_store() {
         )
         .unwrap();
     let locator = SourceLocator {
+        pi_parent_ids: Vec::new(),
         format: CaptureSourceKind::CodexJsonl,
         location: file.clone(),
         native_session_id: ID.into(),

@@ -22,6 +22,7 @@ fn delivery(path: &Path) -> Delivery {
         },
         membership_generation: None,
         locator: SourceLocator {
+            pi_parent_ids: Vec::new(),
             format: CaptureSourceKind::PiJsonl,
             location: path.join("session.jsonl"),
             native_session_id: "session".into(),

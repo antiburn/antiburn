@@ -122,6 +122,10 @@ struct HeaderPayload<'a> {
     #[serde(borrow, alias = "parentThreadId")]
     parent_thread_id: Option<&'a RawValue>,
     #[serde(borrow)]
+    thread_source: Option<&'a RawValue>,
+    #[serde(borrow)]
+    attached_thread: Option<&'a RawValue>,
+    #[serde(borrow)]
     source: Option<&'a RawValue>,
 }
 
@@ -163,6 +167,12 @@ impl From<HeaderPayload<'_>> for CodexHeader {
             .map(|source| source.subagent.thread_spawn.parent_thread_id)
             .filter(|id| {
                 safe_id(id)
+                    && payload
+                        .attached_thread
+                        .is_none_or(|value| value.get() == "false")
+                    && payload
+                        .thread_source
+                        .is_none_or(|value| string(Some(value)).as_deref() == Some("subagent"))
                     && payload
                         .parent_thread_id
                         .is_none_or(|parent| string(Some(parent)).as_ref() == Some(id))

@@ -82,6 +82,65 @@ fn discovers_all_native_identities_without_grouping_children_or_forks() {
 }
 
 #[test]
+fn child_snapshot_keeps_its_parent_before_and_after_its_first_message() {
+    let (_directory, path, connection) = database(CURRENT);
+    connection
+        .execute_batch(
+            "DELETE FROM session_message WHERE session_id='ses_child';
+             DELETE FROM event_sequence WHERE aggregate_id='ses_child';
+             DELETE FROM job WHERE session_id='ses_child';",
+        )
+        .unwrap();
+    let child = source(&path, "ses_child");
+    let parent = source(&path, "ses_main");
+    let (before, edge) = exported(&child);
+    assert_eq!(edge.parent_session_id.as_deref(), Some("ses_main"));
+    assert_eq!(row_counts(&before)["session_v2"], 1);
+    assert_eq!(row_counts(&before)["session_message"], 0);
+    assert_eq!(row_counts(&before)["job"], 0);
+    assert!(!has_native_text(&before, "parent-owned child summary"));
+    let (parent_rows, parent_edge) = exported(&parent);
+    assert!(parent_edge.parent_session_id.is_none());
+    assert!(has_native_text(&parent_rows, "parent-owned child summary"));
+
+    connection
+        .execute(
+            "INSERT INTO session_message VALUES ('late', 'ses_child', 'user', 1, 3, 3, ?1)",
+            [r#"{"text":"late child request"}"#],
+        )
+        .unwrap();
+    let (after, edge) = exported(&child);
+    assert_eq!(edge.parent_session_id.as_deref(), Some("ses_main"));
+    assert_eq!(row_counts(&after)["session_message"], 1);
+    assert!(has_native_text(&after, r#"{"text":"late child request"}"#));
+    assert_eq!(exported(&parent).0, parent_rows);
+}
+
+#[test]
+fn conflicting_and_self_referential_edges_fail_before_exporting_rows() {
+    let (_directory, path, connection) = database(CURRENT);
+    let child = source(&path, "ses_child");
+    for (parent, fork) in [
+        (Some("ses_child"), None),
+        (None, Some("ses_child")),
+        (Some("ses_main"), Some("ses_fork")),
+    ] {
+        connection
+            .execute(
+                "UPDATE session_v2 SET parent_id=?1, fork_session_id=?2 WHERE id='ses_child'",
+                (parent, fork),
+            )
+            .unwrap();
+        assert!(matches!(
+            export(&child, &Limits::default(), |_| panic!(
+                "invalid child emitted rows"
+            )),
+            Err(Error::InvalidSource)
+        ));
+    }
+}
+
+#[test]
 fn current_snapshot_keeps_all_owned_source_and_scoped_dependencies() {
     let (_directory, path, _connection) = database(CURRENT);
     let (records, relationship) = exported(&source(&path, "ses_main"));
@@ -286,7 +345,7 @@ fn committed_wal_and_later_concurrent_writes_use_one_snapshot() {
     let source = source(&path, "ses_main");
     let changed = Cell::new(false);
     let mut records = Vec::<Value>::new();
-    export(&source, &Limits::default(), |bytes| {
+    let edge = export(&source, &Limits::default(), |bytes| {
         if !changed.replace(true) {
             connection
                 .execute_batch(
@@ -299,6 +358,7 @@ fn committed_wal_and_later_concurrent_writes_use_one_snapshot() {
         Ok(())
     })
     .unwrap();
+    assert!(edge.parent_session_id.is_none());
     assert!(has_native_text(
         &records,
         "{\"text\":\"committed WAL value\"}"

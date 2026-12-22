@@ -1,5 +1,7 @@
+use super::super::source_scan;
 use super::*;
 use antiburn_cloud_capture::{BuiltinProvider, CaptureProvider};
+use antiburn_cloud_sync::policy::PolicyOwner;
 use md5::{Digest, Md5};
 use std::fs;
 
@@ -76,10 +78,7 @@ impl TestStore {
                 let cursor = self.root.join(".cursor");
                 let cwd = self.project.to_str().unwrap();
                 let project_key = cwd.strip_prefix('/').unwrap().replace('/', "-");
-                let workspace_key: String = Md5::digest(cwd)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                let workspace_key = self.cursor_workspace();
                 let path = cursor.join(format!("projects/{project_key}/agent-transcripts"));
                 self.copy_fixture(
                     "cursor-cli/synthetic-cli-session.jsonl",
@@ -94,6 +93,13 @@ impl TestStore {
                 path
             }
         }
+    }
+
+    fn cursor_workspace(&self) -> String {
+        Md5::digest(self.project.to_str().unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn copy_fixture(&self, fixture: &str, destination: &Path) {
@@ -181,7 +187,7 @@ fn root_listing_advances_through_claude_projects_without_index_rows() {
     let mut complete = false;
     for _ in 0..10 {
         let page = catalog
-            .next_page(&excluded, &|| true, &mut |root| {
+            .next_page(&excluded, &|| true, &|| true, &mut |root| {
                 assert_ne!(root, &skip);
                 Ok(Some(SCOPE.into()))
             })
@@ -223,7 +229,9 @@ fn cursor_roots_use_exact_project_layout_and_source_exclusions() {
     // The default OpenCode paths are machine-wide. Keep this test on its fixture.
     catalog.home = None;
     let page = catalog
-        .next_page(&excluded, &|| true, &mut |_| Ok(Some(SCOPE.into())))
+        .next_page(&excluded, &|| true, &|| true, &mut |_| {
+            Ok(Some(SCOPE.into()))
+        })
         .unwrap();
     assert!(page.complete && !page.partial);
     assert_eq!(
@@ -260,7 +268,7 @@ fn inventory_authorizes_an_empty_root_with_the_saved_id_and_reports_lookup_gaps(
         }
     };
     let page = catalog
-        .next_page(&BTreeSet::new(), &|| true, &mut scope_for)
+        .next_page(&BTreeSet::new(), &|| true, &|| true, &mut scope_for)
         .unwrap();
     assert!(page.complete && page.partial);
     let [scope]: [RootScope; 1] = page.roots.try_into().unwrap();
@@ -325,6 +333,327 @@ fn provider_locators_round_trip_all_six_roots_and_keep_child_ids() {
         }
         assert_eq!(saw_child, kind == ClaudeJsonl);
     }
+}
+
+fn scoped_scan(kind: CaptureSourceKind, root: &Path) -> (PolicyOwner, ProviderScan) {
+    let owner = PolicyOwner {
+        account_id: "synthetic-account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let source_kind = SourceKind::from(kind);
+    let scan = ProviderScan::new(RootScope {
+        path: root.to_str().unwrap().into(),
+        source_kind,
+        source_scope_id: source_scan::scope_at(&owner, source_kind, root).unwrap(),
+    })
+    .unwrap();
+    (owner, scan)
+}
+
+/// Check the original store, durable locator and native export without a transport.
+#[test]
+#[ignore = "requires isolated, idle OpenCode and Cursor CLI sources"]
+fn recorded_store_exports_offline() {
+    use antiburn_cloud_capture::ProjectSelection;
+    let original = |key| {
+        let path = PathBuf::from(std::env::var_os(key).expect("missing isolated input"));
+        assert!(path.is_absolute() && path.canonicalize().is_ok_and(|p| p == path));
+        path
+    };
+    let cursor = original("AB_CURSOR_FILE");
+    let limits = Limits::default();
+    for (kind, root, project) in [
+        (
+            CaptureSourceKind::OpenCodeSqliteV2,
+            original("ANTIBURN_RECORDED_OPENCODE_DB"),
+            original("AB_OPENCODE_PROJECT"),
+        ),
+        (
+            CaptureSourceKind::CursorCliAgentJsonl,
+            cursor.ancestors().nth(2).unwrap().to_owned(),
+            original("AB_CURSOR_PROJECT"),
+        ),
+    ] {
+        let (owner, mut scan) = scoped_scan(kind, &root);
+        let selection = ProjectSelection::new(vec![project]).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut after = None;
+        let mut verified = 0;
+        let mut bytes = 0;
+        let mut excluded = 0;
+        loop {
+            let page = settled_page(&mut scan, after.as_deref(), &limits, &|_, _| false);
+            assert!(!page.partial);
+            for item in page.sources {
+                assert!(seen.insert(item.source_id().to_owned()));
+                let read = read_source(item, &limits, &|| true)
+                    .map_err(|(error, _)| error)
+                    .unwrap();
+                let locator =
+                    serde_json::from_slice(&serde_json::to_vec(&read.locator).unwrap()).unwrap();
+                let mut current = BuiltinProvider::new(kind, None)
+                    .reopen(&locator, &limits)
+                    .unwrap();
+                assert!(current.source_id() == read.candidate.source_id());
+                assert!(source_scan::matches_open_store(&owner, &locator, &current));
+                if selection.admit(&current).expect("check project").is_none() {
+                    excluded += 1;
+                    continue;
+                }
+                if kind == CaptureSourceKind::OpenCodeSqliteV2 {
+                    let (digest, size) = current
+                        .measure_sqlite_export(&limits, Some(&selection))
+                        .unwrap();
+                    assert!(
+                        size > 0
+                            && current
+                                .opencode_content_digest(&limits, &selection)
+                                .is_ok_and(|fresh| fresh == digest)
+                    );
+                    bytes += size;
+                } else {
+                    if current.source_path() != cursor {
+                        continue;
+                    }
+                    let digest = current.cursor_content_digest(&limits, &selection).unwrap();
+                    assert!(
+                        read.candidate
+                            .cursor_content_digest(&limits, &selection)
+                            .is_ok_and(|fresh| fresh == digest)
+                    );
+                    bytes += fs::metadata(&cursor).unwrap().len();
+                }
+                verified += 1;
+            }
+            if page.complete {
+                break;
+            }
+            assert!(page.next_cursor.is_some() && page.next_cursor != after);
+            after = page.next_cursor;
+        }
+        println!(
+            "store {kind:?} sources={} excluded={excluded} verified={verified} bytes={bytes}",
+            seen.len()
+        );
+        assert!(verified > 0);
+        if kind == CaptureSourceKind::OpenCodeSqliteV2 {
+            assert_eq!(verified + excluded, seen.len());
+        } else {
+            assert_eq!(verified, 1);
+        }
+    }
+}
+
+#[test]
+fn nested_pi_locators_reopen_the_exact_child_after_restart() {
+    let store = TestStore::new();
+    let root = store.root.join("pi");
+    let parent = root.join("workspace/time_parent.jsonl");
+    let child = parent.with_extension("").join("run/run-0/session.jsonl");
+    let nested = child.with_extension("").join("next/run-0/session.jsonl");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    for (file, id, previous, run, launched) in [
+        (&parent, "parent", None, "run", Some(&child)),
+        (&child, "child", Some(&parent), "next", Some(&nested)),
+        (&nested, "nested", Some(&child), "", None),
+    ] {
+        let header = serde_json::json!({"type":"session","id":id,"version":3,
+            "cwd":store.project,"parentSession":previous});
+        let prompt = serde_json::json!({"type":"message","id":format!("{id}-prompt"),
+            "parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"work"}});
+        let mut body = format!("{header}\n{prompt}\n");
+        if let Some(launched) = launched {
+            let call = serde_json::json!({"type":"message","id":format!("{id}-call"),
+                "parentId":prompt["id"],"message":{"role":"assistant","content":[
+                    {"type":"toolCall","name":"subagent","id":"worker","arguments":{}}]}});
+            let result = serde_json::json!({"type":"message","id":format!("{id}-result"),
+                "parentId":call["id"],"message":{"role":"toolResult","toolCallId":"worker",
+                    "toolName":"subagent","details":{"runId":run,"results":[{"index":0,"sessionFile":launched}]}}});
+            body.push_str(&format!("{call}\n{result}\n"));
+        }
+        fs::write(file, body).unwrap();
+    }
+    let kind = CaptureSourceKind::PiJsonl;
+    let limits = Limits::default();
+    let (owner, mut scan) = scoped_scan(kind, &root);
+    let page = settled_page(&mut scan, None, &limits, &|_, _| false);
+    drop(scan);
+    assert!(page.complete && !page.partial);
+    assert_eq!(page.sources.len(), 3);
+    let blocked = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+        locator.location == parent
+    });
+    assert!(blocked.sources.is_empty());
+    let blocked = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+        locator.location == child
+    });
+    assert_eq!(blocked.sources.len(), 1);
+    assert_eq!(blocked.sources[0].locator.location, parent);
+    let source = page
+        .sources
+        .into_iter()
+        .find(|s| s.locator.location == nested)
+        .unwrap();
+    let id = format!("{}/pi/nested", source.locator.source_scope_id);
+    assert_eq!(source.source_id(), id);
+    assert!(source.locator.native_agent_id.is_none());
+    let saved = serde_json::to_vec(&source.locator).unwrap();
+    drop(source);
+    let locator: SourceLocator = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        source_scan::matching_store(&owner, &locator).as_deref(),
+        Some(root.as_path())
+    );
+    assert_eq!(locator.pi_parent_ids, ["child", "parent"]);
+    assert_eq!(locator.pi_parent_paths().unwrap(), [child.clone(), parent]);
+    let provider = BuiltinProvider::new(kind, None);
+    let reopened = provider.reopen(&locator, &limits).unwrap();
+    assert_eq!(reopened.source_path(), nested);
+    assert_eq!(reopened.source_id(), id);
+    assert!(source_scan::matches_open_store(&owner, &locator, &reopened));
+    for index in 0..locator.pi_parent_ids.len() {
+        let mut wrong = locator.clone();
+        wrong.pi_parent_ids[index] = "other".into();
+        assert!(provider.reopen(&wrong, &limits).is_err());
+    }
+    let mut wrong = locator.clone();
+    wrong.native_session_id = "child".into();
+    assert!(provider.reopen(&wrong, &limits).is_err());
+    fs::remove_file(child).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
+}
+
+#[test]
+fn claude_checks_the_companion_and_launch_files_before_observation() {
+    let store = TestStore::new();
+    let kind = CaptureSourceKind::ClaudeJsonl;
+    let root = store.source(kind);
+    let children = root.join("synthetic-main-session/subagents");
+    let sibling = children.join("agent-other.jsonl");
+    fs::write(&sibling, "unreadable transcript").unwrap();
+    for denied in [
+        sibling,
+        children.join("agent-synthetic-worker.meta.json"),
+        root.join("synthetic-main-session.jsonl"),
+    ] {
+        let page = settled_page(
+            &mut scanner(kind, &root),
+            None,
+            &Limits::default(),
+            &|locator, _| locator.location == denied,
+        );
+        assert!(page.sources.iter().all(|source| source.locator.native_agent_id.as_deref() != Some("synthetic-worker")));
+        let candidate = antiburn_cloud_capture::reopen_claude(
+            &root,
+            "synthetic-main-session",
+            Some("synthetic-worker"),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            candidate.check_claude_access(&|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+    }
+}
+
+#[test]
+fn cursor_child_keeps_its_exact_file_across_restart_and_exclusions() {
+    let store = TestStore::new();
+    let kind = CaptureSourceKind::CursorCliAgentJsonl;
+    let root = store.source(kind);
+    let child = root.join("synthetic-cli-session/subagents/child.jsonl");
+    store.copy_fixture("cursor-cli/synthetic-cli-session.jsonl", &child);
+    let workspace = store.cursor_workspace();
+    let chat = store
+        .root
+        .join(".cursor/chats")
+        .join(workspace)
+        .join("child");
+    fs::create_dir_all(&chat).unwrap();
+    let metadata = serde_json::json!({
+        "agentId":"child", "schemaVersion":1, "cwd":store.project,
+        "hasConversation":true, "updatedAtMs":1767225601000_i64,
+        "subagentInfo":{"parentAgentId":"synthetic-cli-session"}
+    });
+    fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+
+    let limits = Limits::default();
+    let (owner, mut scan) = scoped_scan(kind, &root);
+    let page = settled_page(&mut scan, None, &limits, &|_, _| false);
+    drop(scan);
+    assert!(page.complete && !page.partial);
+    assert_eq!(page.sources.len(), 2);
+    let source = page
+        .sources
+        .into_iter()
+        .find(|s| s.locator.native_session_id == "child")
+        .unwrap();
+    assert_eq!(source.locator.location, child);
+    assert!(source.locator.native_agent_id.is_none());
+    let saved = serde_json::to_vec(&source.locator).unwrap();
+    let id = format!("{}/cursor/cli/child", source.locator.source_scope_id);
+    assert_eq!(source.source_id(), id);
+    drop(source);
+    let locator: SourceLocator = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        source_scan::matching_store(&owner, &locator).as_deref(),
+        Some(root.as_path())
+    );
+    let provider = BuiltinProvider::new(kind, None);
+    let reopened = provider.reopen(&locator, &limits).unwrap();
+    assert_eq!(reopened.source_id(), id);
+    assert_eq!(reopened.source_path(), child);
+    assert!(source_scan::matches_open_store(&owner, &locator, &reopened));
+    let mut wrong = locator.clone();
+    wrong.native_session_id = "synthetic-cli-session".into();
+    assert!(provider.reopen(&wrong, &limits).is_err());
+
+    let page = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+        locator.location == child
+    });
+    assert_eq!(page.sources.len(), 1);
+    assert_eq!(page.sources[0].locator.location, root);
+    fs::write(chat.join("store.db"), "invalid database").unwrap();
+    for name in [
+        "meta.json",
+        "store.db",
+        "store.db-wal",
+        "store.db-shm",
+        "store.db-journal",
+    ] {
+        let denied = chat.join(name);
+        let page = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+            locator.location == denied
+        });
+        assert!(
+            !page.partial,
+            "must skip the invalid database before opening it"
+        );
+        assert_eq!(page.sources.len(), 1);
+        assert_eq!(page.sources[0].locator.location, root);
+        assert!(matches!(
+            locator.check_cursor_cli_access(&limits, &store.project, false, &|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+        assert!(matches!(
+            reopened.check_cursor_cli_access(&|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+    }
+    fs::remove_file(chat.join("store.db")).unwrap();
+    fs::remove_file(root.join("synthetic-cli-session/synthetic-cli-session.jsonl")).unwrap();
+    assert_eq!(provider.reopen(&locator, &limits).unwrap().source_id(), id);
+    let mut metadata = metadata;
+    metadata["subagentInfo"]["parentAgentId"] = "other".into();
+    fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
+    metadata.as_object_mut().unwrap().remove("subagentInfo");
+    fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
+    fs::remove_file(chat.join("meta.json")).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
 }
 
 fn pi_journal(root: &Path, name: &str, id: &str, cwd: &Path) -> PathBuf {

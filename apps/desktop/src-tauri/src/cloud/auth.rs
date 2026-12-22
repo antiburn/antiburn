@@ -4,7 +4,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, ffi::OsStr, io::Read, time::Duration};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    io::Read,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use url::Url;
 
 #[cfg(windows)]
@@ -111,12 +117,38 @@ pub struct Config {
     pub token: Url,
     pub session: Url,
     pub workspaces: Url,
+    workspace_client: Arc<Mutex<Option<WorkspaceClient>>>,
     pub revocation: Url,
     /// Canonical browser dashboard origin. Never send device proof to it.
     pub dashboard: Option<Url>,
 }
 
+struct WorkspaceClient {
+    endpoint: Url,
+    client: reqwest::blocking::Client,
+}
+
 impl Config {
+    /// Share connections across access requests. Only the request owns the bearer.
+    /// A different endpoint must pass the URL and proxy checks again.
+    fn workspace_client(&self) -> Result<reqwest::blocking::Client, Failure> {
+        let mut cached = self
+            .workspace_client
+            .lock()
+            .map_err(|_| Failure::Unavailable)?;
+        if let Some(pool) = cached.as_ref()
+            && pool.endpoint == self.workspaces
+        {
+            return Ok(pool.client.clone());
+        }
+        let client = client(&self.workspaces)?;
+        *cached = Some(WorkspaceClient {
+            endpoint: self.workspaces.clone(),
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
     /// Default both origins to localhost in debug and to Antiburn in release.
     /// Partial or invalid overrides disable authentication.
     pub fn from_build() -> Option<Self> {
@@ -156,6 +188,7 @@ impl Config {
             revocation: resource_url.join("v1/devices/grants/current/revoke").ok()?,
             session: resource_url.join("v1/devices/grants/current").ok()?,
             workspaces: resource_url.join("v1/captures/destinations").ok()?,
+            workspace_client: Default::default(),
             dashboard: None,
         })
     }
@@ -1100,7 +1133,8 @@ impl Transport for HttpTransport {
         Ok(session)
     }
     fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
-        let response = client(&config.workspaces)?
+        let response = config
+            .workspace_client()?
             .get(config.workspaces.clone())
             .bearer_auth(access)
             .send()

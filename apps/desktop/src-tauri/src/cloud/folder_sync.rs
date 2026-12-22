@@ -332,6 +332,14 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                     owner TEXT PRIMARY KEY NOT NULL,
                     json TEXT NOT NULL
                 ) STRICT;
+                CREATE TABLE IF NOT EXISTS cloud_project_store (
+                    location TEXT PRIMARY KEY NOT NULL,
+                    scope TEXT NOT NULL
+                ) STRICT;
+                CREATE TABLE IF NOT EXISTS cloud_project_home (
+                    scope TEXT PRIMARY KEY NOT NULL,
+                    home TEXT NOT NULL
+                ) STRICT;
                 CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
                     scope TEXT PRIMARY KEY NOT NULL
                 ) STRICT;
@@ -1409,6 +1417,11 @@ async fn save_confirmed(
         (BTreeSet::new(), BTreeMap::new())
     } else {
         let inventory = source_scan::inventory(app, account, &controller.sync_work).await?;
+        if !inventory.can_save_scopes() {
+            return Ok(SaveResult::Blocked {
+                reason: "capture-unavailable",
+            });
+        }
         (
             inventory.roots.into_keys().collect(),
             inventory.codex_title_homes,

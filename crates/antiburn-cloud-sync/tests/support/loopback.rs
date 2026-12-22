@@ -21,6 +21,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+/// Match the first PUT across captures, regardless of worker scheduling.
+pub const ANY_CAPTURE: &str = "*";
+
 pub struct Loopback {
     pub service: Service,
     pub state: Arc<Mutex<State>>,
@@ -30,9 +33,22 @@ pub struct Loopback {
 
 #[derive(Default)]
 pub struct State {
+    pub keep_alive: bool,
+    pub connections: usize,
     pub request_delay: Duration,
     pub confirmation_delay: Duration,
     pub request_count: usize,
+    pub round_trip: Duration,
+    pub control_requests: usize,
+    pub control_body_bytes: u64,
+    pub response_body_bytes: u64,
+    /// Include blocks read before a PUT stalls or disconnects.
+    pub put_body_bytes: u64,
+    active_requests: usize,
+    pub peak_requests: usize,
+    pub part_grants: usize,
+    pub probes_before_grant: Vec<usize>,
+    pub lose_put_reply: bool,
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub reservation_digests: Vec<String>,
     pub lookup_version: Option<u64>,
@@ -58,6 +74,9 @@ pub struct State {
     pub renewals: usize,
     pub attempt: Option<(&'static str, &'static str)>,
     pub refuse_cancel: bool,
+    pub reject_cancel: bool,
+    pub lose_first_cancel: bool,
+    pub pending_first_cancel: bool,
     pub cancellations: Vec<String>,
     pub confirmed_cancellations: Vec<String>,
     pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
@@ -67,6 +86,10 @@ pub struct State {
     pub lose_first_finalization: bool,
     pub hold_integrity: bool,
     pub status_reads: Vec<String>,
+    pub pending_probes: Vec<tokio::time::Instant>,
+    pub reject_status: BTreeSet<String>,
+    pub reject_after_finalize: bool,
+    pub malformed_first_status: bool,
     pub attempt_expires_at: Option<String>,
     pub pending_first_finalization: bool,
     pub lose_next_finalization: bool,
@@ -75,6 +98,7 @@ pub struct State {
     pub manifests: usize,
     pub lose_first_manifest: bool,
     pub stalled_manifest: Option<Arc<Semaphore>>,
+    pub stalled_part_grant: Option<Arc<Semaphore>>,
     pub limit: Option<u64>,
     pub capabilities: usize,
     requests: BTreeMap<String, Capture>,
@@ -199,6 +223,7 @@ impl Loopback {
         }
     }
 
+    /// Pass a capture ID or `ANY_CAPTURE`. A specific ID takes priority.
     pub fn stall_first_put(&self, id: &str) -> Arc<Semaphore> {
         let release = Arc::new(Semaphore::new(0));
         self.state
@@ -232,12 +257,23 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Request> {
-    let mut reader = BufReader::new(stream);
-    let mut first = String::new();
-    if reader.read_line(&mut first).await.unwrap() == 0 {
-        return None;
+/// Count from the request line through the response, including stalled bodies.
+struct ActiveRequest<'a>(&'a Mutex<State>);
+
+impl Drop for ActiveRequest<'_> {
+    fn drop(&mut self) {
+        // A failed protocol assertion can poison the lock during unwinding.
+        if let Ok(mut state) = self.0.lock() {
+            state.active_requests -= 1;
+        }
     }
+}
+
+async fn request(
+    reader: &mut BufReader<TcpStream>,
+    first: &str,
+    shared: &Mutex<State>,
+) -> Option<Request> {
     let mut fields = first.split_ascii_whitespace();
     let method = fields.next().unwrap().to_owned();
     let target = fields.next().unwrap().to_owned();
@@ -296,6 +332,7 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
                 tokio::time::sleep_until(start + Duration::from_micros(consumed as u64 * 4)).await;
             }
             reader.read_exact(block).await.ok()?;
+            shared.lock().unwrap().put_body_bytes += block.len() as u64;
             if let Some(stalled) = stall.take() {
                 let _ = stalled.send(());
                 return std::future::pending().await;
@@ -303,6 +340,9 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
         }
     } else {
         reader.read_exact(&mut body).await.unwrap();
+        let mut state = shared.lock().unwrap();
+        state.control_requests += 1;
+        state.control_body_bytes += body.len() as u64;
     }
     Some(Request {
         method,
@@ -313,6 +353,7 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
 
 async fn write_response(
     stream: &mut TcpStream,
+    shared: &Mutex<State>,
     status: &str,
     body: &impl Serialize,
     attempt: Option<(&str, String)>,
@@ -324,9 +365,12 @@ async fn write_response(
         serde_json::to_vec(body).unwrap()
     };
     let mut headers = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\n",
         body.len()
     );
+    if !shared.lock().unwrap().keep_alive {
+        headers.push_str("Connection: close\r\n");
+    }
     if let Some((id, expiry)) = attempt {
         write!(
             headers,
@@ -338,15 +382,44 @@ async fn write_response(
         write!(headers, "Retry-After: {delay}\r\n").unwrap();
     }
     headers.push_str("\r\n");
-    if stream.write_all(headers.as_bytes()).await.is_ok() {
-        let _ = stream.write_all(&body).await;
+    if stream.write_all(headers.as_bytes()).await.is_ok() && stream.write_all(&body).await.is_ok() {
+        shared.lock().unwrap().response_body_bytes += body.len() as u64;
     }
 }
 
-async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
-    let Some(request) = request(&mut stream, &shared).await else {
-        return;
+async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
+    shared.lock().unwrap().connections += 1;
+    stream.set_nodelay(true).unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut first = String::new();
+        if reader.read_line(&mut first).await.unwrap() == 0 {
+            return;
+        }
+        if !serve_request(&mut reader, &first, origin, &shared).await
+            || !shared.lock().unwrap().keep_alive
+        {
+            return;
+        }
+    }
+}
+
+async fn serve_request(
+    reader: &mut BufReader<TcpStream>,
+    first: &str,
+    origin: &str,
+    shared: &Mutex<State>,
+) -> bool {
+    {
+        let mut state = shared.lock().unwrap();
+        state.active_requests += 1;
+        state.peak_requests = state.peak_requests.max(state.active_requests);
+    }
+    let _active = ActiveRequest(shared);
+    let Some(request) = request(reader, first, shared).await else {
+        return false;
     };
+    let stream = reader.get_mut();
     let delay = {
         let mut state = shared.lock().unwrap();
         state.request_count += 1;
@@ -354,9 +427,9 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             && request.target.starts_with("/v1/captures/")
             && request.target.contains('?');
         if confirmation {
-            state.request_delay + state.confirmation_delay
+            state.request_delay + state.confirmation_delay + state.round_trip
         } else {
-            state.request_delay
+            state.request_delay + state.round_trip
         }
     };
     if request.method == "PUT" {
@@ -383,7 +456,10 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             state.put_order.push(id.into());
             state.in_flight += 1;
             state.peak_puts = state.peak_puts.max(state.in_flight);
-            state.stalled.remove(id)
+            state
+                .stalled
+                .remove(id)
+                .or_else(|| state.stalled.remove(ANY_CAPTURE))
         };
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -400,10 +476,13 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 ("401 Unauthorized", &[][..])
             } else {
                 state.requests.get_mut(id).unwrap().parts.insert(key);
+                if std::mem::take(&mut state.lose_put_reply) {
+                    return false;
+                }
                 ("200 OK", &[][..])
             }
         };
-        write_response(&mut stream, status, &(), None, hints).await;
+        write_response(stream, shared, status, &(), None, hints).await;
     } else {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -420,8 +499,8 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 refusal
             };
             if let Some((status, retry_after)) = refusal {
-                write_response(&mut stream, status, &(), None, &[retry_after]).await;
-                return;
+                write_response(stream, shared, status, &(), None, &[retry_after]).await;
+                return true;
             }
         }
         let (response, release, attempt) = {
@@ -441,6 +520,8 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 .or_else(|| {
                     if request.target.ends_with("/manifest") {
                         state.stalled_manifest.take()
+                    } else if request.target.ends_with("/part-urls") {
+                        state.stalled_part_grant.take()
                     } else {
                         None
                     }
@@ -456,9 +537,12 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body, attempt, &[]).await;
+            write_response(stream, shared, status, &body, attempt, &[]).await;
+        } else {
+            return false;
         }
     }
+    true
 }
 
 fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'static str, Value)> {
@@ -520,10 +604,25 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             }
         }
         state.cancellations.push(id.into());
+        if state.reject_cancel {
+            return Some((
+                "400 Bad Request",
+                json!({
+                    "code": "invalid_capture", "message": "Invalid capture",
+                    "request_id": "synthetic", "retryable": false
+                }),
+            ));
+        }
         if state.refuse_cancel || capture.finalized {
             return Some(("409 Conflict", Value::Null));
         }
+        if std::mem::take(&mut state.pending_first_cancel) {
+            return Some(("202 Accepted", Value::Null));
+        }
         state.confirmed_cancellations.push(id.into());
+        if std::mem::take(&mut state.lose_first_cancel) {
+            return None;
+        }
         return Some(("204 No Content", Value::Null));
     }
     let plan = match operation {
@@ -558,6 +657,23 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     if operation.is_empty() {
         assert_eq!(query, expected_query);
         state.status_reads.push(id.into());
+        if state.finalizations.iter().any(|saved| saved == id) && !capture.finalized {
+            state.pending_probes.push(tokio::time::Instant::now());
+        }
+        if std::mem::take(&mut state.malformed_first_status) {
+            return Some(("200 OK", Value::Null));
+        }
+        if state.reject_status.contains(id)
+            || (state.reject_after_finalize && state.finalizations.iter().any(|saved| saved == id))
+        {
+            return Some((
+                "400 Bad Request",
+                json!({
+                    "code": "invalid_capture", "message": "Invalid capture",
+                    "request_id": "synthetic", "retryable": false
+                }),
+            ));
+        }
         let mut result = ServerStatus {
             identity: plan.identity.clone(),
             manifest_sha256: plan.manifest_sha256.clone(),
@@ -594,6 +710,8 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
     match operation {
         "part-urls" => {
+            state.part_grants += 1;
+            state.probes_before_grant.push(state.status_reads.len());
             if std::mem::take(&mut state.refuse_first_part_grant)
                 || (state.part_grant_requires_renewal && state.renewals == 0)
             {

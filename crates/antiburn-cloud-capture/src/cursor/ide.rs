@@ -111,21 +111,42 @@ struct WorkspaceFolder {
     workspace: Option<serde::de::IgnoredAny>,
 }
 
+impl super::CursorIdeDiscoveryPage {
+    /// Check both databases and their SQLite sidecars before discovery,
+    /// reopen or content dispatch. The locator names the workspace directory.
+    pub fn check_workspace_access(path: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<()> {
+        let (_, user) = workspace_layout(path)?;
+        if !allowed(path)
+            || !allowed(&path.join("workspace.json"))
+            || !crate::title::database_allowed(&path.join("state.vscdb"), allowed)
+            || !crate::title::database_allowed(&user.join("globalStorage/state.vscdb"), allowed)
+        {
+            return Err(Error::SourceExcluded);
+        }
+        Ok(())
+    }
+}
+
+fn workspace_layout(path: &Path) -> Result<(&str, &Path)> {
+    let id = path.file_name().and_then(|name| name.to_str());
+    let id = id.filter(|id| safe_id(id)).ok_or(Error::InvalidSource)?;
+    let storage = path.parent().ok_or(Error::InvalidSource)?;
+    if storage
+        .file_name()
+        .is_none_or(|name| name != "workspaceStorage")
+    {
+        return Err(Error::InvalidSource);
+    }
+    let user = storage.parent().ok_or(Error::InvalidSource)?;
+    if user.file_name().is_none_or(|name| name != "User") {
+        return Err(Error::InvalidSource);
+    }
+    Ok((id, user))
+}
+
 impl Workspace {
     fn open(path: &Path) -> Result<Self> {
-        let id = path.file_name().and_then(|name| name.to_str());
-        let id = id.filter(|id| safe_id(id)).ok_or(Error::InvalidSource)?;
-        let storage = path.parent().ok_or(Error::InvalidSource)?;
-        if storage
-            .file_name()
-            .is_none_or(|name| name != "workspaceStorage")
-        {
-            return Err(Error::InvalidSource);
-        }
-        let user = storage.parent().ok_or(Error::InvalidSource)?;
-        if user.file_name().is_none_or(|name| name != "User") {
-            return Err(Error::InvalidSource);
-        }
+        let (id, user) = workspace_layout(path)?;
         let directory = Directory::source(path)?;
         let database = AdmittedDatabase::open(&path.join("state.vscdb"))?;
         let global_path = user.join("globalStorage/state.vscdb");

@@ -15,6 +15,8 @@ const HEADER_BYTES: u64 = 64 * 1024;
 pub(crate) struct HeaderFileSource {
     pub(crate) path: PathBuf,
     pub(crate) native_session_id: String,
+    #[cfg(any(unix, windows))]
+    pub(crate) pi_child: Option<Arc<crate::pi::ChildProof>>,
     directory: Arc<Directory>,
     filename: String,
 }
@@ -55,6 +57,8 @@ impl HeaderFileSource {
             path: path.to_owned(),
             filename: filename.to_owned(),
             native_session_id: native_session_id.to_owned(),
+            #[cfg(any(unix, windows))]
+            pi_child: None,
         })
     }
 

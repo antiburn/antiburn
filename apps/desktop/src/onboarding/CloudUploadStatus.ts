@@ -255,7 +255,7 @@ function sentenceCase(text: string) {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
-/** Incomplete evidence and unknown activity limit counts but need no user action. */
+/** Keep access problems visible even when discovery also lacks evidence. */
 function coverageNotice(gaps: readonly CloudSyncCoverageGap[]) {
   if (gaps.includes("WorkspaceAccess")) return "some workspaces need access"
   if (gaps.includes("StorageUnavailable")) return "sync storage is unavailable"
@@ -279,7 +279,10 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
     (coverageGaps.includes("SourceAccess")
       ? "some session sources could not be read"
       : undefined) ??
-    (coveragePending ? "more sessions will be checked automatically" : undefined)
+    (coveragePending ? "more sessions will be checked automatically" : undefined) ??
+    (coverageGaps.includes("IncompleteEvidence")
+      ? "some sessions could not be checked"
+      : undefined)
   if (notice)
     return sessionsLeft > 0
       ? `At least ${sessions(sessionsLeft)} left after the check. ${sentenceCase(notice)}.`
@@ -299,7 +302,7 @@ export function cloudUploadMessage(
   requested: boolean,
   measuredBytesLeft: number | null,
 ): UploadMessage {
-  const { check, sessionsUploaded, sessionsLeft, uploading } = status
+  const { sessionsUploaded, sessionsLeft } = status
   const active = status.syncing || requested
   const complete =
     status.deviceAccess &&
@@ -308,7 +311,7 @@ export function cloudUploadMessage(
     !status.coveragePending &&
     status.coverageGaps.length === 0
   const uploaded =
-    sessionsUploaded > 0 || (sessionsLeft > 0 && (status.syncing || requested))
+    sessionsUploaded > 0 || (sessionsLeft > 0 && active)
       ? `${sessions(sessionsUploaded)} uploaded`
       : undefined
   const left =
@@ -323,7 +326,8 @@ export function cloudUploadMessage(
     }
   }
 
-  if (!status.hasApprovals) return message("choose a folder to sync", "choose a folder to sync")
+  if (!status.hasApprovals && !status.hasHeldRecovery)
+    return message("choose a folder to sync", "choose a folder to sync")
   if (status.paused) {
     const phase = status.syncing ? "pausing sync…" : "sync paused"
     return message(phase, phase, uploaded, left)
@@ -337,38 +341,35 @@ export function cloudUploadMessage(
     )
   if (!status.workerReady)
     return message("Session sync is unavailable", "Session sync is unavailable", uploaded, left)
+  if ((status.hasHeldRecovery || status.hasHeldUpload) && !active) {
+    const retry = status.hasHeldUpload
+      ? "Select Sync now to retry failed requests"
+      : "Select Sync now to retry cancellation"
+    return message(retry, retry, uploaded, left)
+  }
 
-  let activity
-  if (uploading > 0) activity = `${numbers.format(uploading)} uploading`
-  else if (status.waitingForCloud) activity = "waiting for Antiburn"
-  else if (requested || check?.phase === "requested") activity = "starting sync…"
-
-  const notice =
-    coverageNotice(status.coverageGaps) ??
-    (!active && !activity && status.coveragePending ? "more sessions to check" : undefined)
+  const notice = coverageNotice(status.coverageGaps)
   const amount = measuredBytesLeft
     ? `${complete && status.bytesComplete ? "" : "at least "}${byteCount(measuredBytesLeft)} remaining`
     : undefined
-  if (left || activity || notice) {
-    return message(
-      notice ?? (uploading > 0 ? "uploading sessions" : (activity ?? "sessions left")),
-      uploaded,
-      left,
-      activity,
-      notice,
-      amount,
-    )
+  if (left || notice) return message(notice ?? "sessions left", uploaded, left, notice, amount)
+  const unreadable = status.coverageGaps.includes("SourceAccess")
+  if (!active && !status.coveragePending && !status.discovering && !unreadable) {
+    if (complete) return message("up to date", "up to date", uploaded)
+    if (status.coverageGaps.length > 0) {
+      const result = status.coverageGaps.includes("IncompleteEvidence")
+        ? "some sessions could not be checked"
+        : "check complete"
+      return message(result, result, uploaded)
+    }
   }
+  if (uploaded) return message("sessions uploaded", uploaded)
   const phase = active
     ? "syncing"
-    : complete
-      ? "up to date"
-      : status.coverageGaps.includes("SourceAccess")
-        ? "will check again"
-        : status.coverageGaps.length > 0 && !status.discovering
-          ? "check complete"
-          : status.lastCheckedAt !== null
-            ? "more sessions to check"
-            : "ready to check for sessions"
-  return message(phase, phase, uploaded)
+    : unreadable && !status.coveragePending
+      ? "will check again"
+      : status.coveragePending || status.lastCheckedAt !== null
+        ? "more sessions to check"
+        : "ready to check for sessions"
+  return message(phase, phase)
 }

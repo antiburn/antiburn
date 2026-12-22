@@ -7,6 +7,617 @@ use tokio::sync::oneshot;
 #[path = "upload_benchmark_integration_tests.rs"]
 mod upload_benchmark;
 
+pub(super) const ATTEMPT: (&str, &str) = (
+    "00000000-0000-4000-8000-000000000001",
+    "2099-01-01T00:00:00Z",
+);
+
+/// Report HTTP bodies only. The stalled connection stays open during recovery.
+fn report_transfer(state: &loopback::State, elapsed: Duration, partial_bytes: u64) -> [usize; 7] {
+    let counts = [
+        state.capabilities,
+        state.reserves.len(),
+        state.manifests,
+        state.part_grants,
+        state.put_body_starts.len(),
+        state.finalizations.len(),
+        state.status_reads.len(),
+    ];
+    let requests = state.control_requests + state.put_body_starts.len();
+    assert_eq!(requests, counts.iter().sum::<usize>());
+    assert_eq!(
+        state.put_body_bytes,
+        state.put_bytes.values().sum::<u64>() + partial_bytes
+    );
+    eprintln!(
+        "rtt_ms={} elapsed_ms={} requests={requests} peak_requests={} attempt_bound={} \
+         [capabilities,reserve,manifest,grant,put,finalize,status]={counts:?} \
+         control_body_bytes={} put_body_bytes={} partial_put_bytes={partial_bytes} response_body_bytes={}",
+        state.round_trip.as_millis(),
+        elapsed.as_millis(),
+        state.peak_requests,
+        state.attempt.is_some(),
+        state.control_body_bytes,
+        state.put_body_bytes,
+        state.response_body_bytes,
+    );
+    counts
+}
+
+async fn wait_for_status_hold(queue: &Queue, server: &Loopback, id: &'static str) {
+    until_checked(server, async || {
+        live_delivery_status(queue, id)
+            .await
+            .is_some_and(|status| status.request_held)
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Measures loopback HTTP latency with large synthetic captures"]
+async fn capture_route_counts_at_fixed_round_trip_times() {
+    use antiburn_cloud_capture::CHUNK_BYTES;
+    for delay in [20, 100, 200] {
+        for (uploads, bound) in [0_usize, 1, 2, 16, 32]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+        {
+            let server = Loopback::start().await;
+            let id = "timing";
+            let (tree, mut delivery) = test_pi(&server.service, id, 1).await;
+            if uploads > 2 {
+                let file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&delivery.locator.location)
+                    .await
+                    .unwrap();
+                file.set_len((uploads as u64 - 2) * CHUNK_BYTES + 1024)
+                    .await
+                    .unwrap();
+                drop(file);
+                delivery = tree.delivery(&server.service, id, 1, delivery.locator);
+            }
+            {
+                let mut state = server.state.lock().unwrap();
+                state.round_trip = Duration::from_millis(delay);
+                state.limit = Some(512 * 1024 * 1024);
+                state.attempt = bound.then_some(ATTEMPT);
+                state.reuse.all = uploads == 0;
+                if uploads == 1 {
+                    state.reuse.keys.insert(chunk("capture-metadata", 0));
+                }
+            }
+            let queue = Queue::open(tree.db_path()).await.unwrap();
+            queue.enqueue(vec![delivery.clone()]).await.unwrap();
+            let runtime = tree
+                .open(queue.clone(), &server.service, providers(), true)
+                .await;
+            let started = tokio::time::Instant::now();
+            let (stop, worker) = start(runtime);
+            tokio::time::timeout(Duration::from_secs(180), await_receipt(&queue, &delivery))
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            stop.send(true).unwrap();
+            worker.await.unwrap().unwrap();
+            server.check();
+            let state = server.state.lock().unwrap();
+            let counts = report_transfer(&state, elapsed, 0);
+            assert_eq!(state.put_order.len(), uploads);
+            let preflights = if bound { uploads.div_ceil(2) } else { uploads }.max(1);
+            assert_eq!(
+                counts,
+                [1, 1, 1, uploads, uploads, 1, preflights + uploads + 1]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_receipt_resets_backoff_and_credits_bytes_during_the_second_put() {
+    let server = Loopback::start().await;
+    let id = "finalize";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.attempt = Some(ATTEMPT);
+        state.refuse_put = true;
+    }
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    for failures in 1..=8 {
+        if failures > 1 {
+            advance_retry(&queue, false).await;
+        }
+        until_checked(&server, async || retry_is_parked(&queue, failures).await).await;
+    }
+
+    server.state.lock().unwrap().refuse_put = false;
+    let first = server.stall_first_put(id);
+    let second = server.stall_first_put(loopback::ANY_CAPTURE);
+    advance_retry(&queue, false).await;
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    assert_eq!(test_failures(&queue, id).await.unwrap(), 8);
+    first.add_permits(1);
+    until_checked(&server, async || {
+        let state = server.state.lock().unwrap();
+        state.put_order.len() == 10 && state.in_flight == 1
+    })
+    .await;
+    let first_bytes = {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(
+            state.probes_before_grant[9],
+            state.probes_before_grant[8] + 1
+        );
+        state.refuse_put = true;
+        let (_, chunk) = state.manifest(id).chunks().next().unwrap();
+        chunk.compressed_bytes
+    };
+    let (failures, confirmed, required) = queue
+        .read::<_, QueueError>(|tx| {
+            Ok(tx.query_row(
+                "SELECT failures, confirmed_bytes, required_bytes FROM sync_deliveries
+             WHERE capture_id = 'finalize' AND receipt IS NULL",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((failures, confirmed), (0, first_bytes));
+    assert!(confirmed > 0 && confirmed < required);
+
+    // Stop new claims so the retry deadline stays available for inspection.
+    stop.send(true).unwrap();
+    second.add_permits(1);
+    worker.await.unwrap().unwrap();
+    let (failures, remaining_ms) = queue
+        .read::<_, QueueError>(|tx| {
+            Ok(tx.query_row(
+                "SELECT failures, ready_at_ms - cast(unixepoch('subsec') * 1000 AS INTEGER)
+             FROM sync_deliveries WHERE capture_id = 'finalize' AND receipt IS NULL",
+                [],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(failures, 1);
+    assert!(remaining_ms <= 2001, "retry delayed by {remaining_ms} ms");
+
+    server.state.lock().unwrap().refuse_put = false;
+    advance_retry(&queue, false).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &delivery))
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.put_order.len(), 11);
+    assert_eq!(state.finalizations.len(), 1);
+}
+
+#[tokio::test]
+async fn revocation_during_second_grant_prevents_put_and_finalization() {
+    let server = Loopback::start().await;
+    let id = "revoked-pair";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    server.state.lock().unwrap().attempt = Some(ATTEMPT);
+    let first = server.stall_first_put(id);
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    let grant = Arc::new(Semaphore::new(0));
+    server.state.lock().unwrap().stalled_part_grant = Some(grant.clone());
+    first.add_permits(1);
+    until_checked(&server, async || {
+        server.state.lock().unwrap().part_grants == 2
+    })
+    .await;
+    revoke_test_delivery(&queue, id).await;
+    grant.add_permits(1);
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.probes_before_grant, [1, 2]);
+    assert_eq!(state.put_body_starts, [id]);
+    assert!(state.finalizations.is_empty());
+    assert_eq!(state.confirmed_cancellations, [id]);
+}
+
+#[tokio::test]
+async fn replacement_during_confirmation_requires_readback_and_a_fresh_turn() {
+    let server = Loopback::start().await;
+    let id = "replacement";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let release = server.stall_first_put(id);
+    server.state.lock().unwrap().attempt = Some(ATTEMPT);
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    server.state.lock().unwrap().attempt = Some((
+        "00000000-0000-4000-8000-000000000002",
+        "2099-01-02T00:00:00Z",
+    ));
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &delivery))
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.manifests, 2);
+    assert_eq!(state.probes_before_grant, [1, 4]);
+    assert_eq!(state.put_order.len(), 2);
+    assert_eq!(state.finalizations.len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_confirmation_cannot_authorize_the_second_grant() {
+    let server = Loopback::start().await;
+    let id = "finalize";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let release = server.stall_first_put(id);
+    server.state.lock().unwrap().attempt = Some(ATTEMPT);
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    server.state.lock().unwrap().malformed_first_status = true;
+    release.add_permits(1);
+    until_checked(&server, async || retry_is_parked(&queue, 1).await).await;
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.status_reads.len(), 2);
+        assert_eq!(state.part_grants, 1);
+        assert!(state.finalizations.is_empty());
+    }
+    advance_retry(&queue, false).await;
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &delivery))
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.probes_before_grant, [1, 3]);
+    assert_eq!(state.put_order.len(), 2);
+}
+
+#[tokio::test]
+async fn a_busy_slot_does_not_force_another_upload_to_repeat_its_preflight() {
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.attempt = Some(ATTEMPT);
+        state.keep_alive = true;
+    }
+    let tree = Tree::new();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let newer = tree.pi(&server.service, "newer", 2);
+    let smaller = tree.pi(&server.service, "smaller", 1);
+    let release = server.stall_first_put("newer");
+    queue.enqueue(vec![newer.clone()]).await.unwrap();
+    let runtime = tree
+        .open(queue.clone(), &server.service, providers(), true)
+        .await;
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    queue.enqueue(vec![smaller.clone()]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &smaller))
+        .await
+        .unwrap();
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &newer))
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    server.check();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.peak_puts, 2);
+    assert_eq!(state.put_order, ["newer", "smaller", "smaller", "newer"]);
+    assert_eq!(state.status_reads.len(), 8);
+    assert!(state.connections < state.request_count);
+}
+
+#[tokio::test]
+async fn only_a_bound_confirmation_skips_the_next_preflight() {
+    for (attempt, probes) in [(None, [1, 3]), (Some(ATTEMPT), [1, 2])] {
+        let server = Loopback::start().await;
+        server.state.lock().unwrap().attempt = attempt;
+        let (tree, delivery) = test_pi(&server.service, "pair", 1).await;
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery.clone()]).await.unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &delivery))
+            .await
+            .unwrap();
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.probes_before_grant, probes);
+        assert_eq!(state.status_reads.len(), probes[1] + 2);
+        assert_eq!(state.put_order.len(), 2);
+        assert_eq!(state.finalizations.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn restart_rechecks_status_after_confirmed_or_uncertain_put() {
+    for lost in [false, true] {
+        let server = Loopback::start().await;
+        let id = "finalize";
+        let (tree, delivery) = test_pi(&server.service, id, 1).await;
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        let release = server.stall_first_put(id);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.attempt = Some(ATTEMPT);
+            state.lose_put_reply = lost;
+        }
+        queue.enqueue(vec![delivery.clone()]).await.unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        until_checked(&server, async || {
+            server.state.lock().unwrap().in_flight == 1
+        })
+        .await;
+        stop.send(true).unwrap();
+        release.add_permits(1);
+        worker.await.unwrap().unwrap();
+        let probes = if lost { 1 } else { 2 };
+        {
+            let state = server.state.lock().unwrap();
+            assert_eq!(state.status_reads.len(), probes);
+            assert_eq!(state.part_grants, 1);
+            assert!(state.finalizations.is_empty());
+        }
+        advance_retry(&queue, false).await;
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &delivery))
+            .await
+            .unwrap();
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.probes_before_grant, [1, probes + 1]);
+        assert_eq!(state.put_order.len(), 2);
+        assert_eq!(state.finalizations.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn refused_status_keeps_the_same_capture_while_another_destination_finishes() {
+    let server = Loopback::start().await;
+    let id = "held-team";
+    let (tree, delivery) = test_pi(&server.service, id, 2).await;
+    server.state.lock().unwrap().reject_status.insert(id.into());
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    wait_for_status_hold(&queue, &server, id).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let healthy = tree.delivery(&server.service, "healthy", 1, delivery.locator.clone());
+    queue.enqueue(vec![healthy]).await.unwrap();
+    queue
+        .write::<_, QueueError>(|tx| {
+            tx.execute("UPDATE sync_deliveries SET ready_at_ms = 0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "healthy").await).await;
+    assert!(
+        tokio::fs::try_exists(
+            tree.spool()
+                .join(id)
+                .join("chunk-capture-metadata-00000.gz")
+        )
+        .await
+        .unwrap()
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.status_reads.iter().filter(|s| *s == id).count(), 1);
+        assert_eq!(
+            state
+                .status_reads
+                .iter()
+                .filter(|s| *s == "healthy")
+                .count(),
+            5
+        );
+        assert!(state.cancellations.is_empty());
+        state.reject_status.clear();
+    }
+    let mut wrong = delivery.identity.clone();
+    wrong.destination_id = "synthetic-personal".into();
+    assert_eq!(
+        queue.retry_held_request(wrong).await,
+        Err(QueueError::InvalidState)
+    );
+    assert!(
+        queue
+            .retry_held_request(delivery.identity.clone())
+            .await
+            .unwrap()
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        live_delivery_status(&queue, id)
+            .await
+            .unwrap()
+            .receipt
+            .unwrap()
+            .status
+            .identity,
+        delivery.identity
+    );
+    assert_eq!(server.state.lock().unwrap().reserves.len(), 2);
+}
+
+#[tokio::test]
+async fn revoked_status_refusal_keeps_bytes_across_pending_and_lost_cancellation_replies() {
+    let server = Loopback::start().await;
+    let id = "finalize";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.hold_integrity = true;
+        state.pending_first_cancel = true;
+        state.lose_first_cancel = true;
+    }
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().finalizations.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let probes = server.state.lock().unwrap().status_reads.len();
+    server.state.lock().unwrap().reject_after_finalize = true;
+    revoke_test_delivery(&queue, id).await;
+    for count in 1..=3 {
+        advance_retry(&queue, false).await;
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        if count < 3 {
+            until_checked(&server, async || {
+                server.state.lock().unwrap().cancellations.len() == count
+            })
+            .await;
+        } else {
+            until_checked(&server, async || released(&queue, id).await).await;
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            tokio::fs::try_exists(tree.spool().join(id).join("record.json"))
+                .await
+                .unwrap(),
+            count < 3
+        );
+        assert_eq!(server.state.lock().unwrap().status_reads.len(), probes + 1);
+    }
+    assert_eq!(
+        live_delivery_status(&queue, id).await.unwrap().state,
+        DeliveryState::Cancelled
+    );
+    assert_eq!(
+        server.state.lock().unwrap().confirmed_cancellations,
+        [id, id]
+    );
+}
+
+#[tokio::test]
+async fn acceptance_after_refused_status_wins_a_cancellation_conflict() {
+    let server = Loopback::start().await;
+    let id = "accepted";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.malformed_first_status = true;
+        state.reject_after_finalize = true;
+        state.hold_integrity = true;
+    }
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    wait_for_status_hold(&queue, &server, id).await;
+    server.accept_integrity(id);
+    server.state.lock().unwrap().reject_after_finalize = false;
+    revoke_test_delivery(&queue, id).await;
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        live_delivery_status(&queue, id)
+            .await
+            .unwrap()
+            .receipt
+            .unwrap()
+            .status
+            .identity,
+        delivery.identity
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.cancellations, [id]);
+    assert!(state.confirmed_cancellations.is_empty());
+    assert_eq!(state.reserves.len(), 1);
+}
+
 fn large_pi(tree: &Tree, server: &Loopback, id: &str, order: i64) -> Delivery {
     padded_pi(tree, server, id, order, 1)
 }
@@ -72,12 +683,14 @@ async fn progressing_full_size_put_at_two_megabits_reaches_integrity_receipt() {
     tokio::time::timeout(Duration::from_secs(65), await_receipt(&queue, &delivery))
         .await
         .unwrap();
-    assert!(start_time.elapsed() >= Duration::from_secs(33));
+    let elapsed = start_time.elapsed();
+    assert!(elapsed >= Duration::from_secs(33));
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(state.put_body_starts, ["slow", "slow", "slow"]);
+    report_transfer(&state, elapsed, 0);
 }
 
 #[tokio::test]
@@ -95,6 +708,7 @@ async fn stalled_body_retries_without_blocking_other_lane() {
         .stalled_bodies
         .insert("stalled".to_owned(), signal);
     queue.enqueue(vec![stalled.clone()]).await.unwrap();
+    let started = tokio::time::Instant::now();
     let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
@@ -114,7 +728,8 @@ async fn stalled_body_retries_without_blocking_other_lane() {
             .await
             .expect("first PUT did not reach the body stall")
             .unwrap();
-        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let stall_observed = tokio::time::Instant::now();
+        let retry_deadline = stall_observed + Duration::from_secs(30);
         tokio::time::timeout(Duration::from_secs(10), async {
             queue.enqueue(vec![ready.clone()]).await.unwrap();
             await_receipt(&queue, &ready).await;
@@ -151,6 +766,12 @@ async fn stalled_body_retries_without_blocking_other_lane() {
         })
         .await
         .expect("the stalled PUT did not retry");
+        let retry_observed = tokio::time::Instant::now();
+        eprintln!(
+            "setup_start_to_retry_ms={} stall_signal_to_retry_ms={}",
+            (retry_observed - started).as_millis(),
+            (retry_observed - stall_observed).as_millis(),
+        );
         tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
             .await
             .expect("the retried upload did not reach an integrity receipt");
@@ -163,6 +784,8 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     worker.await.unwrap().unwrap();
     assert_eq!(stalled_body_starts(), 4);
     let state = server.state.lock().unwrap();
+    report_transfer(&state, started.elapsed(), 64 * 1024);
+    assert!(state.peak_requests >= 2);
     assert_eq!(state.reserves.len(), 2);
     assert_eq!(
         state.put_order.iter().filter(|id| *id == "stalled").count(),
@@ -505,7 +1128,12 @@ async fn unchanged_integrity_checks_back_off_without_losing_confirmed_bytes() {
     );
 
     until(async || retry_is_parked(&queue, 1).await).await;
-    let initial_probes = server.state.lock().unwrap().status_reads.len();
+    let initial_probes = {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.pending_probes.len(), 2);
+        assert!(state.pending_probes[1] - state.pending_probes[0] >= Duration::from_millis(240));
+        state.status_reads.len()
+    };
     let mut elapsed = 0;
     for poll in 1..=15 {
         let remaining_ms = queue
@@ -670,11 +1298,11 @@ async fn receipt_expiry_notifies_while_a_claim_delays_spool_retirement() {
     // deadline in both SQLite and the spool.
     let first_bytes: u64 = queue
         .write::<_, QueueError>(move |tx| {
-            let (deadline, confirmed): (i64, u64) = tx.query_row(
-                "SELECT attempt_expires_at_ms, confirmed_bytes FROM sync_deliveries
+            let (deadline, confirmed, required): (i64, u64, u64) = tx.query_row(
+                "SELECT attempt_expires_at_ms, confirmed_bytes, required_bytes FROM sync_deliveries
                  WHERE capture_id = 'held'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert!(deadline > 0 && confirmed > 0);
             Queue::enqueue_in(tx, vec![later, waiting])?;
@@ -688,7 +1316,9 @@ async fn receipt_expiry_notifies_while_a_claim_delays_spool_retirement() {
                 "UPDATE sync_deliveries SET ready_at_ms = ?1 WHERE capture_id = 'waiting'",
                 [deadline + 500],
             )?;
-            Ok(confirmed)
+            // The last part can start finalization before SQLite records its
+            // credit. At expiry the whole delivery counts as outstanding.
+            Ok(required)
         })
         .await
         .unwrap();

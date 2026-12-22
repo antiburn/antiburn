@@ -16,10 +16,22 @@ pub use scans::{CoverageScan, ObservationFence};
 pub struct PolicySnapshot {
     pub revision: i64,
     pub choices: BTreeMap<String, FolderChoice>,
+    /// Keep grants in source scope order, then ID order within each scope.
+    /// Routing uses this order to find the grants for each source.
     pub approvals: Vec<Approval>,
 }
 
 impl PolicySnapshot {
+    /// Borrow only the matching grants. Keep all choices for folder precedence.
+    pub(crate) fn approvals_for_scope(&self, scope: &str) -> impl Iterator<Item = &Approval> {
+        let start = self
+            .approvals
+            .partition_point(|approval| approval.source_scope.as_str() < scope);
+        self.approvals[start..]
+            .iter()
+            .take_while(move |approval| approval.source_scope == scope)
+    }
+
     /// Return saved choices in host catalog order, then append saved choices
     /// that are absent from the catalog in stable ID order.
     pub fn ordered_choices(&self, catalog_order: &[String]) -> Vec<FolderChoice> {
@@ -100,6 +112,9 @@ type Grants = BTreeMap<GrantKey, BTreeSet<String>>;
 /// Policy queries on the runtime's SQLite connection. Call on a blocking worker.
 pub struct PolicyStore;
 
+#[cfg(test)]
+static DECODED_GRANTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl PolicyStore {
     /// Add policy tables in one transaction. This migration does not read or
     /// change the spool. It leaves queue rows, receipts, and deletion markers intact.
@@ -126,6 +141,8 @@ impl PolicyStore {
                  folders TEXT NOT NULL,
                  UNIQUE (owner, workspace, scope, rule)
              );
+             CREATE INDEX IF NOT EXISTS cloud_policy_approval_owner_scope
+                 ON cloud_policy_approval (owner, scope);
              CREATE TABLE IF NOT EXISTS cloud_policy_coverage (
                  approval_id INTEGER PRIMARY KEY NOT NULL,
                  revision INTEGER NOT NULL,
@@ -182,6 +199,73 @@ impl PolicyStore {
 
     /// Read policy and grants within the caller's queue or status transaction.
     pub fn load(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<PolicySnapshot> {
+        Self::snapshot(tx, owner, None)
+    }
+
+    /// Read all choices and only the grants for one provider-store scope.
+    ///
+    /// Approvals grow with folders times scopes times rules, so a full load
+    /// can parse tens of thousands of rows. The resolver and retry checks only
+    /// use grants in the evidence's own scope. Use this snapshot only for
+    /// sources in `source_scope`. Do not pass it to `save` or to code that
+    /// lists grants across scopes.
+    pub fn load_for_scope(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        source_scope: &str,
+    ) -> Result<PolicySnapshot> {
+        Self::snapshot(tx, owner, Some(source_scope))
+    }
+
+    /// Check whether the account has any active approval.
+    pub fn has_approvals(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_policy_approval WHERE owner = ?1)",
+            [encode(owner)?],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Check the exact membership before saving a lookup result.
+    pub(crate) fn approves_workspace(tx: &Transaction<'_>, workspace: &Workspace) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_policy_approval WHERE owner = ?1 AND workspace = ?2)",
+            params![encode(&workspace.owner)?, encode(workspace)?],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Read the provider-store scopes that have at least one grant.
+    pub fn approved_scopes(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<BTreeSet<String>> {
+        let mut select =
+            tx.prepare_cached("SELECT DISTINCT scope FROM cloud_policy_approval WHERE owner = ?1")?;
+        let scopes = select
+            .query_map([encode(owner)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(scopes)
+    }
+
+    /// Read the workspaces that have at least one grant. An empty set means
+    /// that the account has no approvals.
+    pub fn approved_workspaces(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+    ) -> Result<BTreeSet<Workspace>> {
+        let mut select = tx.prepare_cached(
+            "SELECT DISTINCT workspace FROM cloud_policy_approval WHERE owner = ?1",
+        )?;
+        let mut rows = select.query([encode(owner)?])?;
+        let mut workspaces = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            workspaces.insert(decode(row.get(0)?)?);
+        }
+        Ok(workspaces)
+    }
+
+    /// Load the reviewed folders once per discovery pass. The empty grants
+    /// give no upload authority. Load matching grants at the same revision
+    /// before resolving any evidence.
+    pub fn load_choices(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<PolicySnapshot> {
         let revision = Self::revision(tx, owner)?;
         let owner = encode(owner)?;
         let mut choices = BTreeMap::new();
@@ -192,11 +276,61 @@ impl PolicyStore {
             let choice: FolderChoice = decode(row.get(0)?)?;
             choices.insert(choice.id.clone(), choice);
         }
-        let mut select = tx.prepare(
-            "SELECT id, workspace, scope, rule, approved_at_ms, folders
-             FROM cloud_policy_approval WHERE owner = ?1 ORDER BY id",
-        )?;
-        let mut rows = select.query([&owner])?;
+        Ok(PolicySnapshot {
+            revision,
+            choices,
+            approvals: Vec::new(),
+        })
+    }
+
+    fn snapshot(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        source_scope: Option<&str>,
+    ) -> Result<PolicySnapshot> {
+        let mut snapshot = Self::load_choices(tx, owner)?;
+        snapshot.approvals = Self::grants(tx, owner, source_scope)?;
+        Ok(snapshot)
+    }
+
+    /// Supply only the grants for the current page of a discovery pass.
+    /// Combine them only with choices for this same owner and revision.
+    pub fn grants_for_scope(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        revision: i64,
+        scope: &str,
+    ) -> Result<Vec<Approval>> {
+        let current = Self::revision(tx, owner)?;
+        if current != revision {
+            return Err(PolicyError::StaleRevision { current });
+        }
+        Self::grants(tx, owner, Some(scope))
+    }
+
+    fn grants(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        source_scope: Option<&str>,
+    ) -> Result<Vec<Approval>> {
+        let owner = encode(owner)?;
+        let mut select;
+        let mut rows = match source_scope {
+            None => {
+                select = tx.prepare_cached(
+                    "SELECT id, workspace, scope, rule, approved_at_ms, folders
+                     FROM cloud_policy_approval WHERE owner = ?1 ORDER BY scope, id",
+                )?;
+                select.query([&owner])?
+            }
+            Some(scope) => {
+                select = tx.prepare_cached(
+                    "SELECT id, workspace, scope, rule, approved_at_ms, folders
+                     FROM cloud_policy_approval WHERE owner = ?1 AND scope = ?2 ORDER BY id",
+                )?;
+                select.query(params![owner, scope])?
+            }
+        };
         let mut approvals = Vec::new();
         while let Some(row) = rows.next()? {
             approvals.push(Approval {
@@ -208,11 +342,99 @@ impl PolicyStore {
                 folders: decode(row.get(5)?)?,
             });
         }
-        Ok(PolicySnapshot {
-            revision,
-            choices,
-            approvals,
-        })
+        #[cfg(test)]
+        DECODED_GRANTS.fetch_add(approvals.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(approvals)
+    }
+
+    /// Add only the new store bindings. Existing delivery IDs, dates and
+    /// authority for all other stores must survive discovery unchanged.
+    pub(crate) fn extend_scopes(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        revision: i64,
+        folders: &BTreeMap<String, Workspace>,
+        scopes: &BTreeSet<String>,
+    ) -> Result<PolicySnapshot> {
+        let mut policy = Self::load_choices(tx, owner)?;
+        if policy.revision != revision {
+            return Err(PolicyError::StaleRevision {
+                current: policy.revision,
+            });
+        }
+        let mut additions = BTreeMap::new();
+        for (id, destination) in folders {
+            let choice = policy
+                .choices
+                .get_mut(id)
+                .ok_or(PolicyError::InvalidChoice)?;
+            let FolderDecision::Approved {
+                workspace,
+                source_scopes,
+                ..
+            } = &mut choice.decision
+            else {
+                return Err(PolicyError::UnavailableChoice);
+            };
+            if &*workspace != destination || &workspace.owner != owner {
+                return Err(PolicyError::UnavailableChoice);
+            }
+            let new: BTreeSet<_> = scopes.difference(source_scopes).cloned().collect();
+            if !new.is_empty() {
+                source_scopes.extend(new.iter().cloned());
+                let mut added = choice.clone();
+                if let FolderDecision::Approved { source_scopes, .. } = &mut added.decision {
+                    *source_scopes = new;
+                }
+                additions.insert(id.clone(), added);
+            }
+        }
+        if additions.is_empty() {
+            return Ok(policy);
+        }
+        validate_choices(owner, &policy.choices)?;
+        let owner = encode(owner)?;
+        // If dates differ across stores, use the most restrictive cutoff.
+        let mut select = tx.prepare_cached(
+            "SELECT workspace, rule, max(approved_at_ms) FROM cloud_policy_approval
+             WHERE owner = ?1 GROUP BY workspace, rule",
+        )?;
+        let dates = select
+            .query_map([&owner], |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let mut write = tx.prepare_cached(
+            "INSERT INTO cloud_policy_approval(owner, workspace, scope, rule, approved_at_ms, folders)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(owner, workspace, scope, rule) DO UPDATE SET folders = (
+                 SELECT json_group_array(value) FROM (
+                     SELECT value FROM json_each(cloud_policy_approval.folders)
+                     UNION SELECT value FROM json_each(excluded.folders)
+                 )
+             )",
+        )?;
+        for ((workspace, scope, rule), ids) in grants_for(&additions) {
+            let key = (encode(&workspace)?, encode(&rule)?);
+            let date = dates.get(&key).ok_or(PolicyError::UnavailableChoice)?;
+            write.execute(params![owner, key.0, scope, key.1, date, encode(&ids)?])?;
+        }
+        for id in additions.keys() {
+            tx.prepare_cached(
+                "UPDATE cloud_policy_choice SET choice = ?3 WHERE owner = ?1 AND folder = ?2",
+            )?
+            .execute(params![owner, id, encode(&policy.choices[id])?])?;
+        }
+        policy.revision = tx.query_row(
+            "UPDATE cloud_policy_account SET revision = revision + 1
+            WHERE owner = ?1 RETURNING revision",
+            [&owner],
+            |row| row.get(0),
+        )?;
+        Ok(policy)
     }
 
     /// Save the complete reviewed choices if the revision still matches.

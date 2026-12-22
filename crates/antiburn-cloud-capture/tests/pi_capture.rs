@@ -89,6 +89,217 @@ fn expanded(root: &Path, stream: &CapturedStream) -> Vec<u8> {
     bytes
 }
 
+/// Point to the original `.pi/agent/sessions` in an isolated Pi home.
+/// Keep project approval and temporary spools inside that home.
+#[test]
+#[ignore = "requires ANTIBURN_PI_REPLAY_SESSIONS with isolated Pi sessions"]
+fn replay_saved_pi_children_offline() {
+    let sessions = PathBuf::from(
+        std::env::var_os("ANTIBURN_PI_REPLAY_SESSIONS").expect("set replay sessions"),
+    );
+    assert!(sessions.ends_with(".pi/agent/sessions"));
+    let home = sessions.ancestors().nth(3).unwrap().to_owned();
+    assert!(home.is_absolute() && home.components().count() > 2);
+    assert!(sessions.canonicalize().is_ok_and(|path| path == sessions));
+    let selection = ProjectSelection::new(vec![home.clone()]).unwrap();
+    let limits = Limits::default();
+    let mut ids = std::collections::HashSet::new();
+    let mut parents = 0;
+    let mut saved = 0;
+    let mut captured = 0;
+    let mut modes = ReplayModes::default();
+    let mut paused_without_file = 0;
+    for workspace in replay_entries(&sessions, true) {
+        for path in replay_entries(&workspace, false) {
+            let (id, records) = replay_session(&path, &home);
+            assert!(ids.insert(id.clone()));
+            let parent = reopen_pi(&path, &id, &limits).unwrap();
+            replay_capture(&home, &selection, &parent, &id, Relationship::Unknown);
+            parents += 1;
+            let stem = path.with_extension("");
+            for message in records.iter().map(|r| &r["message"]) {
+                if message["toolName"] == "subagent_wait" {
+                    for completion in message["details"]["completions"].as_array().unwrap() {
+                        if completion["state"] == "paused"
+                            && completion["results"].as_array().is_none_or(Vec::is_empty)
+                        {
+                            paused_without_file += 1;
+                        }
+                    }
+                }
+            }
+            if !stem.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let children = replay_entries(&stem, true)
+                .into_iter()
+                .flat_map(|outer| replay_entries(&outer, true))
+                .flat_map(|dir| replay_entries(&dir, false));
+            for file in children {
+                let (child_id, _) = replay_session(&file, &home);
+                assert!(ids.insert(child_id.clone()));
+                saved += 1;
+                let Ok(child) = Candidate::reopen_pi_child(&file, &child_id, &parent, &limits)
+                else {
+                    continue;
+                };
+                replay_capture(
+                    &home,
+                    &selection,
+                    &child,
+                    &child_id,
+                    Relationship::Child {
+                        parent_source_id: format!("replay/pi/{id}"),
+                        proof: "pi-subagents-v1".into(),
+                    },
+                );
+                captured += 1;
+                modes.record(&records, &file);
+            }
+        }
+    }
+    eprintln!(
+        "Pi parents={parents} saved={saved} captured={captured} paused_without_file={paused_without_file} {modes:?}"
+    );
+    assert!(saved > 0);
+    assert_eq!(captured, saved);
+}
+
+#[derive(Default, Debug)]
+struct ReplayModes {
+    foreground: usize,
+    parallel: usize,
+    background: usize,
+    resumed: usize,
+}
+
+impl ReplayModes {
+    fn record(&mut self, records: &[serde_json::Value], file: &Path) {
+        let mut paused = false;
+        let mut resume_id = None;
+        let mut waited = false;
+        for message in records.iter().map(|r| &r["message"]) {
+            let details = &message["details"];
+            let names_file =
+                |result: &serde_json::Value| result["sessionFile"].as_str() == file.to_str();
+            match message["toolName"].as_str() {
+                Some("subagent") => {
+                    if let Some(results) = details["results"].as_array()
+                        && results.iter().any(names_file)
+                    {
+                        if results.len() > 1 {
+                            self.parallel += 1;
+                        } else {
+                            self.foreground += 1;
+                        }
+                    }
+                }
+                Some("subagent_resume") if paused => {
+                    resume_id = details["asyncId"].as_str();
+                }
+                Some("subagent_wait") => {
+                    for completion in details["completions"].as_array().unwrap() {
+                        if completion["results"]
+                            .as_array()
+                            .is_some_and(|r| r.iter().any(names_file))
+                        {
+                            waited = true;
+                            paused |= completion["state"] == "paused";
+                            if resume_id.is_some() && resume_id == completion["runId"].as_str() {
+                                self.resumed += 1;
+                                resume_id = None;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.background += usize::from(waited);
+    }
+}
+
+fn replay_entries(dir: &Path, directories: bool) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| {
+            let kind = e.file_type().unwrap();
+            if directories {
+                kind.is_dir()
+            } else {
+                kind.is_file() && e.path().extension().is_some_and(|ext| ext == "jsonl")
+            }
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+fn replay_session(path: &Path, home: &Path) -> (String, Vec<serde_json::Value>) {
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(path.symlink_metadata().unwrap().nlink(), 1);
+    let records: Vec<serde_json::Value> = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("invalid Pi record")))
+        .collect();
+    let cwd = Path::new(records[0]["cwd"].as_str().unwrap());
+    assert!(
+        cwd.starts_with(home)
+            && !cwd
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+    );
+    (records[0]["id"].as_str().unwrap().to_owned(), records)
+}
+
+fn replay_capture(
+    home: &Path,
+    selection: &ProjectSelection,
+    source: &Candidate,
+    id: &str,
+    relationship: Relationship,
+) {
+    let scoped = source.in_source_scope("replay").unwrap();
+    let admitted = selection.admit(&scoped).unwrap().unwrap();
+    let temp = tempfile::tempdir_in(home).unwrap();
+    let spool_path = temp.path().join("spool");
+    let mut spool = Spool::open(&spool_path, Limits::default()).unwrap();
+    let entry = spool
+        .capture(
+            identity(&admitted),
+            &admitted,
+            MetadataSections::new(),
+            &mut Reservation(|_| {}),
+        )
+        .unwrap();
+    let manifest = entry.manifest.unwrap();
+    assert!(manifest.identity.source_id == format!("replay/pi/{id}"));
+    assert!(expanded(&spool_path, &manifest.streams[0]) == fs::read(source.source_path()).unwrap());
+    let metadata: CaptureMetadata =
+        serde_json::from_slice(&expanded(&spool_path, &manifest.streams[1]))
+            .unwrap_or_else(|_| panic!("invalid Pi metadata"));
+    assert!(metadata.native_session_id == id && metadata.relationship == relationship);
+    assert_eq!(
+        metadata.sections.contains_key("pi.subagent"),
+        matches!(relationship, Relationship::Child { .. })
+    );
+    if let Some(section) = metadata.sections.get("pi.subagent") {
+        use sha2::{Digest, Sha256};
+        let file = source.source_path().to_str().unwrap();
+        let digest: String = Sha256::digest(file.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(section.data["session_file_sha256"] == digest);
+        assert!(!section.data.to_string().contains(home.to_str().unwrap()));
+        let dir = source.source_path().parent().unwrap();
+        let outer = dir.parent().unwrap();
+        let run = if outer.ends_with("forks") { dir } else { outer };
+        assert!(section.data["run_id"].as_str() == run.file_name().unwrap().to_str());
+    }
+}
+
 #[test]
 fn preserves_the_whole_session_without_inventing_worker_or_runtime_metadata() {
     let (_temporary, root) = temporary();

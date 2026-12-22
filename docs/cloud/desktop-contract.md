@@ -550,11 +550,35 @@ and generic tool paths give no project permission. Each child or fork is a
 separate source. OpenCode support follows the structural [V2 source
 contract](opencode.md). V1 and unsafe or unsupported stores cannot upload.
 
+Desktop lists up to 64 stores per page and keeps the directory open for the
+next page. There is no fixed total. After a restart, Desktop lists the stores
+again and skips stores that finished in the interrupted round. It matches
+store identities because directory order can change. If a page takes eight
+seconds, Desktop finishes the current read and resumes at the next entry.
+If a single store identity check takes eight seconds, Desktop reports a
+source access gap and continues with other approved stores. It waits for
+a later check before adding new stores to the folder rules.
+
+Desktop waits up to 24 seconds for setup or any one page, including time
+waiting for the worker. If a system call stalls for longer, Desktop stops
+waiting and reports an access gap. The worker stays busy until the call
+returns. A later check starts a fresh listing.
+
+Claude Code can create a project store after you approve a folder. Desktop
+checks the store identity, saved folder, account and workspace access before
+it adds that store to the existing folder rules. This keeps the approval date.
+Each session still needs its own activity and project evidence. A replacement
+at a known project location needs explicit approval. Desktop adds a new
+store only when the folder already has an approved store in the same Claude
+projects directory. On upgrade, Desktop must match the saved store IDs to
+the current inventory. If a match is missing, Desktop reports a source access
+gap and leaves the new store unapproved.
+
 Discovery can finish while uploads continue. A failed store does not make
-Desktop repeat completed stores on every retry. Desktop checks again within
-five minutes after a pass, or sooner on a local change, folder edit or
-manual request. A session that cannot supply the required evidence does
-not block other sessions.
+Desktop repeat completed stores on every retry. Unreadable and unsupported
+stores wait for the next check. Desktop checks again within five minutes
+after a pass. Local edits can start a check after 30 seconds. A folder edit
+or manual request can start one immediately.
 
 For Claude Code, OpenCode V2, Codex, and Cursor, the worker uses proved
 source-owned CWD evidence. For example, bounded Claude records can prove CWD
@@ -628,6 +652,17 @@ version, capture ID, request, and bytes. A retry needs a surviving approval
 that originally qualified that delivery. Temporary access loss holds the
 delivery. New approval cannot revive a revoked capture. A revoked capture can
 reconcile the old request with the service; it cannot send new content.
+Desktop checks current exclusions for the selected transcript and its
+required companion files before sending content, including saved parts.
+Losing access does not prevent a status check or cancellation.
+
+If the service explicitly refuses a status or cancellation request with
+`invalid_capture` and `retryable: false`, Desktop keeps the saved upload and
+stops repeating that request across restarts. The refusal does not prove
+whether Cloud accepted the upload. Use **Sync now** to retry after correcting
+the problem. Desktop still checks the original account, destination and
+current permission. A pending cancellation keeps the saved bytes until a
+confirmed cancellation or a verified acceptance.
 
 If a reinstall removes the saved upload data, sign in and approve the folders
 again. When Cloud supports [capture lookup](capture.md#check-acceptance-after-reinstall),
@@ -674,8 +709,9 @@ During discovery, a known session count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
-Desktop skips sessions that lack required evidence and checks them again
-later. Settings shows **Check complete** when only these gaps remain.
+Settings shows **More sessions to check** while discovery is pending.
+If evidence is incomplete, Settings shows **Some sessions could not be
+checked**. **Check complete** can appear when only activity dates are unknown.
 If Desktop cannot read a store, the idle status says **Will check again**. A
 failed delivery backs off while other ready deliveries can proceed. Settings
 shows the number of sessions still owed during this work. Routine preparation
@@ -688,7 +724,7 @@ disabled. The button is also disabled until Desktop knows the activity state.
 The status stays on one line beside the button. It reports progress in
 sentence case:
 
-`42 sessions uploaded · at least 317 left · 2 uploading · at least 8 MB remaining`
+`42 sessions uploaded · at least 317 left · at least 8 MB remaining`
 
 The full text remains available on hover and keyboard focus. File-read details
 appear in the manual check result below the line. Desktop waits two seconds

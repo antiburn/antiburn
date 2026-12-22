@@ -99,7 +99,61 @@ divide the median `cpuUs` by `changed`. Skip this calculation when `changed`
 is zero.
 
 Alternate the builds for at least three pairs. Time each test after compilation.
+Run short pairs first. Limit each Desktop soak to 30 minutes including drain.
+Stop new work early enough to drain. At the deadline, stop the run and report
+any unfinished work. Exclude incomplete runs from CPU comparisons.
 Report failed and incomplete runs, retries, CPU time, elapsed time and peak
 resident memory. Compare the same number of completed sessions and turns.
 Measure interactive behavior separately with the
 [main-window runbook](main-window.md#opening-measurements).
+
+## Replay saved sessions offline
+
+Use an isolated directory that contains only session data. Keep it outside
+the checkout. Stop all writers. Block network access and leave agent CLIs
+closed. Do not copy credentials or use a signed-in profile. Keep the original
+Pi paths because the reader compares the recorded `sessionFile` exactly.
+
+Set these variables only for the tests that need them:
+
+- `AB_CLAUDE_FILES` and `AB_CODEX_FILES`: absolute JSONL paths separated by
+  the platform path separator. `AB_CURSOR_FILE` must name one CLI transcript.
+- `ANTIBURN_RECORDED_OPENCODE_DB`: an isolated OpenCode V2 session database.
+- `ANTIBURN_PI_REPLAY_SESSIONS`: an isolated `.pi/agent/sessions` directory.
+  The capture test creates a temporary spool under the isolated home.
+
+```bash
+cargo nextest run --offline -p antiburn-local --test recorded_files \
+  --test recorded_opencode_integration_tests --run-ignored only --no-capture
+cargo nextest run --offline -p antiburn-local --lib --run-ignored only \
+  --no-capture replay_saved_pi_rosters_offline
+cargo nextest run --offline -p antiburn-cloud-capture --features cloud \
+  --test pi_capture --run-ignored only --no-capture replay_saved_pi_children_offline
+```
+
+Compare the worker counts from discovery and capture. A passing file replay
+can still report partial evidence. Record missing usage and unknown records
+separately. Local capture does not verify upload, publication or server links.
+
+## Replay synthetic families against a loopback API
+
+Build the helper from the repository root. The build prints the absolute
+`ANTIBURN_FAMILY_REPLAY_BIN` path. Rebuild after changing Desktop or its fixtures.
+
+```bash
+scripts/build-desktop-family-replay.sh
+cargo nextest run --locked --offline -p antiburn --lib --features cloud \
+  --run-ignored only family_launcher_protocol
+```
+
+The launcher takes no arguments. Write one JSON object to stdin and close it.
+Supply `api_url` (`http://127.0.0.1:PORT`), `access_token`, `user_id`, and
+`workspace_id` for a disposable test account. Never supply a personal token.
+The helper uses an isolated home, synthetic files, Desktop folder approval,
+and the upload queue. It replaces the sign-in step with the supplied token.
+
+On success, stdout contains a `sessions` array with `provider`, `native_id`,
+`parent_native_id`, `source_id`, `capture_id`, and `marker` for each accepted
+capture. Claude children use agent IDs. Cursor CLI has a verified synthetic
+child. Cursor IDE has one standalone composer with no claimed parent. Check
+publication and parent links separately on the service.

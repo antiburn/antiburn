@@ -1092,7 +1092,9 @@ Notes for what isn't expressible as a token:
 - **Cloud folder settings**: Use the same folder editor as onboarding. Keep
   saved folders visible while the app rechecks status and workspace access.
   Show one short sync status above the editor. Put sessions uploaded before
-  sessions left. Use a lower bound for remaining work while discovery runs.
+  sessions left, then show remaining bytes when available. Omit transfer
+  stages and in-flight counts. Keep errors that need action visible.
+  Use a lower bound for remaining work while discovery runs.
   Show exact remaining counts and bytes only when the worker supplies them.
   Show `Up to date` only after the worker reports complete coverage and no
   remaining work. Offer a retry when the first read or a refresh fails. Keep

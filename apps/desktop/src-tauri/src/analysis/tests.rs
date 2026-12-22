@@ -1668,6 +1668,82 @@ fn codex_spawn_child_record(model: &str) -> String {
 }
 
 #[test]
+fn codex_child_priority_is_assessed_only_after_grouping() {
+    use antiburn_local::insights::{
+        BadgeStatus, DetectorId, DetectorSelection, ReportCatalogs, session_badges_with_selection,
+    };
+    use antiburn_local::remediation::{
+        FindingAssessment, FindingUnavailableReason, assess_detector,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent.jsonl");
+    let child = directory.path().join("child.jsonl");
+    let model = "gpt-5.6-sol";
+    std::fs::write(&parent, codex_spawn_parent_record(model)).unwrap();
+    for (tier, id) in [
+        ("default", "spawn-child"),
+        ("priority", "spawn-child"),
+        ("priority", "unrelated-child"),
+    ] {
+        let settings = serde_json::json!({
+            "timestamp":"2026-08-12T10:00:05Z","type":"event_msg",
+            "payload":{"type":"thread_settings_applied","thread_settings":{"model":model,"service_tier":tier}}
+        });
+        let text = codex_spawn_child_record(model);
+        let (prefix, usage) = text.trim_end().rsplit_once('\n').unwrap();
+        std::fs::write(&child, format!("{prefix}\n{settings}\n{usage}\n")).unwrap();
+        let evidence = evidence_pass_with_turn_rows(
+            &[
+                codex_file_input(&parent, "spawn-parent"),
+                codex_file_input(&child, id),
+            ],
+            &|| false,
+            Some(turn_row_store("codex", "spawn-parent")),
+        )
+        .evidence
+        .unwrap();
+        let catalogs = ReportCatalogs::default();
+        let fast = DetectorId::OveruseOfFastMode;
+        let premium = DetectorId::OverpoweredSubagents;
+        let speed = assess_detector(fast, &evidence, &catalogs);
+        let subagents = observed(&evidence.subagents);
+        assert!(subagents.delegated_models.contains(model));
+        let badges = session_badges_with_selection(&evidence, &catalogs, &DetectorSelection::all());
+        let status = |id| {
+            &badges
+                .iter()
+                .find(|badge| badge.id.detector() == id)
+                .unwrap()
+                .status
+        };
+        if id != "spawn-child" {
+            assert!(subagents.children[0].observed_child_models.is_empty());
+            assert_eq!(
+                assess_detector(premium, &evidence, &catalogs),
+                FindingAssessment::Unavailable(FindingUnavailableReason::IncompleteEvidence)
+            );
+            assert!(matches!(status(premium), BadgeStatus::NotAssessed(_)));
+            assert!(matches!(status(fast), BadgeStatus::NotAssessed(_)));
+            continue;
+        }
+        assert!(subagents.children[0].observed_child_models.contains(model));
+        assert!(matches!(status(premium), BadgeStatus::Finding));
+        if tier == "priority" {
+            assert!(matches!(speed, FindingAssessment::Findings(_)));
+            assert!(matches!(status(fast), BadgeStatus::Finding));
+        } else {
+            // The parent has no speed signal, so a standard worker cannot prove clean.
+            assert_eq!(
+                speed,
+                FindingAssessment::Unavailable(FindingUnavailableReason::SignalMissing)
+            );
+            assert!(matches!(status(fast), BadgeStatus::NotAssessed(_)));
+        }
+    }
+}
+
+#[test]
 fn a_codex_spawn_agent_call_links_to_its_discovered_child() {
     let directory = tempfile::TempDir::new().expect("tempdir");
     let parent = directory.path().join("parent.jsonl");

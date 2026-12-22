@@ -7,6 +7,7 @@ use super::{
 };
 use crate::cloud::{
     Controller,
+    engine::SharedEngine,
     upload::lookup::{self, Failure, Item, Match, Status},
 };
 use crate::store::{Store, cloud_capture::SourceKind};
@@ -110,7 +111,23 @@ impl Page<'_> {
                             && crate::store::read_repository_policy_generation(&tx).ok() == local
                     })
                 };
-                let result = lookup::lookup(&handle, generation, &destination, &items, &current);
+                let controller = handle.state::<Controller>();
+                let account_current = || {
+                    controller
+                        .account_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == generation
+                };
+                let mut engine = SharedEngine::new(&controller.engine, generation)
+                    .with_session_sync_app(&handle)
+                    .with_background_auth_notifications();
+                let result = lookup::lookup(
+                    &mut engine,
+                    &destination,
+                    &items,
+                    &account_current,
+                    &current,
+                );
                 Ok((result, rejected, approved))
             })
             .await
@@ -139,18 +156,22 @@ impl Page<'_> {
 
     async fn restore(&self, pending: &mut [Pending]) -> Result<(), CoverageGap> {
         let mut batches = BTreeMap::<Workspace, Vec<Item>>::new();
-        for source in pending.iter() {
-            let read = &source.observation;
-            if read.verified_no_work {
+        let reads = pending
+            .iter()
+            .map(|source| &source.observation)
+            .filter(|read| !read.verified_no_work)
+            .collect::<Vec<_>>();
+        let routes = self
+            .queue
+            .lookup_needed_page(self.policy, &reads)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        for (read, destinations) in reads.into_iter().zip(routes) {
+            if destinations.is_empty() {
                 continue;
             }
             let Some(item) = item(read) else { continue };
-            for workspace in self
-                .queue
-                .lookup_needed(self.policy, read)
-                .await
-                .map_err(|_| CoverageGap::StorageUnavailable)?
-            {
+            for workspace in destinations {
                 batches.entry(workspace).or_default().push(item.clone());
             }
         }
@@ -167,21 +188,26 @@ impl Page<'_> {
         pending: &mut [Pending],
     ) -> Result<(), CoverageGap> {
         for pass in 0..2 {
-            let mut selections = Vec::new();
-            for item in items {
-                let source = pending
-                    .iter()
-                    .find(|p| p.observation.source_id == item.source_id)
-                    .ok_or(CoverageGap::IncompleteEvidence)?;
-                if let Some(delivery) = self
-                    .queue
-                    .lookup_delivery(self.policy, &source.observation, workspace)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?
-                {
-                    selections.push((item, delivery));
-                }
-            }
+            let reads = items
+                .iter()
+                .map(|item| {
+                    pending
+                        .iter()
+                        .find(|p| p.observation.source_id == item.source_id)
+                        .map(|source| &source.observation)
+                        .ok_or(CoverageGap::IncompleteEvidence)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let deliveries = self
+                .queue
+                .lookup_delivery_page(self.policy, &reads, workspace)
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable)?;
+            let selections = items
+                .into_iter()
+                .zip(deliveries)
+                .filter_map(|(item, delivery)| Some((item, delivery?)))
+                .collect::<Vec<_>>();
             if selections.is_empty() {
                 break;
             }
@@ -268,7 +294,7 @@ impl Page<'_> {
         let candidate = pending.candidate.clone();
         let limits = self.limits.clone();
         let owner = self.account.owner.clone();
-        let authority = DesktopAuthority(self.app.clone());
+        let authority = DesktopAuthority::new(self.app.clone());
         self.app
             .state::<Controller>()
             .sync_work
@@ -324,6 +350,9 @@ impl Page<'_> {
                                 .ok()?
                         }
                     };
+                    if !delivery.matches_relationship(&measurement.relationship_proof().ok()?) {
+                        return None;
+                    }
                     let fingerprint = measurement.fingerprint(metadata.sections).ok()?;
                     Some((measurement, fingerprint))
                 })())
@@ -450,19 +479,16 @@ pub(super) async fn finish_page(
         .collect();
     let result = async {
         page.restore(&mut pending).await?;
-        let mut observations = Vec::new();
-        for mut source in pending {
-            let bound = !source.observation.verified_no_work
-                && queue
-                    .has_lookup(policy, &source.observation)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?;
-            if bound {
-                queue
-                    .verify_lookup(policy, &mut source.observation)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?;
-            }
+        let mut reads = pending
+            .iter_mut()
+            .map(|source| &mut source.observation)
+            .collect::<Vec<_>>();
+        let bindings = queue
+            .apply_lookup_page(policy, &mut reads)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        let mut observations = Vec::with_capacity(pending.len());
+        for (source, bound) in pending.into_iter().zip(bindings) {
             observations.push(observe::finish(app, account, source, limits.clone(), bound).await?);
         }
         Ok(observations)

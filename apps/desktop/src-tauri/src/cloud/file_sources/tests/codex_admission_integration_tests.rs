@@ -44,6 +44,7 @@ fn codex_scan_and_saved_path_require_the_same_native_child_proof() {
         let reader = BuiltinProvider::new(CaptureSourceKind::CodexJsonl, Some(check_codex_header));
         reader.reopen(
             &SourceLocator {
+                pi_parent_ids: Vec::new(),
                 format: CaptureSourceKind::CodexJsonl,
                 location: path(id),
                 native_session_id: id.into(),

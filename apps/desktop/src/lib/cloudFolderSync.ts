@@ -46,6 +46,10 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   sequence: number
   savedRevision: number
   hasApprovals: boolean
+  /** A refused recovery request can be retried without approving a folder. */
+  hasHeldRecovery: boolean
+  /** A refused upload needs an explicit retry under its original approval. */
+  hasHeldUpload: boolean
   paused: boolean
   workerReady: boolean
   deviceAccess: boolean
@@ -56,6 +60,9 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   preparing: boolean
   /** True only when a Cloud wait has lasted long enough to report. */
   waitingForCloud: boolean
+  /** Deliveries with pending integrity checks. One session can have several. */
+  awaitingConfirmation: number
+  retrying: boolean
   /** Distinct source sessions whose new uploads finished during this sync. */
   sessionsUploaded: number
   /** Distinct source sessions with an active upload body. */

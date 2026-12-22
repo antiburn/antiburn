@@ -1028,6 +1028,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_replacement_requires_a_new_head_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let checkout = root.join("project");
+        let nested = checkout.join("src");
+        let head = checkout.join(".git/HEAD");
+        repo(&checkout).await;
+        async_fs::create_dir(&nested).await.unwrap();
+        let first = "a".repeat(40);
+        async_fs::write(&head, format!("{first}\n")).await.unwrap();
+        let original = capture_section(&nested, &checkout, HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(original.data["commit"], first);
+        assert!(
+            capture_section(&nested, &nested, HashSet::new())
+                .await
+                .is_err()
+        );
+
+        async_fs::rename(&checkout, root.join("old")).await.unwrap();
+        assert!(
+            capture_section(&nested, &checkout, HashSet::new())
+                .await
+                .is_err()
+        );
+        repo(&checkout).await;
+        async_fs::create_dir(&nested).await.unwrap();
+        assert!(
+            capture_section(&nested, &checkout, HashSet::new())
+                .await
+                .is_err()
+        );
+        let second = "b".repeat(40);
+        async_fs::write(&head, format!("{second}\n")).await.unwrap();
+        let replacement = capture_section(&nested, &checkout, HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(replacement.data["commit"], second);
+        assert_eq!(original.data["commit"], first);
+        assert_ne!(original.evidence, replacement.evidence);
+    }
+
+    #[tokio::test]
     async fn capture_observes_the_approved_checkout_at_its_current_head() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();

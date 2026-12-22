@@ -16,6 +16,17 @@ impl OpenCodeSource {
         limits: &Limits,
         deadline: Instant,
     ) -> Result<ActivityEvidence> {
+        Ok(self.activity_snapshot(limits, deadline, None)?.0)
+    }
+
+    /// Read the direct edge in the activity snapshot when discovery supplies
+    /// the candidate that owns the scoped source key.
+    pub(crate) fn activity_snapshot(
+        &self,
+        limits: &Limits,
+        deadline: Instant,
+        candidate: Option<&crate::Candidate>,
+    ) -> Result<(ActivityEvidence, crate::Relationship)> {
         let db = self.database.connect(deadline)?;
         let schema = Schema::read(&db, limits, deadline)?;
         let present = db
@@ -29,10 +40,18 @@ impl OpenCodeSource {
         if present.is_none() {
             return Err(Error::SourceChanged);
         }
+        let relationship = match candidate {
+            Some(candidate) => crate::spool::opencode_relationship(
+                candidate,
+                self,
+                schema.relationships(&db, &self.session_id)?,
+            )?,
+            None => crate::Relationship::Unknown,
+        };
         let evidence = self.snapshot_activity(&db, &schema, limits, deadline)?;
         self.database.verify(Some(&db))?;
         check_deadline(deadline)?;
-        Ok(evidence)
+        Ok((evidence, relationship))
     }
 
     /// Use the caller's transaction so a lookup checks the rows it exports.

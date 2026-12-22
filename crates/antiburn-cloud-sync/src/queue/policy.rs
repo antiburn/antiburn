@@ -8,7 +8,7 @@ use crate::policy::{
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -114,6 +114,29 @@ impl DispatchGuard {
         self.check_in(&tx, delivery)
     }
 
+    /// Yield to newer waiting work. The other slot already owns its transfer.
+    pub(crate) fn still_first(
+        &self,
+        delivery: &Delivery,
+        other_transfer: Option<String>,
+    ) -> std::result::Result<bool, TransportError> {
+        self.check_owner()?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction()
+            .map_err(|_| TransportError::Offline)?;
+        self.check_in(&tx, delivery)?;
+        let active = [
+            other_transfer.unwrap_or_default(),
+            String::new(),
+            String::new(),
+        ];
+        let (first, _) = super::Lane::Transfer
+            .next_id(&tx, super::now_ms(), &active, None)
+            .map_err(|_| TransportError::Offline)?;
+        Ok(first.as_ref() == Some(&delivery.identity.capture_id))
+    }
+
     /// Admit a request under the same SQLite writer lock as policy and pause saves.
     /// Call `start` for the first poll only. Never wait for the network in
     /// `start`.
@@ -184,8 +207,8 @@ impl DispatchGuard {
         let mut evidence: SourceEvidence =
             serde_json::from_slice(&evidence).map_err(|_| TransportError::Rejected)?;
         evidence.routes.retain(|route| route.matches_pi(read));
-        let policy =
-            PolicyStore::load(&tx, &owner(delivery)).map_err(|_| TransportError::Offline)?;
+        let policy = PolicyStore::load_for_scope(&tx, &owner(delivery), &evidence.source_scope)
+            .map_err(|_| TransportError::Offline)?;
         if permission(&tx, &policy, delivery, &evidence).map_err(|_| TransportError::Offline)?
             == RetryPermission::Send
         {
@@ -228,10 +251,10 @@ impl DispatchGuard {
             if Queue::paused_in(tx, &owner)? {
                 return Ok(false);
             }
-            let policy = PolicyStore::load(tx, &owner)?;
             match evidence {
                 Some(evidence) => {
-                    let evidence = serde_json::from_slice(&evidence)?;
+                    let evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+                    let policy = PolicyStore::load_for_scope(tx, &owner, &evidence.source_scope)?;
                     Ok(permission(tx, &policy, delivery, &evidence)? == RetryPermission::Send)
                 }
                 None => Ok(!has_policy(tx, &owner)?),
@@ -379,13 +402,13 @@ impl Queue {
         cwd_current: bool,
         origins_current: &[LiveOriginProof],
     ) -> Result<Option<i64>> {
-        let policy = PolicyStore::load(tx, &owner(delivery))?;
         let evidence: Vec<u8> = tx.query_row(
             "SELECT evidence FROM sync_delivery_policy WHERE capture_id = ?1",
             [&delivery.identity.capture_id],
             |row| row.get(0),
         )?;
         let mut evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+        let policy = PolicyStore::load_for_scope(tx, &owner(delivery), &evidence.source_scope)?;
         evidence.routes.retain(|route| match route {
             RouteEvidence::OwnedCwd(_) => cwd_current,
             RouteEvidence::LiveCheckoutOrigin { proof, .. } => origins_current.contains(proof),
@@ -527,6 +550,28 @@ impl Queue {
             }
         }
         Ok(policy)
+    }
+
+    /// Attach verified stores to existing folder rules. The host must verify
+    /// store identities, folder access and live memberships before this write.
+    /// Roll back on error. Returns choices without grants. Read each store's
+    /// grants separately. A new store never moves the backfill cutoff.
+    pub fn extend_folder_scopes_in(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        revision: i64,
+        folders: &BTreeMap<String, Workspace>,
+        scopes: &BTreeSet<String>,
+    ) -> Result<PolicySnapshot> {
+        if Self::paused_in(tx, owner)? {
+            return Err(PolicyError::UnavailableChoice);
+        }
+        let updated = PolicyStore::extend_scopes(tx, owner, revision, folders, scopes)?;
+        if updated.revision != revision {
+            // No old grant changed. Saved evidence can gain a new destination.
+            super::observations::schedule_reevaluation(tx, owner, updated.revision)?;
+        }
+        Ok(updated)
     }
 
     /// Read current discovery coverage and owed work in one SQLite snapshot.

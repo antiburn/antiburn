@@ -61,11 +61,29 @@ pub(crate) enum CandidateSource {
 pub(crate) struct ClaudeSource {
     pub(crate) path: PathBuf,
     pub(crate) directory: Arc<Directory>,
+    pub(crate) project: Arc<Directory>,
+    pub(crate) launch_limits: Arc<Limits>,
     pub(crate) filename: String,
     pub(crate) companion: Option<String>,
     pub(crate) native_session_id: String,
     pub(crate) native_agent_id: Option<String>,
     pub(crate) relationship: Relationship,
+}
+
+impl ClaudeSource {
+    /// A companion can arrive after discovery, before the first capture.
+    pub(crate) fn verify_companion(&self) -> Result<()> {
+        if let Some(agent) = &self.native_agent_id
+            && self.companion.is_none()
+        {
+            match self.directory.kind(&format!("agent-{agent}.meta.json")) {
+                Err(Error::Io(std::io::ErrorKind::NotFound)) => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(Error::SourceChanged),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A provider-bound source identity, not an open session body.
@@ -86,6 +104,134 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Read the direct edge with the activity that selects a capture. Run on
+    /// a blocking worker after authorizing this source and its companions.
+    /// For Claude, authorize local launch lookup in the project store first.
+    /// A relationship grants no upload permission for another session.
+    #[cfg(any(unix, windows))]
+    pub fn activity_with_relationship(
+        &self,
+        limits: &Limits,
+    ) -> Result<(crate::activity::ActivityEvidence, Relationship)> {
+        let (activity, proof) = self.activity_with_proof(limits)?;
+        Ok((activity, proof.relationship().clone()))
+    }
+
+    /// Read the activity and all stable relationship facts for queue selection.
+    /// Apply the same local access checks as for `activity_with_relationship`.
+    #[cfg(any(unix, windows))]
+    pub fn activity_with_proof(
+        &self,
+        limits: &Limits,
+    ) -> Result<(crate::activity::ActivityEvidence, crate::RelationshipProof)> {
+        use crate::activity::files;
+        use std::io::Read;
+        limits.validate()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        match &self.source {
+            CandidateSource::Claude(source) => {
+                let transcript = crate::filesystem::FileGeneration::read(
+                    &source.directory.source_file(&source.filename)?,
+                )?;
+                let mut forks = crate::stream::NativeMetadata::new(
+                    &source.native_session_id,
+                    source.native_agent_id.as_deref(),
+                );
+                let activity = files::claude(source, limits, deadline, Some(&mut forks))?;
+                let mut companion = Vec::new();
+                let mut companion_pin = None;
+                if let Some(name) = &source.companion {
+                    let file = source.directory.source_file(name)?;
+                    #[cfg(windows)]
+                    let _read_pin = crate::windows::pin_source_read(&file)?;
+                    let pin = crate::filesystem::FileGeneration::read(&file)?;
+                    if pin.len() > crate::METADATA_BYTES {
+                        return Err(Error::Limit);
+                    }
+                    (&file).take(pin.len()).read_to_end(&mut companion)?;
+                    if companion.len() as u64 != pin.len() || !pin.matches(&file)? {
+                        return Err(Error::SourceChanged);
+                    }
+                    companion_pin = Some((name, pin));
+                }
+                let (_, proof) = crate::spool::claude_metadata(
+                    self,
+                    source,
+                    forks,
+                    &companion,
+                    Default::default(),
+                )?;
+                source.verify_companion()?;
+                if !transcript.matches(&source.directory.source_file(&source.filename)?)? {
+                    return Err(Error::SourceChanged);
+                }
+                if let Some((name, pin)) = companion_pin
+                    && !pin.matches(&source.directory.source_file(name)?)?
+                {
+                    return Err(Error::SourceChanged);
+                }
+                Ok((activity, proof))
+            }
+            CandidateSource::Codex(source, policy) => {
+                let mut edge = Relationship::Unknown;
+                let activity = files::codex(source, *policy, limits, deadline, |header| {
+                    edge = header.metadata(self, Default::default()).relationship;
+                })?;
+                Ok((
+                    activity,
+                    crate::RelationshipProof::from_parts(&edge, &Default::default())?,
+                ))
+            }
+            CandidateSource::OpenCode(source) => {
+                let (activity, edge) = source.activity_snapshot(limits, deadline, Some(self))?;
+                Ok((
+                    activity,
+                    crate::RelationshipProof::from_parts(&edge, &Default::default())?,
+                ))
+            }
+            CandidateSource::Pi(source) => {
+                let activity = self.activity_evidence(limits)?;
+                if source.pi_child.is_none() {
+                    return Ok((
+                        activity,
+                        crate::RelationshipProof::from_parts(
+                            &Relationship::Unknown,
+                            &Default::default(),
+                        )?,
+                    ));
+                }
+                let mut metadata =
+                    crate::pi::metadata(source, &source.pin(limits)?.1, Default::default())?;
+                crate::spool::scope_file_parent(self, &mut metadata);
+                Ok((activity, metadata.relationship_proof()?))
+            }
+            CandidateSource::Cursor(source) => {
+                let activity = source.activity_evidence(limits, deadline)?;
+                let mut metadata = source.metadata(Default::default());
+                crate::spool::scope_file_parent(self, &mut metadata);
+                Ok((activity, metadata.relationship_proof()?))
+            }
+        }
+    }
+
+    /// Only Unix and Windows support verified activity reads.
+    #[cfg(not(any(unix, windows)))]
+    pub fn activity_with_proof(
+        &self,
+        _: &Limits,
+    ) -> Result<(crate::activity::ActivityEvidence, crate::RelationshipProof)> {
+        Err(Error::UnsupportedPlatform)
+    }
+
+    /// Only Unix and Windows support verified activity reads.
+    #[cfg(not(any(unix, windows)))]
+    pub fn activity_with_relationship(
+        &self,
+        _: &Limits,
+    ) -> Result<(crate::activity::ActivityEvidence, Relationship)> {
+        Err(Error::UnsupportedPlatform)
+    }
+
     /// Return physical identities from the provider's admitted handles. The
     /// host compares them with the exact store it authorized. For transcripts,
     /// verify the path from the provider root to the admitted directory first.
@@ -542,7 +688,7 @@ pub fn reopen_claude(
         None => {
             let filename = format!("{native_session_id}.jsonl");
             (
-                root,
+                root.clone(),
                 filename.clone(),
                 project.join(&filename),
                 native_session_id.to_owned(),
@@ -586,6 +732,8 @@ pub fn reopen_claude(
         source: CandidateSource::Claude(ClaudeSource {
             path,
             directory,
+            project: root,
+            launch_limits: Arc::new(limits.clone()),
             filename,
             companion,
             native_session_id: native_session_id.into(),
@@ -644,6 +792,7 @@ fn discover_directory(
         Directory::source_names
     };
     let names = source_names(&root, limits.discovery_entries)?;
+    let launch_limits = Arc::new(limits.clone());
     let mut visited = names.len();
     let mut candidates = Vec::new();
     for name in names {
@@ -662,6 +811,8 @@ fn discover_directory(
                         source: CandidateSource::Claude(ClaudeSource {
                             path: project.join(&name),
                             directory: root.clone(),
+                            project: root.clone(),
+                            launch_limits: launch_limits.clone(),
                             filename: name,
                             companion: None,
                             native_session_id: id.clone(),
@@ -722,6 +873,8 @@ fn discover_directory(
                     source: CandidateSource::Claude(ClaudeSource {
                         path: project.join(id).join("subagents").join(&child_name),
                         directory: children.clone(),
+                        project: root.clone(),
+                        launch_limits: launch_limits.clone(),
                         filename: child_name,
                         companion,
                         native_session_id: id.into(),

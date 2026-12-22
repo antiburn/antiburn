@@ -66,7 +66,8 @@ and known optional tables. It does not copy a database, follow external paths or
 URLs, or treat a creation/import version as the runtime for the whole history.
 Each child and fork remains independent. The verified OpenCode `automation`
 table holds scheduler state and does not contribute capture rows or project
-evidence. The verified OpenCode 2.4.5 `blob_v2` catalog uses session labels
+evidence. This includes the observed 2.6.6 layout with nullable `timeout`
+and `event_position` text fields. The verified OpenCode 2.4.5 `blob_v2` catalog uses session labels
 and separate files. Neither the catalog nor those files enter capture.
 Owned `blob_ref` rows and proved in-store `blob` values remain available.
 Capture skips unknown tables and logs a warning. It still validates the
@@ -75,6 +76,8 @@ supported tables and does not read rows from unknown tables. See the
 This contract is separate from local parsing.
 
 For Cursor CLI uploads, Desktop needs the transcript's matching native sidecar.
+On Unix, the project directory can preserve periods or replace them all with
+hyphens. The chat hash and folder approval still require the exact working directory.
 An entry with no conversation does not qualify as a session and does not make
 discovery incomplete. See the [Cursor capture guide](cloud/cursor.md).
 
@@ -2141,7 +2144,7 @@ coverage and resume round trips within that ceiling.
 | OpenCode    | V1 SQLite `session`, `message`, and `part` rows; V2 `session_v2` and `session_message` rows | Read in separate versioned snapshots; V1 task metadata must agree with child ancestry and model    | V2 uses a separate pinned reader, capture epoch, and event route. It does not enter the V1 SQLite reader or reuse its journal cursor.                                                                                                         |
 | Pi          | Fork source named by the version 3 header                                                   | Removes inherited usage while retaining explicit policy state; branch links select their own state | Fork ancestry is not delegation. Unresolved ownership remains partial.                                                                                                                                                                        |
 | Pi          | Official example-extension nested `toolResult` messages in the session                      | Passive parsing of actual worker models and native call identity                                   | Finding-only; no installation or execution of the extension, no clean for arbitrary extension output.                                                                                                                                         |
-| Pi | Separate saved sessions under `<parent-stem>/<run>/run-<index>/session.jsonl` or `<parent-stem>/forks/<run>/*.jsonl` | Verify the child header, parent file, owned call and saved result. Keep usage entries on their original branch. | No extension installation is required. A plain fork, a wait result or a run ID alone does not establish delegation. |
+| Pi | Separate saved sessions under `<parent-stem>/<run>/run-<index>/session.jsonl` or `<parent-stem>/forks/<run>/*.jsonl` | Verify the child header, parent file, owned call and saved result. Ignore launch and wait results marked `isError: true`. Keep usage entries on their original branch. | No extension installation is required. A plain fork, a wait result or a run ID alone does not establish delegation. |
 | Cursor      | Chat metadata, workspace metadata, and paired `state.vscdb` databases                       | Used during synthesis                                                                              | Fingerprint every contributing source and preserve structured data instead of display-only text.                                                                                                                                              |
 | Antigravity | Sibling brain transcript                                                                    | Paired and fingerprinted with native SQLite                                                        | Preserve its tool facts and define database/transcript ownership rules.                                                                                                                                                                       |
 | Antigravity | History metadata and spawn-edge data                                                        | History enriches discovery; spawn edges do not reach evidence                                      | Prove passive provenance, fingerprinting, delegation meaning, and both models before check use.                                                                                                                                               |

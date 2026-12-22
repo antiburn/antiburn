@@ -68,9 +68,56 @@ false. See the [Cursor source contract](cursor.md) for ownership rules.
 `parent_source_id` and `proof`. An edge grants no access and does not mean that
 the parent was captured. `history_completeness` remains `unknown`.
 
+The parent key uses the child's source scope. A verified [Pi child](pi.md)
+uses `pi-subagents-v1` with a `pi.subagent` section bound to the child
+transcript. Its `session_file_sha256` matches the exact UTF-8 `sessionFile`
+in the parent's result. A [Cursor CLI child](cursor.md) uses
+`cursor-subagents-v1` with a `cursor/cli/<parent-id>` key in that scope.
+Both use their own `native_session_id` and leave `native_agent_id` null.
+
+For nested Claude sessions, `claude-subagents-tool-use-v1` requires a unique
+launch in the parent agent's transcript. The scoped parent key ends in
+`<root>/subagents/agent-<parent>`. Capture keeps the native companion with
+`toolUseId`. When two sibling companions claim the same launch, both
+relationships are unknown. Cursor IDE
+composer records lack verified parent evidence, so capture does not emit
+`cursor-ide-subagent-v1`.
+
 The core object has declared fields. Extend metadata through namespaced
 `sections`, rather than adding unrelated fields to each core type. The schema
 rejects extra core fields; Rust does not promise to retain them.
+
+## Claude launch claims
+
+Desktop writes `sections["claude.launch_conflict"]` with schema
+`claude-launch-conflict-v1` and producer `antiburn-cloud-capture` at its package
+version. The `source_position` observation has `stream_id: "native-companion"`
+and `expanded_offset: 0`. The only evidence item has kind `native_stream`,
+the same stream ID and the full `expanded_sha256` of this child's companion.
+The section contains no sibling names, paths, digests or content.
+
+`data` has two fields. `tool_use_id_sha256` is the lowercase SHA-256 hex
+digest of the valid `toolUseId` string in UTF-8. `state` has two values:
+
+- `conflict`: Another non-fork child companion claims the same call ID.
+  The relationship is `unknown`, even if the launch transcript is missing.
+- `unique`: A fresh scan proves one claimant and one matching `Agent` or
+  `Task` launch in the root or a parent agent. The relationship is `child`.
+
+When a companion includes `agentId` or `sessionId`, each must match the
+agent filename or session directory exactly. Explicit null IDs are invalid.
+A mismatched child has an unknown relationship. A mismatched sibling blocks
+uniqueness and cannot prove a conflict.
+
+An absent section proves neither state. Layout alone, an unresolved launch,
+and a fork cannot establish `unique`. Desktop includes the observed state
+and call ID hash in receipt selection. A sibling change can require a new
+capture even when the selected child's own files have not changed.
+When a claim returns to a previous state, Desktop selects a new delivery.
+An earlier receipt cannot confirm that the latest dispute has cleared.
+Readers that understand this section keep a dispute until they receive
+fresh `unique` evidence. Older readers can retain the section as opaque
+metadata and cannot enforce this rule.
 
 ## Section envelope
 
