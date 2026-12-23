@@ -51,23 +51,27 @@ function isListed(row: AgentSettingsRow): boolean {
 /**
  * List the agents that antiburn finds, and the agents that need an action.
  *
- * A row that the reader changes stays until the list unmounts, so the switch
- * keeps focus when the agent no longer qualifies.
+ * A row that the reader opens or changes stays until the list unmounts, so its
+ * controls keep focus and feedback when the agent no longer qualifies.
  */
 export function AgentSettingsList({
   rows,
+  locationsLoaded,
   busy,
   onOpenCli,
   onEnabledChange,
 }: {
   rows: AgentSettingsRow[]
+  /** False until the first read of the session locations ends. */
+  locationsLoaded: boolean
   busy: boolean
   onOpenCli: () => void
   onEnabledChange: (slug: string, enabled: boolean) => void
 }) {
   const [expanded, setExpanded] = useState<{ slug: string; tab: AgentTab } | null>(null)
-  const [changed, setChanged] = useState<ReadonlySet<string>>(new Set())
-  const listed = rows.filter((row) => isListed(row) || changed.has(row.slug))
+  const [retained, setRetained] = useState<ReadonlySet<string>>(new Set())
+  const retain = (slug: string) => setRetained((current) => new Set(current).add(slug))
+  const listed = rows.filter((row) => isListed(row) || retained.has(row.slug))
   const searching = rows.some((row) => !row.searched && !listed.includes(row))
   return (
     <>
@@ -81,21 +85,25 @@ export function AgentSettingsList({
               tab={expanded?.slug === row.slug ? expanded.tab : undefined}
               busy={busy}
               onOpenCli={onOpenCli}
-              onToggle={() =>
+              onToggle={() => {
+                retain(row.slug)
                 setExpanded(
                   expanded?.slug === row.slug ? null : { slug: row.slug, tab: "locations" },
                 )
-              }
-              onTab={(tab) => setExpanded({ slug: row.slug, tab })}
+              }}
+              onTab={(tab) => {
+                retain(row.slug)
+                setExpanded({ slug: row.slug, tab })
+              }}
               onEnabledChange={(enabled) => {
-                setChanged(new Set(changed).add(row.slug))
+                retain(row.slug)
                 onEnabledChange(row.slug, enabled)
               }}
             />
           ))}
           {listed.length === 0 && (
             <p role="status" className="px-4 py-3 type-footnote text-label-secondary">
-              {searching
+              {searching || !locationsLoaded
                 ? "Searching for agents…"
                 : "No coding agents found. New ones appear here automatically."}
             </p>

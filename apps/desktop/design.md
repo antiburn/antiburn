@@ -1992,10 +1992,10 @@ shared-runtime blockers or gated setup.
 Do not add a general rescan action to the Agents header. Keep the existing
 per-integration Refresh status action, its pending spinner and synchronous guard
 against repeated presses.
-Above the card, explain: “Switch off an agent to hide its sessions and reports.
-Automatic checks continue.” The switch changes visibility, not processing. Put update errors above
-the card so they remain visible after an integration action fails. Settings CLI keeps its
-runtime controls and internal navigation to Agents. Native compatibility gates remain.
+The pane description says: “Switching an agent off hides its sessions. Checks still
+run.” The switch changes visibility, not processing. Put update errors above
+the card so they remain visible after an integration action fails. The CLI card keeps its
+runtime controls. Native compatibility gates remain.
 
 ## Promotion panel
 

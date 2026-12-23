@@ -133,6 +133,7 @@ export function AgentsStepSettings({
             locations: locationsByAgent.get(slug) ?? [],
             enabled: !disabledAgents.includes(slug),
           }))}
+          locationsLoaded={locations !== null}
           busy={connections.busy}
           onOpenCli={onOpenCli ?? (() => undefined)}
           onEnabledChange={setAgentEnabled}

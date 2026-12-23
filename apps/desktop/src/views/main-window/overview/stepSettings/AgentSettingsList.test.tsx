@@ -57,6 +57,7 @@ function setup(overrides: Partial<Parameters<typeof AgentSettingsList>[0]> = {})
   render(
     <AgentSettingsList
       rows={rows}
+      locationsLoaded
       busy={false}
       onOpenCli={vi.fn()}
       onEnabledChange={change}
@@ -98,6 +99,7 @@ describe("expanded Agents rows", () => {
     const { rerender } = render(
       <AgentSettingsList
         rows={[off]}
+        locationsLoaded
         busy={false}
         onOpenCli={vi.fn()}
         onEnabledChange={vi.fn()}
@@ -109,6 +111,7 @@ describe("expanded Agents rows", () => {
     rerender(
       <AgentSettingsList
         rows={[{ ...off, enabled: true }]}
+        locationsLoaded
         busy={false}
         onOpenCli={vi.fn()}
         onEnabledChange={vi.fn()}
@@ -116,6 +119,36 @@ describe("expanded Agents rows", () => {
     )
     expect(toggle).toBeChecked()
     expect(toggle).toHaveFocus()
+  })
+  it("keeps an open row when its integration no longer needs attention", () => {
+    const connection = { ...status, vendor: "pi" as const }
+    const pi: AgentSettingsRow = { ...rows[1]!, slug: "pi", connection }
+    const list = (row: AgentSettingsRow) => (
+      <AgentSettingsList
+        rows={[row]}
+        locationsLoaded
+        busy={false}
+        onOpenCli={vi.fn()}
+        onEnabledChange={vi.fn()}
+      />
+    )
+    const { rerender } = render(
+      list({
+        ...pi,
+        connection: { ...connection, phase: "reload_required", reason: "reload_required" },
+      }),
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Open Antiburn integration for Pi" }))
+    const tab = screen.getByRole("tab", { name: "Integration" })
+    expect(tab).toHaveFocus()
+    rerender(list(pi))
+    expect(tab).toBeInTheDocument()
+    expect(tab).toHaveFocus()
+    expect(tab).toHaveAttribute("aria-selected", "true")
+  })
+  it("keeps searching until the session locations load", () => {
+    setup({ rows: [{ ...rows[1]!, connection: undefined }], locationsLoaded: false })
+    expect(screen.getByRole("status")).toHaveTextContent("Searching for agents…")
   })
   it.each([
     [[], false, "No coding agents found. New ones appear here automatically."],
