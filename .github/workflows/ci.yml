@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    # Do not add `edited`. GitHub sends it for each title or description change. That
+    # run cancels validation, or hides its result if it does not run all the checks.
+    types: [opened, synchronize, reopened]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -235,6 +237,12 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # See docs/ci-release-efficiency.md. Set this for the full job, because Cargo
+      # compiles SQLite again when the value changes between steps.
+      - name: Skip SQLite disk flushes in Windows tests
+        if: runner.os == 'Windows'
+        run: echo "LIBSQLITE3_FLAGS=-DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
 
       - name: Use Canonical Ubuntu package archive
         if: runner.os == 'Linux' && matrix.desktop

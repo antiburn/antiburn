@@ -440,6 +440,45 @@ test("only publishing a release triggers the tap workflow", () => {
   });
 });
 
+test("a pull request edit cannot replace a validation result", () => {
+  const file = new URL("../.github/workflows/ci.yml", import.meta.url);
+  const { on, jobs } = parse(readFileSync(file, "utf8"));
+  // GitHub reads the required check from the newest run of this workflow.
+  assert.deepEqual(on.pull_request, {
+    types: ["opened", "synchronize", "reopened"],
+  });
+  assert.equal(jobs["ci-required"].name, "Finalise validation");
+  assert.equal(jobs["ci-required"].if, "always()");
+});
+
+test("only Windows validation builds SQLite without disk flushes", () => {
+  // A release build with this flag can corrupt user data after a power failure.
+  // Search all tracked files except the SQLite source, documentation and this test.
+  const files = execFileSync(
+    "git",
+    [
+      "grep",
+      "-l",
+      "SQLITE_NO_SYNC",
+      "--",
+      ":!crates/antiburn-local/vendor/libsqlite3-sys/*/sqlite3.c",
+      ":!*.md",
+      ":!scripts/classify-ci-changes.test.mjs",
+    ],
+    { cwd: new URL("..", import.meta.url), encoding: "utf8" },
+  );
+  assert.deepEqual(files.trim().split("\n"), [".github/workflows/ci.yml"]);
+  const file = new URL("../.github/workflows/ci.yml", import.meta.url);
+  const workflow = parse(readFileSync(file, "utf8"));
+  assert.ok(!("workflow_call" in workflow.on));
+  const uses = Object.entries(workflow.jobs).flatMap(([job, { steps = [] }]) =>
+    steps
+      .filter((step) => JSON.stringify(step).includes("SQLITE_NO_SYNC"))
+      .map((step) => [job, step.if]),
+  );
+  assert.deepEqual(uses, [["desktop-backend", "runner.os == 'Windows'"]]);
+});
+
 test("reset, release and tooling checks follow their own inputs", () => {
   const reset = plan("scripts/reset.sh");
   assert.equal(reset.run_reset, "true");

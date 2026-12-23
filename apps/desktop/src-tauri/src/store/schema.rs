@@ -13,6 +13,9 @@ mod compatibility;
 mod usage_observation_tests;
 pub(super) use compatibility::{prepare_source_metadata, repair_branch_version};
 
+/// V26 stores the time of the provider account rollout with this key.
+pub(super) const PROVIDER_ACCOUNT_ROLLOUT_KEY: &str = "internal:providerAccountRolloutV1";
+
 /// Every migration, in order. The index of an entry plus one is the
 /// `user_version` it leaves behind.
 pub const MIGRATIONS: &[&str] = &[

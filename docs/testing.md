@@ -35,6 +35,8 @@ Put tests that use only public APIs in the external `tests/` target.
 
 A test that opens a test database connection is an integration test, including a disposable SQLite store. Name the file `tests/<file>_integration_tests.rs`. Pure validation and rule tests use `<file>_tests.rs`. Use an external test target or a path-mounted module as appropriate; do not expose private production functions solely to move tests.
 
+Desktop store tests start from a copy of one migrated database. The first test process applies the real migrations and saves the result beside the test executable. `Store::open` and `Store::open_in_memory` load that copy only into an empty database. To test a migration, create the older schema first, or pass an empty connection to `Store::from_connection`. If a migration writes a time-dependent value, update that value in `migrated_template::load`.
+
 Keep synthetic fixtures and shared helpers near the tests that need them. Never use installed provider stores or real session content as automated fixtures. Preserve the same cases when moving tests.
 
 ## TypeScript and React test files

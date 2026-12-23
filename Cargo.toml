@@ -15,6 +15,11 @@ exclude = [
 [profile.dev]
 debug = "line-tables-only"
 
+# Without this, development and test builds compile the SQLite C code at -O0.
+# Tests spend most of their time in SQLite.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = true
