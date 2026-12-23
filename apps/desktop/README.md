@@ -145,8 +145,7 @@ read about workspaces or **Done** to open Sessions.
 Official Desktop and CLI builds select the non-default Rust feature `cloud`.
 The desktop `dev` and `dev:bundle` launchers select it for debug development.
 Environment values cannot enable the feature. Builds without `cloud` omit Cloud
-account commands, account permissions, account controls, the callback scheme, and
-the Cloud Dev menu.
+account commands, account permissions, account controls, and the Cloud Dev menu.
 When both build-time origins are absent, debug Cloud builds use
 `http://localhost:3000` for both issuer and resource. Cloud builds without
 debug assertions require HTTPS. The build feature enables the Cloud teaching

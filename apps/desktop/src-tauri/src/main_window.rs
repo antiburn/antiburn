@@ -2039,7 +2039,16 @@ pub fn get_main_window_visible(window: WebviewWindow) -> Result<bool, String> {
     Ok(is_visible(&window))
 }
 
+/// The maximum time between a link and another open event for the same action.
+/// macOS activates the app some milliseconds before it delivers the link.
+#[cfg(target_os = "macos")]
+pub(crate) const LINK_ACTION_LIMIT: Duration = Duration::from_millis(200);
+
 /// Restore a closed or minimized main window after the app becomes active.
+///
+/// The restore waits for [`LINK_ACTION_LIMIT`]. If a link caused the
+/// activation, the link alone selects the window. A Dock click does not wait,
+/// because `RunEvent::Reopen` opens the window for it.
 #[cfg(target_os = "macos")]
 pub(crate) fn restore_after_activation(app: &AppHandle) {
     let Some(state) = app.try_state::<MainWindowState>() else {
@@ -2080,6 +2089,30 @@ pub(crate) fn restore_after_activation(app: &AppHandle) {
         restore
     );
     if !restore {
+        return;
+    }
+    let activated_at = Instant::now();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(LINK_ACTION_LIMIT).await;
+        on_main(&app, move |app| {
+            finish_activation_restore(app, activated_at)
+        });
+    });
+}
+
+/// Open the main window for an activation, unless a link or a Dock click
+/// already selected a window.
+#[cfg(target_os = "macos")]
+fn finish_activation_restore(app: &AppHandle, activated_at: Instant) {
+    let link_opens = app
+        .state::<crate::RepeatedLaunch>()
+        .link_claims_open(activated_at, LINK_ACTION_LIMIT);
+    let presented = app
+        .get_webview_window(LABEL)
+        .as_ref()
+        .is_some_and(is_visible);
+    if link_opens || presented {
         return;
     }
     ::tracing::info!(event = "main_window_open_source", source = "app_activation");

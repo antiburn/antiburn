@@ -1343,6 +1343,23 @@ fn model_check_settings_outcomes_refresh_the_session() {
     }
 }
 
+#[test]
+fn an_opened_link_reports_its_route_and_what_the_reader_finds() {
+    for (setup, pending, signed_in, detail) in [
+        (true, true, true, "setup"),
+        (true, false, false, "setup"),
+        (false, true, false, "waiting"),
+        (false, true, true, "waiting"),
+        (false, false, true, "signed_in"),
+        (false, false, false, "signed_out"),
+    ] {
+        let facts = AppLinkContext::new(setup, pending, signed_in).facts("sign_in");
+        assert_eq!(facts.label, Some("sign_in"));
+        assert_eq!(facts.detail, Some(detail));
+        assert!(EventName::AppLinkOpened.is_user_oriented(&facts));
+    }
+}
+
 /// The compiler, not a reviewer, keeps [`EVERY_EVENT`] complete.
 ///
 /// A new variant makes this match non-exhaustive, which fails the build at
@@ -1400,6 +1417,7 @@ fn no_variant_escapes_the_catalog() {
             | EventName::PromotionInteraction
             | EventName::UsageLimitsInteraction
             | EventName::InterfaceScaleChanged
+            | EventName::AppLinkOpened
             | EventName::OnboardingScreenViewed
             | EventName::OnboardingActionTaken
             | EventName::ReauthPromptViewed
@@ -1417,7 +1435,7 @@ fn no_variant_escapes_the_catalog() {
     }
     assert_eq!(
         EVERY_EVENT.len(),
-        61,
+        62,
         "a variant was added to the match above but not to EVERY_EVENT"
     );
     assert!(EVERY_EVENT.iter().copied().all(listed));

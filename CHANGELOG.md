@@ -11,6 +11,12 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
+### Added
+
+- Desktop now supports a link that opens its sign-in screen. The web
+  dashboard can use it to show you where to sign in. The link never signs
+  you in or uploads your sessions on its own.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added

@@ -542,6 +542,34 @@ Window disposal, interrupted sign-in, opt-out and delivery loss can leave
 an attempt without an outcome. Do not combine these counts with general
 Cloud status changes or treat them as evidence that uploads resumed.
 
+### Desktop links
+
+Do links bring readers to the sign-in screen, and do those readers then sign
+in? This guides where to show the link and whether to improve the screen that
+it opens. Use [`antiburn.app_link_opened`](analytics.md#desktop-links) with
+`label=sign_in`, from the first app version that ships it.
+
+- **Reach:** distinct reporting installations with the event, by `detail`.
+- **Sign-in after a link:** among installations with `detail` of `signed_out` or
+  `setup`, the share that later report `antiburn.onboarding_cloud_outcome` with
+  `detail=signed_in` within 30 minutes. The outcome does not record how sign-in
+  started, so this shows order, not cause.
+
+`detail` is the state when the window opens. `setup` means onboarding is not
+finished. `waiting` means a browser sign-in is in progress. `signed_in` means
+an account is linked to this installation. `signed_out` covers every other
+state, including a sign-in that expired.
+
+The native link handler records one event for each accepted link after its
+window opens. Two quick clicks count twice, so use distinct installations, not
+event totals. The event refreshes the session timeout. Exclude it from
+core-use, activation, and retention counts, because a website can send a link.
+
+Ignored links stay in local logs, because any website could raise the count.
+A link that reaches no app, or a version without link support, is not
+observed. The link carries no identifier, so compare website clicks with opened
+links only as totals. That difference is an estimate, not a failure rate.
+
 ### Desktop onboarding
 
 | Product question and decision                                                         | Metric and denominator                                                                                                                                                                             | Capture boundary                                                                                                                                                                                                                                                                                                                      |

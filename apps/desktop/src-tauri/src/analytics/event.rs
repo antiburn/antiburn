@@ -157,6 +157,9 @@ pub enum EventName {
     UsageLimitsInteraction,
     /// The reader saved a different application interface size preset.
     InterfaceScaleChanged,
+    /// An accepted operating-system link opened its screen.
+    #[cfg(feature = "analytics")]
+    AppLinkOpened,
     /// The main window shows the required sign-in button.
     #[cfg(feature = "analytics")]
     ReauthPromptViewed,
@@ -256,6 +259,7 @@ pub const EVERY_EVENT: &[EventName] = &[
     EventName::PromotionInteraction,
     EventName::UsageLimitsInteraction,
     EventName::InterfaceScaleChanged,
+    EventName::AppLinkOpened,
     EventName::ReauthPromptViewed,
     EventName::ReauthActionTaken,
     EventName::ReauthOutcome,
@@ -323,6 +327,7 @@ impl EventName {
             EventName::PromotionInteraction => "antiburn.promotion_interaction",
             EventName::UsageLimitsInteraction => "antiburn.usage_limits_interaction",
             EventName::InterfaceScaleChanged => "antiburn.interface_scale_changed",
+            EventName::AppLinkOpened => "antiburn.app_link_opened",
             EventName::ReauthPromptViewed => "antiburn.reauth_prompt_viewed",
             EventName::ReauthActionTaken => "antiburn.reauth_action_taken",
             EventName::ReauthOutcome => "antiburn.reauth_outcome",
@@ -371,6 +376,7 @@ impl EventName {
             | EventName::AppSearchResultOpened
             | EventName::UsageLimitsInteraction
             | EventName::InterfaceScaleChanged
+            | EventName::AppLinkOpened
             | EventName::OnboardingActionTaken
             | EventName::FirstRunAction
             | EventName::CheckEnablementSaved
@@ -1477,6 +1483,42 @@ pub enum OnboardingCloudStatus {
     Failed,
 }
 
+/// What the reader finds when a link opens its screen.
+#[cfg(feature = "analytics")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AppLinkContext {
+    Setup,
+    Waiting,
+    SignedIn,
+    SignedOut,
+}
+
+#[cfg(feature = "analytics")]
+impl AppLinkContext {
+    /// Setup comes first because it replaces the account control. A pending
+    /// sign-in comes next because no account is linked until it completes.
+    pub(super) fn new(setup: bool, sign_in_pending: bool, signed_in: bool) -> Self {
+        if setup {
+            Self::Setup
+        } else if sign_in_pending {
+            Self::Waiting
+        } else if signed_in {
+            Self::SignedIn
+        } else {
+            Self::SignedOut
+        }
+    }
+
+    /// `route` must be a fixed route name, never link text.
+    pub(super) fn facts(self, route: &'static str) -> Facts {
+        Facts {
+            label: Some(route),
+            detail: Some(self.as_str()),
+            ..Facts::default()
+        }
+    }
+}
+
 #[cfg(feature = "analytics")]
 pub(super) fn onboarding_dismissed_facts(state: crate::store::OnboardingState) -> Option<Facts> {
     use crate::store::OnboardingState;
@@ -2046,6 +2088,14 @@ wire_values!(OnboardingCloudStatus, {
     OnboardingCloudStatus::Accepted => "accepted",
     OnboardingCloudStatus::Partial => "partial",
     OnboardingCloudStatus::Failed => "failed",
+});
+
+#[cfg(feature = "analytics")]
+wire_values!(AppLinkContext, {
+    AppLinkContext::Setup => "setup",
+    AppLinkContext::Waiting => "waiting",
+    AppLinkContext::SignedIn => "signed_in",
+    AppLinkContext::SignedOut => "signed_out",
 });
 
 #[cfg(feature = "analytics")]

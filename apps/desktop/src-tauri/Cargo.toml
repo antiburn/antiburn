@@ -141,7 +141,11 @@ tauri-plugin-opener = "2"
 tauri-plugin-prevent-default = "6"
 # Must be registered before other plugins so a repeated launch exits before it
 # can start another background scan scheduler.
-tauri-plugin-single-instance = "2"
+# `deep-link` sends the link arguments of a repeated launch to the plugin below.
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# Receives operating-system links for the scheme in each Tauri configuration.
+# `src/app_link.rs` owns the accepted routes.
+tauri-plugin-deep-link = "2"
 # Emits structured shell events through the process subscriber.
 tracing = "0.1"
 # RFC 3339 stamps for the store's own timestamps.

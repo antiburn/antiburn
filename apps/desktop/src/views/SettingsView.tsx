@@ -41,14 +41,13 @@ import { useAppSettings } from "./settings/useAppSettings"
  * has no Save button and no dirty state — closing it can never discard a
  * choice.
  *
- * Two things arrive from outside the window:
- *
- * - **A requested pane.** The popover's attention banners open Settings *at*
- *   the section that can fix what they reported. A window being created takes
- *   the request as it mounts; a window that already exists is told by event,
- *   because it is never re-mounted.
- * - **Nothing else.** There is no deep-link scheme and no route.
- *
+ * One thing arrives from outside the window: a requested pane. The popover's
+ * attention banners open Settings *at* the section that can fix what they
+ * reported, and the shell's sign-in link opens it at the account control. A
+ * window being created takes the request as it mounts; a window that already
+ * exists is told by event, because it is never re-mounted. The window never
+ * receives the link itself. `src-tauri/src/app_link.rs` maps each link to a
+ * fixed pane.
  */
 
 // Setup comes first: General, then the agents, sessions, and checks the

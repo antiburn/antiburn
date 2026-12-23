@@ -17,5 +17,8 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "deep-link": null
   }
 }

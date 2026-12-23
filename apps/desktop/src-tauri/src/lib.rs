@@ -9,6 +9,7 @@
 //!
 //! - [`agents`] — translating between the engine's two names for an agent.
 //! - [`analysis`] — turning a located transcript into what the views render.
+//! - [`app_link`] — the screens that an operating-system link can open.
 //! - [`app_presence`] — applying tray and Dock visibility preferences.
 //! - [`commands`] — the IPC surface exposed to the webview.
 //! - [`diagnostics_export`] — the privacy-scoped support document.
@@ -53,6 +54,7 @@ mod agent_memory;
 mod agents;
 mod analysis;
 mod analytics;
+mod app_link;
 mod app_presence;
 #[cfg(all(test, target_os = "macos"))]
 mod benchmark_usage;
@@ -134,6 +136,7 @@ include!("app_commands.rs");
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -152,30 +155,63 @@ struct WindowRebuildState(AtomicUsize);
 enum LaunchState {
     #[default]
     Preparing,
-    Pending,
+    Pending(LaunchRequest),
     Ready,
 }
 
+/// What an open request asks the shell to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchRequest {
+    /// The main window, or onboarding until the reader completes it.
+    Surface,
+    /// The screen that a link names.
+    Link(app_link::AppLink),
+}
+
 #[derive(Default)]
-struct RepeatedLaunch(Mutex<LaunchState>);
+pub(crate) struct RepeatedLaunch {
+    state: Mutex<LaunchState>,
+    last_link: Mutex<Option<Instant>>,
+}
 
 impl RepeatedLaunch {
-    /// Coalesce opens until the store and all window state are ready.
-    fn open_now(&self) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if matches!(*state, LaunchState::Ready) {
-            return true;
+    /// Return whether the caller can open now. Until the store and all window
+    /// state are ready, keep one request. A link replaces an ordinary open.
+    pub(crate) fn open_now(&self, request: LaunchRequest) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        match (&*state, request) {
+            (LaunchState::Ready, _) => return true,
+            (LaunchState::Pending(LaunchRequest::Link(_)), LaunchRequest::Surface) => {}
+            _ => *state = LaunchState::Pending(request),
         }
-        *state = LaunchState::Pending;
         false
     }
 
-    fn finish_setup(&self) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        matches!(
-            std::mem::replace(&mut *state, LaunchState::Ready),
-            LaunchState::Pending
-        )
+    /// Accept opens from now on, and return the request that arrived earlier.
+    fn finish_setup(&self) -> Option<LaunchRequest> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        match std::mem::replace(&mut *state, LaunchState::Ready) {
+            LaunchState::Pending(request) => Some(request),
+            LaunchState::Preparing | LaunchState::Ready => None,
+        }
+    }
+
+    /// Record that a link arrived, even if the app rejects it.
+    pub(crate) fn note_link(&self, now: Instant) {
+        *self
+            .last_link
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(now);
+    }
+
+    /// Return whether a link and the open event at `opened_at` belong to one
+    /// action. The link can arrive before the event or after it.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn link_claims_open(&self, opened_at: Instant, limit: std::time::Duration) -> bool {
+        self.last_link
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|link| link + limit >= opened_at)
     }
 }
 
@@ -243,7 +279,14 @@ pub fn run() {
                 if launch_intent::from_args(&args) == launch_intent::LaunchIntent::Background {
                     return;
                 }
-                if app.state::<RepeatedLaunch>().open_now() {
+                // The deep-link plugin already received these arguments.
+                if app_link::is_link_launch(app, &args) {
+                    return;
+                }
+                if app
+                    .state::<RepeatedLaunch>()
+                    .open_now(LaunchRequest::Surface)
+                {
                     main_window::on_main(app, |app| {
                         ::tracing::info!(
                             event = "main_window_open_source",
@@ -262,6 +305,7 @@ pub fn run() {
                 }
             })),
     )
+    .plugin(tauri_plugin_deep_link::init())
     .plugin(tauri_plugin_dialog::init())
     .plugin(tauri_plugin_clipboard_manager::init())
     .plugin(tauri_plugin_opener::init())
@@ -277,6 +321,7 @@ pub fn run() {
         // Capture the platform launch event while setup still runs inside
         // applicationDidFinishLaunching on macOS.
         let launch_intent = launch_intent::current();
+        app_link::install(app.handle());
 
         // Local state lives under the app's own data directory. The engine
         // never chooses this location; the shell does, and hands it to the
@@ -329,7 +374,11 @@ pub fn run() {
             has_visible_windows,
             ..
         } => {
-            if !app.state::<RepeatedLaunch>().open_now() {
+            let launch = app.state::<RepeatedLaunch>();
+            // A link that just arrived already selected the window.
+            if !launch.open_now(LaunchRequest::Surface)
+                || launch.link_claims_open(Instant::now(), main_window::LINK_ACTION_LIMIT)
+            {
                 return;
             }
             ::tracing::info!(
@@ -531,9 +580,11 @@ fn finish_startup(
         schedulers.push(usage_alerts::spawn_scheduler(app));
     }
 
-    // A Dock open or second launch during preparation needs only one window.
-    let repeated_launch = app.state::<RepeatedLaunch>().finish_setup();
-    if launch_intent == launch_intent::LaunchIntent::Explicit || repeated_launch {
+    // A link, Dock open, or second launch during preparation needs only one window.
+    let pending = app.state::<RepeatedLaunch>().finish_setup();
+    if let Some(LaunchRequest::Link(link)) = pending {
+        app_link::open(app, link);
+    } else if launch_intent == launch_intent::LaunchIntent::Explicit || pending.is_some() {
         let trigger = if launch_intent == launch_intent::LaunchIntent::Explicit {
             main_window::OpenTrigger::ColdLaunch
         } else {
@@ -835,15 +886,49 @@ mod tests {
 
     #[test]
     fn launch_requests_wait_for_preparation_and_coalesce() {
+        use super::LaunchRequest::Surface;
+
         let launch = super::RepeatedLaunch::default();
-        assert!(!launch.open_now());
-        assert!(!launch.open_now());
-        assert!(launch.finish_setup());
-        assert!(launch.open_now());
+        assert!(!launch.open_now(Surface));
+        assert!(!launch.open_now(Surface));
+        assert_eq!(launch.finish_setup(), Some(Surface));
+        assert!(launch.open_now(Surface));
 
         let background = super::RepeatedLaunch::default();
-        assert!(!background.finish_setup());
-        assert!(background.open_now());
+        assert_eq!(background.finish_setup(), None);
+        assert!(background.open_now(Surface));
+    }
+
+    #[test]
+    fn a_link_claims_only_the_open_event_of_its_own_action() {
+        use std::time::{Duration, Instant};
+
+        let limit = Duration::from_millis(200);
+        let activated_at = Instant::now();
+        let launch = super::RepeatedLaunch::default();
+        assert!(!launch.link_claims_open(activated_at, limit));
+
+        launch.note_link(activated_at + Duration::from_millis(50));
+        assert!(launch.link_claims_open(activated_at, limit));
+        launch.note_link(activated_at);
+        assert!(launch.link_claims_open(activated_at + limit, limit));
+        let later = activated_at + Duration::from_secs(1);
+        assert!(!launch.link_claims_open(later, limit));
+    }
+
+    #[test]
+    fn a_link_during_preparation_replaces_an_ordinary_open_in_either_order() {
+        use super::LaunchRequest::{Link, Surface};
+
+        let link = Link(super::app_link::AppLink::SignIn);
+        for requests in [[link, Surface], [Surface, link], [link, link]] {
+            let launch = super::RepeatedLaunch::default();
+            for request in requests {
+                assert!(!launch.open_now(request));
+            }
+            assert_eq!(launch.finish_setup(), Some(link));
+            assert!(launch.open_now(link));
+        }
     }
 
     #[test]
@@ -1049,16 +1134,29 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_bundle_configs_grant_no_cloud_capability_or_custom_scheme() {
-        for source in [
-            include_str!("../tauri.conf.json"),
-            include_str!("../tauri.debug.conf.json"),
-            include_str!("../tauri.memory-probe.conf.json"),
-            include_str!("../tauri.release.conf.json"),
-            include_str!("../tauri.sidecar.conf.json"),
+    fn bundle_configs_grant_no_cloud_capability_and_register_one_exact_scheme() {
+        // The Tauri CLI merges each override into the base configuration. An
+        // absent key keeps the base scheme, and a null value removes it.
+        let scheme = |name: &str| Some(serde_json::json!({ "desktop": { "schemes": [name] } }));
+        for (source, deep_link) in [
+            (include_str!("../tauri.conf.json"), scheme("antiburn")),
+            (
+                include_str!("../tauri.debug.conf.json"),
+                scheme("antiburn-debug"),
+            ),
+            (
+                include_str!("../tauri.memory-probe.conf.json"),
+                Some(serde_json::Value::Null),
+            ),
+            (include_str!("../tauri.release.conf.json"), None),
+            (include_str!("../tauri.sidecar.conf.json"), None),
         ] {
             let config: serde_json::Value = serde_json::from_str(source).unwrap();
-            assert!(config["plugins"]["deep-link"].is_null());
+            assert_eq!(
+                config.pointer("/plugins/deep-link"),
+                deep_link.as_ref(),
+                "{source}"
+            );
             if let Some(capabilities) = config["app"]["security"]["capabilities"].as_array() {
                 assert!(capabilities.iter().all(|capability| {
                     !capability
