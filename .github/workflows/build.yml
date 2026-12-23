@@ -108,7 +108,7 @@ jobs:
             linuxdeploy_sha256: "556ab80baa98e600aa80f0dcedfb70bca0e1ce7e9f147fb345be3fcc3e91b2b1"
     steps:
       - name: Check out the repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The ARM64 runner images use the ports mirrors, so the sed covers
       # those forms as well; they match nothing on the x64 images.
@@ -152,7 +152,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -181,7 +181,7 @@ jobs:
       # systemprompts checkout. Each matrix leg checks the repository out
       # itself: the legs are independent runners, and the checkout is small.
       - name: Check out antiburn/systemprompts
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: antiburn/systemprompts
           path: systemprompts
@@ -721,7 +721,7 @@ jobs:
           ls -l "$staging"
 
       - name: Upload the built artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-${{ matrix.artifact }}
           path: release-artifacts
