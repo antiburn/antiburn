@@ -809,6 +809,18 @@ describe("SettingsView", () => {
     }
   })
 
+  it.each([
+    [true, "Folder sync and model-based checks can send content out."],
+    [false, "Model-based checks can send content out."],
+  ])("says what can leave the device when Cloud is %s", async (cloudEnabled, exits) => {
+    mockCommands({ app_info: { ...INFO, cloudEnabled } })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    expect(
+      await screen.findByText(`Sessions are analyzed on this device. ${exits}`),
+    ).toBeVisible()
+  })
+
   it("omits analytics settings from a build without analytics", async () => {
     mockCommands({ app_info: { ...INFO, analyticsSupported: false } })
     render(<SettingsView />)

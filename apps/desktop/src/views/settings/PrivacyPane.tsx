@@ -153,7 +153,10 @@ export function PrivacyPane({
   )
 
   return (
-    <Pane title="Privacy">
+    <Pane
+      title="Privacy"
+      description={`Sessions are analyzed on this device. ${info?.cloudEnabled ? "Folder sync and model-based" : "Model-based"} checks can send content out.`}
+    >
       {analyticsSupported ? (
         <SectionGroup
           title="Analytics"
