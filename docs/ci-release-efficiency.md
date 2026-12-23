@@ -11,7 +11,9 @@ For a pull request, Validate compares the target branch SHA from the event with
 the checked-out merge commit. For `main`, it looks for the newest successful
 Validate push in the current commit's ancestry. A canceled or failed push cannot
 be the base. Each main SHA has its own concurrency group. A new pull request
-run replaces the previous run for that pull request.
+run replaces the previous run for that pull request. A new target branch starts
+validation again. An edit to only the title or description does not start checks
+or cancel them, and it does not report a **Finalise validation** result.
 
 The [classifier](../scripts/classify-ci-changes.mjs) reads both paths of a
 move. It runs all checks when it cannot find a base, read the diff or identify

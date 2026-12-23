@@ -440,6 +440,54 @@ test("only publishing a release triggers the tap workflow", () => {
   });
 });
 
+test("only a new target branch makes a pull request edit run validation", () => {
+  const file = new URL("../.github/workflows/ci.yml", import.meta.url);
+  const workflow = parse(readFileSync(file, "utf8"));
+  // These GitHub expressions are valid JavaScript after null-safe lookups.
+  const evaluate = (expression, context) =>
+    new Function(
+      ...Object.keys(context),
+      `return ${expression.replace(/^\$\{\{|\}\}$/g, "").replaceAll(".", "?.")}`,
+    )(...Object.values(context));
+  const plan = (event_name, event, run_id) => {
+    const github = { event_name, event, run_id, ref: "ref", sha: "sha" };
+    const { classify, repository, "ci-required": required } = workflow.jobs;
+    const validates = Boolean(evaluate(classify.if, { github }));
+    const needs = { classify: { result: validates ? "success" : "skipped" } };
+    assert.equal(
+      evaluate(repository.if, { needs, cancelled: () => false }),
+      validates,
+    );
+    assert.equal(evaluate(required.steps[0].if, { needs }), validates);
+    assert.equal(required.if, "always()");
+    return {
+      validates,
+      group: workflow.concurrency.group.replace(/\$\{\{.*?\}\}/g, (value) =>
+        evaluate(value, { github }),
+      ),
+      required: evaluate(required.name, { needs }) === "Finalise validation",
+    };
+  };
+
+  const pr = { validates: true, group: "ci-pull_request-ref-pr", required: true };
+  for (const action of ["opened", "synchronize", "reopened"])
+    assert.deepEqual(plan("pull_request", { action }, 1), pr);
+  const target = { base: { ref: { from: "main" }, sha: { from: "sha" } } };
+  assert.deepEqual(plan("pull_request", { action: "edited", changes: target }, 2), pr);
+  for (const changes of [{ title: { from: "old" } }, { body: { from: "" } }, {}])
+    assert.deepEqual(plan("pull_request", { action: "edited", changes }, 3), {
+      validates: false,
+      group: "ci-pull_request-ref-3",
+      required: false,
+    });
+  for (const event of ["push", "schedule", "workflow_dispatch"])
+    assert.deepEqual(plan(event, {}, 4), {
+      validates: true,
+      group: `ci-${event}-ref-sha`,
+      required: true,
+    });
+});
+
 test("reset, release and tooling checks follow their own inputs", () => {
   const reset = plan("scripts/reset.sh");
   assert.equal(reset.run_reset, "true");
