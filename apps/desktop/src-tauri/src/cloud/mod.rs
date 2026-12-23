@@ -409,6 +409,21 @@ fn publish(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     emit_snapshot(app, result)
 }
 
+/// Return whether a browser sign-in is in progress. This reads the last
+/// published status, so it does not wait for Cloud work that holds the engine.
+#[cfg(feature = "analytics")]
+pub(crate) fn sign_in_pending(app: &tauri::AppHandle) -> bool {
+    app.state::<Controller>()
+        .recorded_status
+        .lock()
+        .is_ok_and(|status| {
+            matches!(
+                *status,
+                AuthStatus::Opening | AuthStatus::Waiting | AuthStatus::Returned
+            )
+        })
+}
+
 /// Restore the analytics binding on the startup worker before analytics can
 /// clean the queue or record launch. Do not start Cloud requests here.
 pub(crate) fn prepare(app: &tauri::AppHandle, directory: &Path) {

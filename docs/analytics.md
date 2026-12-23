@@ -680,6 +680,17 @@ Only deliberate sign-in and cancel actions extend the analytics session.
 Beyond the standard envelope, these events carry no account, request, error,
 or credential data.
 
+### Desktop links
+
+| Event                      | When it is captured                                                                                                                              | Event-specific properties                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `antiburn.app_link_opened` | An accepted `antiburn://` link opens its window. A link counts when that window is already open. An ignored link or a failed open emits nothing. | `label` is the fixed route, `sign_in`. `detail` is what the reader finds: `setup`, `waiting`, `signed_in`, or `signed_out`. |
+
+The event does not carry the link, the website or app that sent it, or an
+account detail beyond the standard envelope. The
+[link measurement contract](analytics-measurement.md#desktop-links) defines the
+reports and their limits.
+
 ### Desktop onboarding
 
 | Event                               | When it is captured                                                                                                                                                                                                                    | Event-specific properties                                                                                                                                                                                                                                                                                                         |

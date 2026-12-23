@@ -262,6 +262,27 @@ pub(crate) fn record_onboarding_completed(app: &tauri::AppHandle) {
     );
 }
 
+/// Record that an accepted link opened its screen. Call this from blocking
+/// work, after the window opens. `route` is a fixed name, never link text.
+pub(crate) fn record_app_link_opened(app: &tauri::AppHandle, route: &'static str, setup: bool) {
+    #[cfg(feature = "analytics")]
+    {
+        use tauri::Manager;
+
+        #[cfg(feature = "cloud")]
+        let sign_in_pending = crate::cloud::sign_in_pending(app);
+        #[cfg(not(feature = "cloud"))]
+        let sign_in_pending = false;
+        let Ok(user_id) = app.state::<crate::store::Store>().analytics_user_id() else {
+            return;
+        };
+        let found = event::AppLinkContext::new(setup, sign_in_pending, user_id.is_some());
+        record(app, event::EventName::AppLinkOpened, found.facts(route));
+    }
+    #[cfg(not(feature = "analytics"))]
+    let _ = (app, route, setup);
+}
+
 pub(crate) fn record_onboarding_dismissed(
     app: &tauri::AppHandle,
     state: crate::store::OnboardingState,

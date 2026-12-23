@@ -114,7 +114,12 @@ pub(crate) fn open(app: &AppHandle, link: AppLink) {
     };
     if let Err(error) = opened {
         ::tracing::warn!(event = "app_link_open_failed", route = link.as_str(), error = %error);
+        return;
     }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::analytics::record_app_link_opened(&app, link.as_str(), onboarding);
+    });
 }
 
 #[cfg(test)]
