@@ -205,7 +205,7 @@ function settingsRowLabel(row: HTMLElement): string | null | undefined {
       ":scope > label, :scope > p, :scope > span, :scope > button[aria-expanded] > span, :scope > div > h2, :scope > div > h3, :scope > div > button[aria-expanded] > span",
     )
     ?.cloneNode(true) as HTMLElement | undefined
-  label?.querySelectorAll("[data-row-info], .sr-only").forEach((element) => element.remove())
+  label?.querySelectorAll("[data-row-info], [hidden]").forEach((element) => element.remove())
   return label?.textContent
 }
 
@@ -1446,6 +1446,7 @@ describe("SettingsView — notifications", () => {
     const row = screen.getByRole("button", { name: /^5-hour milestones/ })
     expect(row).toHaveAttribute("aria-expanded", "false")
     expect(row).toHaveTextContent(`${SETTINGS.milestones5h.join(", ")}%`)
+    expect(row).not.toHaveAttribute("aria-controls")
     fireEvent.click(row)
     fireEvent.click(screen.getByRole("button", { name: /^Weekly milestones/ }))
     const fiveHour = screen.getByRole("group", {

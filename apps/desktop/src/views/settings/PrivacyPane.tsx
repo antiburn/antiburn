@@ -233,7 +233,7 @@ export function PrivacyPane({
           />
           <SettingsRow
             searchId="dataFolder"
-            description={info?.dataDir ?? "Unavailable outside the antiburn app."}
+            description={info?.dataDir ?? "—"}
             trailing={
               <PushButton
                 ariaLabel="Reveal data folder"

@@ -155,7 +155,8 @@ checks. Names rank before aliases; category groups are bounded. Settings control
 stable IDs from `settingsSearchTargets.ts`, shared with their visible labels. The existing
 Settings request accepts `pane#control`; old pane-only requests keep working. A request
 for a retired pane opens the pane that has its controls: `appearance` opens General and `cli`
-opens Agents. A request naming an unknown pane falls back to General rather than failing. The Settings renderer reveals an arriving control once and can wait for a delayed
+opens Agents. A request that names an unknown pane is ignored, and the window keeps its current
+pane. The Settings renderer reveals an arriving control once and can wait for a delayed
 row without a React effect.
 
 Search only navigates. It does not toggle controls, scan, fix, export, or delete data.

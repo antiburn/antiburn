@@ -36,6 +36,8 @@ describe("ToggleRow", () => {
     expect(screen.getByRole("switch", { name: "Scan on launch" })).toHaveAccessibleDescription(
       "Looks for new sessions when the app starts.",
     )
+    // A screen reader that reads the row must not read the explanation twice.
+    expect(screen.getByText("Looks for new sessions when the app starts.")).not.toBeVisible()
     fireEvent.focus(screen.getByRole("button", { name: "About Scan on launch" }))
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
       "Looks for new sessions when the app starts.",

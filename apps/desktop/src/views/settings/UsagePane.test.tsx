@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import type * as HudIsland from "../../lib/hudIsland"
 import type * as Ipc from "../../lib/ipc"
 import type {
   AppSettings,
@@ -9,6 +10,7 @@ import type {
   LiveUsageSummaryPayload,
   LiveUsageWindowPayload,
 } from "../../lib/ipc"
+import { HUD_ISLAND_OFF } from "../../lib/hudIsland"
 import { UsagePane } from "./UsagePane"
 
 const getLiveUsage = vi.hoisted(() => vi.fn())
@@ -50,6 +52,17 @@ vi.mock("../../lib/overlayWindow", async (importOriginal) => {
     hideOverlayWindow,
     setFloatingHudEnabled,
   }
+})
+
+const hudIsland = vi.hoisted(() => ({
+  isHudIslandAvailable: vi.fn(async () => false),
+  getHudIslandState: vi.fn(),
+  setHudIsland: vi.fn(),
+  onHudIslandState: vi.fn(async () => () => {}),
+}))
+vi.mock("../../lib/hudIsland", async () => {
+  const actual = await vi.importActual<typeof HudIsland>("../../lib/hudIsland")
+  return { ...actual, ...hudIsland }
 })
 
 vi.mock("../../lib/ipc", async () => {
@@ -745,6 +758,39 @@ describe("UsagePane — floating HUD", () => {
     setFloatingHudEnabled.mockClear()
     openOverlayWindow.mockClear()
     hideOverlayWindow.mockClear()
+    hudIsland.isHudIslandAvailable.mockReset().mockResolvedValue(false)
+    hudIsland.getHudIslandState.mockReset().mockResolvedValue(HUD_ISLAND_OFF)
+    hudIsland.setHudIsland.mockReset().mockResolvedValue({})
+  })
+
+  it("shows the notch switch only while the HUD is on and a notch is available", async () => {
+    hudVisibility.visible = true
+    hudIsland.isHudIslandAvailable.mockResolvedValue(true)
+    pane()
+    expect(await screen.findByRole("switch", { name: "Show in notch" })).not.toBeChecked()
+
+    act(() => emitHudVisibility(false))
+
+    expect(screen.queryByRole("switch", { name: "Show in notch" })).not.toBeInTheDocument()
+  })
+
+  it("omits the notch switch on a display without a notch", async () => {
+    hudVisibility.visible = true
+    pane()
+    await act(async () => {})
+    expect(hudIsland.isHudIslandAvailable).toHaveBeenCalled()
+    expect(screen.queryByRole("switch", { name: "Show in notch" })).not.toBeInTheDocument()
+  })
+
+  it("moves the HUD into the notch and shows the state that the shell reports", async () => {
+    hudVisibility.visible = true
+    hudIsland.isHudIslandAvailable.mockResolvedValue(true)
+    pane()
+    const toggle = await screen.findByRole("switch", { name: "Show in notch" })
+    hudIsland.getHudIslandState.mockResolvedValue({ ...HUD_ISLAND_OFF, island: "collapsed" })
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).toBeChecked())
+    expect(hudIsland.setHudIsland).toHaveBeenCalledExactlyOnceWith(true)
   })
 
   it("offers the HUD only on macOS", () => {

@@ -10,6 +10,8 @@ import { ToggleSwitch } from "./ToggleSwitch"
  *
  *  Use `info` for an explanation that the reader does not need before each use.
  *  It opens from an info button and stays the switch's accessible description.
+ *  The description copy is hidden so that a screen reader does not read it again
+ *  as part of the row label.
  *  Keep data, cost, and consequence text in `description`. */
 export function ToggleRow({
   label,
@@ -63,7 +65,7 @@ export function ToggleRow({
                 <Info size={12} aria-hidden="true" />
               </button>
             </Tooltip>
-            <span id={infoId} className="sr-only">
+            <span id={infoId} hidden>
               {info}
             </span>
           </span>

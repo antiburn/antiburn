@@ -320,7 +320,7 @@ describe("AgentsStepSettings coding agents", () => {
 
 describe("AgentsStepSettings session locations", () => {
   it("detects an empty agent root after Sessions Rescan and return to Agents", async () => {
-    foundByAgent = [{ agent: "codex", sessions: 0, done: true }]
+    foundByAgent = AGENT_SLUGS.map((agent) => ({ agent, sessions: 0, done: true }))
     mockCommands({
       get_agent_integrations: [],
       agent_session_locations: [
@@ -328,7 +328,8 @@ describe("AgentsStepSettings session locations", () => {
       ],
     })
     const { rerender } = render(<AgentsStepSettings manageConnections />)
-    expect(await screen.findByText(/^Searching for agents/)).toBeInTheDocument()
+    // This text needs the first location read, so the absent row is a real result.
+    expect(await screen.findByText(/^No coding agents found/)).toBeInTheDocument()
     expect(
       screen.queryByRole("switch", { name: "Show Codex sessions" }),
     ).not.toBeInTheDocument()

@@ -159,7 +159,7 @@ function MilestoneRow({
       <button
         type="button"
         aria-expanded={open}
-        aria-controls={bodyId}
+        aria-controls={open ? bodyId : undefined}
         onClick={() => setOpen(!open)}
         className="flex min-h-[44px] w-full items-center gap-3 px-4 text-left transition-colors duration-[var(--duration-fast)] ease-out hover:bg-surface-hover"
       >

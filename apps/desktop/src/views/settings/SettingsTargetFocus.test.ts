@@ -20,7 +20,7 @@ describe("settings search focus", () => {
   it("focuses the control instead of the info button that explains it", () => {
     const panel = document.createElement("div")
     const row = document.createElement("div")
-    row.dataset.settingsControl = "deepSessionsCheck"
+    row.dataset.settingsControl = "smartChecksEnabled"
     row.tabIndex = -1
     row.scrollIntoView = vi.fn()
     const info = document.createElement("button")
@@ -30,7 +30,7 @@ describe("settings search focus", () => {
     row.append(info, toggle)
     panel.append(row)
     document.body.append(panel)
-    new SettingsTargetFocus().attach(panel, "checks", "deepSessionsCheck", 1)()
+    new SettingsTargetFocus().attach(panel, "checks", "smartChecksEnabled", 1)()
     expect(toggle).toHaveFocus()
   })
   it.each(["disabled", "aria-disabled"])("focuses the row when a switch is %s", (attribute) => {
