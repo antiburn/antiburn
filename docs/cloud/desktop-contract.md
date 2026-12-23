@@ -44,8 +44,7 @@ for the separate controls and input limits.
 Workspace access requires the non-default Cargo feature `cloud`. Neither an
 environment variable nor the `distribution` feature enables it. The desktop
 debug launcher and official release commands select it explicitly. Builds
-without it omit account commands, account permissions, the callback scheme,
-and account controls.
+without it omit account commands, account permissions, and account controls.
 
 The standard debug launchers use a separate app identifier and data directory.
 Settings, folder consent, auth state, and retry files remain separate from the
@@ -280,6 +279,35 @@ receives a valid approval, it asks the user to return to Desktop. Desktop
 confirms sign-in only after it exchanges the approval code, verifies the
 connection, and saves the refresh credential in the OS credential store. Desktop uses
 the workspace list, not the browser return, to determine eligible destinations.
+
+### Open sign-in from a link
+
+`antiburn://sign-in` opens the screen where the user can sign in. It is the only
+link that Desktop accepts. If setup is unfinished, the link opens setup at the
+current step. Otherwise it opens the account control in **Settings > Sessions**.
+
+The link only navigates. It never starts sign-in, a scan, or an upload, so a
+website cannot start a device approval. It does not carry an approval result:
+browser approval still returns through the loopback callback. An existing
+sign-in or a pending approval continues.
+
+Desktop accepts that exact route, with an optional final slash. It ignores
+other routes, parameters, fragments, user information, ports, and more path
+parts. An ignored link opens no window, unless it also started the app. Logs
+do not contain the link. A link that arrives during startup waits until
+Desktop is ready. A link opens only its own screen, not the main window too.
+
+| Build | Scheme |
+| --- | --- |
+| Release | `antiburn` |
+| Debug bundle | `antiburn-debug` |
+| Memory probe | None |
+
+The operating system reads the scheme from an installed app, or from an app
+bundle on macOS. An unbundled `pnpm dev` run and an AppImage without desktop
+integration do not register it. Open **Settings > Sessions** in those builds. A
+build without the `cloud` feature has no account control, so the link opens only
+the Sessions page.
 
 ## Credential and logout safety
 

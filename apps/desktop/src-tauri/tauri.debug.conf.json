@@ -20,5 +20,12 @@
   },
   "bundle": {
     "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["antiburn-debug"]
+      }
+    }
   }
 }

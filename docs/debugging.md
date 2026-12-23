@@ -232,6 +232,20 @@ An app that starts from Finder gets only `/usr/bin:/bin:/usr/sbin:/sbin`;
 Finder launch from a terminal, run
 `osascript -e 'tell application "Finder" to open (POSIX file "/path/to/antiburn.app" as alias)'`.
 
+## Test the sign-in link
+
+macOS registers link schemes only for app bundles. Build one with `dev:bundle`,
+open it once, and then send the debug link:
+
+```sh
+open "antiburn-debug://sign-in"
+```
+
+If more than one debug bundle is on the Mac, macOS selects one of them. Name the
+bundle to select it: `open -a "/path/to/antiburn.app" "antiburn-debug://sign-in"`.
+The log records `app_link_opened` or `app_link_rejected` without the link. See
+the [link rules](cloud/desktop-contract.md#open-sign-in-from-a-link).
+
 ## Replay onboarding
 
 Select **Reset onboarding** in the debug build's tray menu. Welcome opens
