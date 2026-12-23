@@ -114,7 +114,7 @@ so each backend job that uses SQLite compiles it. Windows validation also builds
 SQLite with `SQLITE_NO_SYNC`, because disk flushes are slow on the Windows
 runners and tests do not need data to survive a power failure. Linux and macOS
 validation keep the flushes. A release build must keep them to protect user data.
-The classifier tests reject this flag in all other workflows and in Cargo files.
+The classifier tests reject this flag in all other build files and scripts.
 If a cache is corrupt, delete the affected key and rerun the job.
 
 [Application Release](../.github/workflows/release-app.yml) calls

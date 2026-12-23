@@ -453,9 +453,18 @@ test("a pull request edit cannot replace a validation result", () => {
 
 test("only Windows validation builds SQLite without disk flushes", () => {
   // A release build with this flag can corrupt user data after a power failure.
+  // Search all tracked files except the SQLite source, documentation and this test.
   const files = execFileSync(
     "git",
-    ["grep", "-l", "SQLITE_NO_SYNC", "--", ".github", "*.toml", "scripts/*.sh"],
+    [
+      "grep",
+      "-l",
+      "SQLITE_NO_SYNC",
+      "--",
+      ":!crates/antiburn-local/vendor/libsqlite3-sys/*/sqlite3.c",
+      ":!*.md",
+      ":!scripts/classify-ci-changes.test.mjs",
+    ],
     { cwd: new URL("..", import.meta.url), encoding: "utf8" },
   );
   assert.deepEqual(files.trim().split("\n"), [".github/workflows/ci.yml"]);
