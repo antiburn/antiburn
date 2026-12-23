@@ -312,7 +312,15 @@
   })
   addEventListener("resize", measure)
   reduced.addEventListener("change", measure)
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", measure)
+  // These settings change the colors, or show and hide the background in the CSS.
+  for (const query of [
+    "(prefers-color-scheme: dark)",
+    "(prefers-contrast: more)",
+    "(forced-colors: active)",
+    "(hover: hover) and (pointer: fine)",
+  ]) {
+    matchMedia(query).addEventListener("change", measure)
+  }
   measure()
   if (cardBox) addPulse(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2)
 })()
