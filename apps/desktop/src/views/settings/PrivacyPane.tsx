@@ -191,7 +191,7 @@ export function PrivacyPane({
                 dimmed={!loaded}
                 disabled={policyUnknown || analyticsEnvironmentDisabled || !loaded}
               >
-                {retryAccount}
+                {retryAccount && <div className="mt-2">{retryAccount}</div>}
               </SettingsToggleRow>
             )}
           </Card>

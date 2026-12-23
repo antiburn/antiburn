@@ -493,6 +493,25 @@ describe("CLI Settings", () => {
     expect(repairButton()).toBeEnabled()
   })
 
+  it.each([
+    { availability: "link_unavailable", notice: /Terminal link unavailable/, shown: false },
+    { availability: "link_conflict", notice: /Another command uses/, shown: true },
+    { availability: "path_missing", notice: /Terminal PATH is missing/, shown: true },
+  ] as const)(
+    "shows one repair message for a missing CLI with $availability",
+    async ({ availability, notice, shown }) => {
+      vi.mocked(getCliInstallState).mockResolvedValue({
+        ...state,
+        runtime: null,
+        terminal: { command: "antiburn", availability },
+      })
+      render(<CliSection />)
+      await screen.findByText("CLI unavailable. Try Repair.")
+      expect(screen.queryAllByText(notice)).toHaveLength(shown ? 1 : 0)
+      expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
+    },
+  )
+
   it("shows an actionable runtime summary with details on demand", async () => {
     vi.mocked(getCliInstallState).mockResolvedValue({
       ...state,

@@ -150,6 +150,13 @@ export function CliSection({ showDebugSkill = false }: { showDebugSkill?: boolea
   const detail = error || state?.diagnostic || result?.error
   const needsRepair = Boolean(error || state?.diagnostic || (state && !state.runtime))
   const terminal = state?.terminal
+  // A missing CLI also breaks its terminal link. Its own status already offers Repair.
+  const terminalNotice =
+    terminal &&
+    terminal.availability !== "ready" &&
+    !(terminal.availability === "link_unavailable" && !state?.runtime)
+      ? terminalMessage(terminal)
+      : null
   const skillStatus = debugSkill?.error
     ? "Couldn’t check the debug skill. Reopen Settings to try again."
     : skillMessage(skill)
@@ -297,9 +304,9 @@ export function CliSection({ showDebugSkill = false }: { showDebugSkill?: boolea
             {skillStatus}
           </p>
         )}
-        {terminal && terminal.availability !== "ready" && (
+        {terminalNotice && (
           <p role="status" className="mt-2 type-footnote text-label-secondary">
-            {terminalMessage(terminal)}
+            {terminalNotice}
           </p>
         )}
         {(needsRepair || !state || (showRepair && !detailsOpen)) && (
