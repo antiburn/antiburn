@@ -2152,6 +2152,19 @@ there from handoff and identity. After sign-in,
 Keep the identity screen and the same action if the check fails. Explicit
 failures use `text-system-red-text`. Loading and cancellation use neutral text.
 
+The browser return page copies the colors, type, card, and spacing of the Cloud
+sign-in pages, not the Desktop tokens. The logo sits above the card. The group
+keeps one center, slightly above the center of the window, so a taller card grows
+equally up and down. The page has no links or controls.
+
+An approved result adds faint gray dots behind the card. When the page opens, one
+pulse in the brand color spreads from behind the card. A click starts the same
+pulse at the pointer. Dots near the pointer light up, move with it, and spring
+back. The card edge nearest the pointer lights up more as the pointer gets closer.
+Nothing else moves. Reduced motion keeps the still dots. Touch screens, narrow
+windows, and high contrast show the plain background, as do cancelled and failed
+results.
+
 The folder editor displays Added and Suggested folders. Suggestions do not
 approve uploads. The user can choose a workspace, resolve folder access, or
 remove a folder. Back keeps unconfirmed choices in memory for the current grant.

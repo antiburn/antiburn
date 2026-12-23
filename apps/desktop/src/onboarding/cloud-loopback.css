@@ -1,76 +1,184 @@
-/* Browser-only styles. The loopback response embeds this file without assets. */
+/*
+ * Browser-only styles. The loopback response embeds this file without assets.
+ * The colors, type, card, and spacing copy the Cloud sign-in pages, not the
+ * Desktop tokens. The person sees both in one browser tab.
+ */
 :root {
   color-scheme: light dark;
-  --window: hsl(0 0% 96.4%);
-  --paper: hsl(0 0% 100%);
-  --ink: hsl(0 0% 12.5%);
-  --muted: hsl(240 2% 39%);
-  --edge: hsl(0 0% 0% / 0.125);
-  --brand: hsl(18 92% 39%);
-  --radius: 1rem;
-  --onboarding-title: 600 1.75rem/1.4 system-ui, sans-serif;
-  --onboarding-body: 400 1.0625rem/1.4 system-ui, sans-serif;
-  --status-label: 600 0.9375rem/1.4 system-ui, sans-serif;
+  --background: #f5f6f8;
+  --foreground: #333844;
+  --card: #fbfcfd;
+  --muted: #5c6374;
+  --edge: #d7dae0;
+  --brand: #ff7d1f;
+  --ember: #f1a1b9;
+  --edge-outer: #fbc165;
+  --card-shadow:
+    0 0 0 1px var(--edge), 0 1px 2px rgb(0 0 0 / 4%), 0 12px 32px -12px rgb(0 0 0 / 10%);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --window: hsl(0 0% 12.5%);
-    --paper: hsl(240 4% 14.7%);
-    --ink: hsl(240 3% 93.5%);
-    --muted: hsl(240 3.6% 68%);
-    --edge: hsl(0 0% 100% / 0.125);
-    --brand: hsl(17.6 100% 54%);
+    --background: #202020;
+    --foreground: #ededed;
+    --card: #272727;
+    --muted: #b4b4bb;
+    --edge: #3a3a3a;
+    --ember: #d7799a;
+    --card-shadow: 0 0 0 1px var(--edge), 0 12px 32px -12px rgb(0 0 0 / 50%);
   }
 }
 * {
   box-sizing: border-box;
 }
+/* The logo and card form one group. The group keeps one center, so a taller card
+   grows equally up and down. The bottom padding lifts that center a little. */
 body {
+  position: relative;
+  isolation: isolate;
   display: grid;
-  place-items: center;
+  grid-template-columns: min(100%, 30rem);
+  place-content: center;
   min-height: 100dvh;
   margin: 0;
-  padding: 1rem;
-  background: var(--window);
-  color: var(--ink);
-  font: var(--onboarding-body);
-}
-main {
-  width: min(100%, 27rem);
-  padding: clamp(1.25rem, 5vw, 2rem);
-  overflow-wrap: anywhere;
-  background: var(--paper);
-  border: 1px solid var(--edge);
-  border-radius: var(--radius);
+  padding: 1rem 1rem 14dvh;
+  background: var(--background);
+  color: var(--foreground);
+  font:
+    0.875rem / 1.5 system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 header {
   display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin-bottom: 1.5rem;
-  font: var(--status-label);
-}
-header span {
-  display: flex;
+  justify-content: center;
+  margin-bottom: 2rem;
   color: var(--brand);
 }
+/* The logo is drawn from dots. Keep the background dots away from it. */
 header svg {
-  width: 1.5rem;
-  height: 1.5rem;
+  background: var(--background);
+  box-shadow: 0 0 0.7rem 0.8125rem var(--background);
+}
+/* Approved results add this background. The script draws on its canvas.
+   The still grid shows only when the script does not run or motion is reduced. */
+.embers {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+.embers::before,
+.embers canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+/* The dot spacing must match the spacing in cloud-loopback.js. */
+.embers::before {
+  content: "";
+  background: radial-gradient(
+      circle,
+      color-mix(in oklab, var(--muted) 15%, transparent) 1.25px,
+      transparent 2px
+    )
+    center / 24px 24px;
+  mask-image: radial-gradient(ellipse at center, #000 30%, transparent 88%);
+}
+.embers.live::before {
+  display: none;
+}
+/* The script moves this light along the card edge and sets its strength.
+   One layer is the edge line. The other layer is a soft glow behind the card. */
+.embers ~ main {
+  position: relative;
+}
+.embers ~ main::before,
+.embers ~ main::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  background: radial-gradient(
+    circle 95px at var(--edge-x, 0) var(--edge-y, 0),
+    var(--brand),
+    color-mix(in oklab, var(--edge-outer) 60%, transparent) 55%,
+    transparent
+  );
+}
+/* The mask cuts out the card. Without it, the light would cover the text. */
+.embers ~ main::before {
+  display: none;
+  inset: -0.75px;
+  padding: 0.75px;
+  border-radius: calc(0.75rem + 0.75px);
+  opacity: var(--edge-strength, 0);
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+}
+@supports (mask-composite: exclude) {
+  .embers ~ main::before {
+    display: block;
+  }
+}
+.embers ~ main::after {
+  inset: -4px;
+  z-index: -1;
+  border-radius: 1rem;
+  opacity: calc(var(--edge-strength, 0) * 0.17);
+  filter: blur(7px);
+}
+main {
+  padding: 1.25rem;
+  overflow-wrap: anywhere;
+  background: var(--card);
+  border-radius: 0.75rem;
+  /* Forced colors remove the shadow and show this outline. */
+  outline: 1px solid transparent;
+  box-shadow: var(--card-shadow);
 }
 h1 {
   margin: 0;
-  font: var(--onboarding-title);
-  letter-spacing: -0.4px;
+  font:
+    600 1.5rem / 1.3333 system-ui,
+    sans-serif;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+/* The focused heading announces the page. It is not a control. */
+h1:focus {
+  outline: none;
 }
 p {
-  margin: 0.5rem 0 0;
+  margin: 0.75rem 0 0;
   color: var(--muted);
+  text-wrap: pretty;
 }
 .next {
   margin-top: 1.25rem;
   padding-top: 1rem;
   border-top: 1px solid var(--edge);
-  color: var(--ink);
-  font: var(--status-label);
+  color: var(--foreground);
+}
+@media (min-width: 40rem) {
+  header {
+    margin-bottom: 2.5rem;
+  }
+  main {
+    padding: 2rem;
+  }
+}
+@media (min-width: 48rem) and (hover: hover) and (pointer: fine) {
+  .embers {
+    display: block;
+  }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .embers,
+  .embers ~ main::before,
+  .embers ~ main::after {
+    display: none;
+  }
 }

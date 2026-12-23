@@ -497,7 +497,7 @@ it.each([
   ["browser_failed", "Your browser could not open. Try again."],
   ["reauth_required", "Sign in again to access your workspaces."],
   ["waiting", "Complete sign-in in your browser, then return here."],
-  ["returned", "Approval received. Checking your sign-in…"],
+  ["returned", "Sign-in approved. Signing you in…"],
 ] as const)("lets Desktop handle Back during %s", async (status, message) => {
   const { port } = fixture({ status, identity: null, destination: null })
   const onBack = vi.fn()

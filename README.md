@@ -89,7 +89,7 @@ which agent helped you fix it.
 
 ### Choose what to sync
 
-Open **Settings > Sessions**, sign in with GitHub, and approve your device.
+Open **Settings > Sessions** and sign in with GitHub to connect your device.
 Choose a folder and its destination, **Personal** or a team workspace.
 Review the folders before you confirm.
 

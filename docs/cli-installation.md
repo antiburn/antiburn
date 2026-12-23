@@ -27,9 +27,9 @@ directory that contains `antiburn-cli.exe` and run:
 ```
 
 Local queries work offline without an account. For optional personal or
-team cloud workspace reads, sign in with GitHub in **Settings > Sessions**,
-approve the device in your browser, and keep Antiburn open. Uploads require
-separate [folder approval](cloud/onboarding.md) on macOS, Windows, and Linux.
+team cloud workspace reads, sign in with GitHub in **Settings > Sessions**
+and keep Antiburn open. Uploads require separate
+[folder approval](cloud/onboarding.md) on macOS, Windows, and Linux.
 
 `antiburn capabilities --json` returns the CLI package version and
 `delivery_protocols: ["delivery-v1"]`. It reads no config or database, starts no

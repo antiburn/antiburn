@@ -154,8 +154,9 @@ const CROSS_WORKSPACE_INPUTS = {
   ".antiburn/checks/skill-opportunities.yml": ["antiburn-checks"],
   "apps/cli/skills/antiburn/SKILL.md": ["antiburn"],
   "apps/desktop/interface-scale.json": ["antiburn"],
-  "apps/desktop/src/assets/antiburn-mark.svg": ["antiburn"],
+  "apps/desktop/src/assets/antiburn-wordmark.svg": ["antiburn"],
   "apps/desktop/src/onboarding/cloud-loopback.css": ["antiburn"],
+  "apps/desktop/src/onboarding/cloud-loopback.js": ["antiburn"],
   "apps/desktop/src/views/main-window/burn-checks/tests/fixtures/installed-check-report.json":
     ["antiburn"],
   "apps/desktop/src/views/SettingsView.tsx": ["antiburn"],

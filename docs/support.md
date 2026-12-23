@@ -14,7 +14,7 @@ for what Antiburn keeps and sends. To report a problem, see
 ## Workspace sync
 
 On macOS, Windows, or Linux, open **Settings > Sessions** and sign in with GitHub.
-Approve the device in your browser. To upload sessions, choose **Personal**
+Signing in connects your device. To upload sessions, choose **Personal**
 or a team workspace for each folder, review its subfolders, and confirm
 your choices. Installing, upgrading, signing in, and joining a team do not
 approve folders.
