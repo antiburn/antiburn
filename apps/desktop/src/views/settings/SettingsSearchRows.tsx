@@ -56,6 +56,7 @@ export function SettingsToggleRow({
   )
 }
 
+/** A searchable section. `hideTitle` keeps the title as the accessible name. */
 export function SettingsSectionGroup({
   hideTitle = false,
   searchId,
@@ -64,10 +65,11 @@ export function SettingsSectionGroup({
   hideTitle?: boolean
   searchId: SettingsControlId
 }) {
+  const title = settingsControlLabel(searchId, detectPlatform())
   return (
     <SectionGroup
       {...props}
-      {...(hideTitle ? {} : { title: settingsControlLabel(searchId, detectPlatform()) })}
+      {...(hideTitle ? { "aria-label": title } : { title })}
       data-settings-control={searchId}
       tabIndex={-1}
     />

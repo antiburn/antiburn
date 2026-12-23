@@ -4,7 +4,6 @@ import { pluralize } from "../../../../lib/presentation/text"
 import { LimitsDocsLink } from "../../../../components/providerUsage/LimitsDocsLink"
 import { Card } from "../../../../components/ui/Card"
 import { Row } from "../../../../components/ui/Row"
-import { SectionGroup } from "../../../../components/ui/SectionGroup"
 import { SegmentedControl } from "../../../../components/ui/SegmentedControl"
 import { ToggleSwitch } from "../../../../components/ui/ToggleSwitch"
 import { createExternalStore } from "../../../../lib/externalStore"
@@ -105,20 +104,14 @@ export function PlanLimitsSection({
   }
 
   return (
-    <SectionGroup title="Keeping limits current">
-      <Card>
-        <SettingsToggleRow
-          searchId="planLimits"
-          description="Asks each provider directly for your current usage every five minutes in the background, and more often while visible, using the credentials your own coding tools already have — that's your own connection, made as you; no antiburn server is involved. When a provider can't be reached directly, antiburn falls back to asking your coding tool's own local process the same question. Turning this off also stops usage milestone notifications, since they need readings that keep moving."
-          checked={planLimitsOn}
-          onChange={(next) => void handlePlanLimitsChange(next)}
-        />
-        <Row
-          label="With this off"
-          description="antiburn makes none of these requests and shows no plan limits at all."
-        />
-      </Card>
-    </SectionGroup>
+    <Card>
+      <SettingsToggleRow
+        searchId="planLimits"
+        description="Asks providers directly, using your coding tools’ sign-ins. Turning this off hides limits and stops milestone alerts."
+        checked={planLimitsOn}
+        onChange={(next) => void handlePlanLimitsChange(next)}
+      />
+    </Card>
   )
 }
 
@@ -128,22 +121,20 @@ export function WorkingWeekSection({
   update,
 }: Pick<AppSettingsController, "settings" | "update">) {
   return (
-    <SectionGroup title="Your working week">
-      <Card>
-        <SettingsRow
-          searchId="workingWeek"
-          description="Spreads your weekly allowance over these days, so a quiet weekend does not read as falling behind. Weeks start Monday. This does not change 5-hour limits."
-          trailing={
-            <SegmentedControl
-              options={WORKING_WEEKS}
-              value={settings?.workingWeek ?? "seven"}
-              onChange={(next) => void update({ workingWeek: next })}
-              ariaLabel="Days you work each week"
-            />
-          }
-        />
-      </Card>
-    </SectionGroup>
+    <Card>
+      <SettingsRow
+        searchId="workingWeek"
+        description="Spreads your weekly limit over these days."
+        trailing={
+          <SegmentedControl
+            options={WORKING_WEEKS}
+            value={settings?.workingWeek ?? "seven"}
+            onChange={(next) => void update({ workingWeek: next })}
+            ariaLabel="Days you work each week"
+          />
+        }
+      />
+    </Card>
   )
 }
 

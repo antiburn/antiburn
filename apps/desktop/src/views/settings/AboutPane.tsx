@@ -4,9 +4,8 @@ import { lazy, Suspense, useState } from "react"
 import { Card } from "../../components/ui/Card"
 import { Pane } from "../../components/ui/Pane"
 import { SectionGroup } from "../../components/ui/SectionGroup"
-import { revealSource, type AppInfo } from "../../lib/ipc"
+import type { AppInfo } from "../../lib/ipc"
 import { detectPlatform, type Platform } from "../../lib/platform"
-import type { SettingsPane } from "../../lib/settingsPanes"
 import { PushButton } from "../../components/ui/PushButton"
 import type { AboutDocumentId } from "./AboutDocumentView"
 import { UpdatesSection } from "./UpdatesSection"
@@ -27,20 +26,13 @@ const PLATFORM_LABELS: Record<Platform, string> = {
 }
 
 /**
- * About: what this build is, where its data lives, and what it is licensed
- * under.
+ * About: what this build is, how it updates, and what it is licensed under.
  *
- * The data directory is shown, and revealable, because a local-first app that
- * will not tell you where it keeps your data is asking for trust it has not
- * earned.
- *
- * Each destination uses a row with an `Open` button. Three rows push an
- * `AboutDocumentView` over this pane. The fourth opens the Privacy pane.
+ * Each legal row has an `Open` button that pushes an `AboutDocumentView` over
+ * this pane.
  */
 export interface AboutPaneProps extends AppSettingsController {
   info: AppInfo | null
-  /** Move the window to another pane; About links to content, not to URLs. */
-  onOpenPane?: (pane: SettingsPane) => void
 }
 
 /** Ids of the `Open` buttons, so focus can return to the one that was pressed
@@ -51,7 +43,7 @@ const OPEN_BUTTON_ID: Record<AboutDocumentId, string> = {
   attributions: "about-open-attributions",
 }
 
-export function AboutPane({ settings, update, loaded, info, onOpenPane }: AboutPaneProps) {
+export function AboutPane({ settings, update, loaded, info }: AboutPaneProps) {
   const [openDocument, setOpenDocument] = useState<AboutDocumentId | null>(null)
   // Which row to hand focus back to, once its document closes and this pane
   // remounts the button that opened it. `autoFocus` on that button (below)
@@ -97,48 +89,26 @@ export function AboutPane({ settings, update, loaded, info, onOpenPane }: AboutP
             {PLATFORM_LABELS[detectPlatform()]}
             {info?.arch ? ` · ${info.arch}` : ""}
           </p>
+          <p className="type-footnote tabular-nums text-label-secondary">
+            <span data-settings-control="pricingCatalog" tabIndex={-1}>
+              models.dev pricing {info?.pricingCatalogVersion ?? "—"}
+            </span>
+            {" · "}
+            <span data-settings-control="localDatabase" tabIndex={-1}>
+              Database v{info?.schemaVersion ?? "—"}
+            </span>
+          </p>
         </div>
       </div>
 
       <UpdatesSection settings={settings} update={update} loaded={loaded} info={info} />
 
-      <SectionGroup title="Build">
-        <Card>
-          <SettingsRow
-            searchId="pricingCatalog"
-            description="Latest models.dev snapshot used for cost estimates. Antiburn refreshes it hourly and keeps the last valid copy locally."
-            trailing={
-              <span className="type-body tabular-nums text-label-secondary">
-                {info?.pricingCatalogVersion ?? "—"}
-              </span>
-            }
-          />
-          <SettingsRow
-            searchId="localDatabase"
-            description="Schema version of antiburn's own store. It keeps local session data needed for visibility and analysis; nothing in it is uploaded. See Privacy."
-            trailing={
-              <span className="type-body tabular-nums text-label-secondary">
-                v{info?.schemaVersion ?? "—"}
-              </span>
-            }
-          />
-        </Card>
-      </SectionGroup>
-
-      {/* Four peer rows, every one of them a door. The two legal documents were
-          disclosures here until it became clear what that meant in practice:
-          expanding the licence pushed Data past the fold. Each `Open` carries
-          its own accessible name — four buttons all called "Open" is a list a
-          screen-reader user cannot navigate. */}
-      <SectionGroup title="Licence and data handling">
+      {/* Each `Open` has its own accessible name, because a list of buttons
+          with one name is hard to navigate with a screen reader. */}
+      <SectionGroup title="Legal">
         <Card>
           <SettingsRow
             searchId="license"
-            // Stated and readable here, never linked. Keeping the full text in
-            // the app makes it checkable without a browser — which matters for
-            // a local app that a reader may want to check without going
-            // online at all.
-            description="antiburn is free software under the MIT License. The full text is readable here."
             trailing={
               <div className="flex items-center gap-2">
                 <span className="type-body tabular-nums text-label-secondary">MIT</span>
@@ -153,23 +123,8 @@ export function AboutPane({ settings, update, loaded, info, onOpenPane }: AboutP
               </div>
             }
           />
-          {onOpenPane && (
-            <SettingsRow
-              searchId="privacyPolicy"
-              description="What antiburn reads, what it stores, how long it keeps it, and what it does and doesn't send online. The long form lives in Privacy."
-              trailing={
-                <PushButton
-                  ariaLabel="Open privacy and data handling"
-                  onClick={() => onOpenPane("privacy")}
-                >
-                  Open
-                </PushButton>
-              }
-            />
-          )}
           <SettingsRow
             searchId="legalNotices"
-            description="Who holds the copyright in antiburn and where to find third-party terms."
             trailing={
               <PushButton
                 id={OPEN_BUTTON_ID.notices}
@@ -183,7 +138,6 @@ export function AboutPane({ settings, update, loaded, info, onOpenPane }: AboutP
           />
           <SettingsRow
             searchId="thirdParty"
-            description="The third-party material bundled with the app, and the terms it is used under."
             trailing={
               <PushButton
                 id={OPEN_BUTTON_ID.attributions}
@@ -192,25 +146,6 @@ export function AboutPane({ settings, update, loaded, info, onOpenPane }: AboutP
                 autoFocus={returnFocusTo === "attributions"}
               >
                 Open
-              </PushButton>
-            }
-          />
-        </Card>
-      </SectionGroup>
-
-      <SectionGroup title="Data">
-        <Card>
-          <SettingsRow
-            searchId="dataFolder"
-            description={info?.dataDir ?? "Unavailable outside the antiburn app."}
-            trailing={
-              <PushButton
-                onClick={() => {
-                  if (info?.dataDir) void revealSource(info.dataDir)
-                }}
-                disabled={!info?.dataDir}
-              >
-                Reveal
               </PushButton>
             }
           />

@@ -20,7 +20,8 @@ use writer::HourlyFileWriter;
 pub const LOG_FILE_PREFIX: &str = "antiburn";
 pub const DEFAULT_LOG_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-const DEBUG_FILTER: &str = "info,antiburn_desktop=debug,antiburn_local=debug,antiburn_nudge=debug,antiburn_sound=debug,antiburn_trace=debug";
+const DEBUG_FILTER: &str =
+    "info,antiburn_desktop=debug,antiburn_local=debug,antiburn_nudge=debug,antiburn_trace=debug";
 const RELEASE_FILTER: &str = "info";
 const TRACE_TARGET: &str = "antiburn_trace";
 

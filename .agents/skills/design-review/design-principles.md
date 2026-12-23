@@ -70,16 +70,16 @@ window is created at and rests at. 780 is a ceiling that exactly one surface
 uses. A new surface that asks for 780 is a finding unless the design contract
 changes. **[High]**
 
-**RULE 2.4 — the settings pane order is deliberate.** General, Privacy,
-Notifications, Usage, Sources, Appearance, About (`src/views/SettingsView.tsx`).
+**RULE 2.4 — the settings pane order is deliberate.** General, Agents,
+Sessions, Checks, Notifications, Usage, Privacy, About (`src/views/SettingsView.tsx`).
 Everyday panes come first and provenance comes last. About closes the list and
 carries software update. The pane ids live in `src/lib/settingsPanes.ts`, so a
 renamed pane is a type error at every call site. **[Medium]**
 
 **RULE 2.5 — a deep link must land somewhere real.** The popover's attention
 banners open the settings window at the pane that can fix what they report
-(`src/lib/attention.ts` → `openSettingsWindow(pane)`). The About pane links to
-sibling panes the same way. Every link states where it goes. A link that opens
+(`src/lib/attention.ts` → `openSettingsWindow(pane)`). The Notifications pane links
+to Usage the same way. Every link states where it goes. A link that opens
 the window at the wrong pane, or at no pane, is a finding. **[High]**
 
 **RULE 2.6 — the notification never becomes a third reading surface.** It

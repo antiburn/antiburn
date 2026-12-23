@@ -3,8 +3,6 @@ import { useState, useSyncExternalStore } from "react"
 
 import { Card } from "../../components/ui/Card"
 import { Pane } from "../../components/ui/Pane"
-import { PushButton } from "../../components/ui/PushButton"
-import { Row } from "../../components/ui/Row"
 import { SectionGroup } from "../../components/ui/SectionGroup"
 import { ToggleRow } from "../../components/ui/ToggleRow"
 import { createExternalStore } from "../../lib/externalStore"
@@ -80,12 +78,6 @@ export function UsagePane({ settings, update }: UsagePaneProps) {
   }
 
   const inNotch = island.state.island !== "off"
-  // The docking row carries the notch button, so the row says why it is off.
-  const islandNote = !island.available
-    ? " The notch is not an option right now: no display with a notch is in use."
-    : inNotch
-      ? " The HUD is in the notch now, black on black, with the live light on one side and the spend rate on the other. Rest the pointer on the notch to open it, or drag the HUD out to bring it back."
-      : " You can also move the HUD into the notch of the built-in display, black on black, with the live light on one side and the spend rate on the other. Dragging the HUD onto the notch does the same."
 
   function handleIslandChange(next: boolean) {
     void setHudIsland(next)
@@ -104,28 +96,23 @@ export function UsagePane({ settings, update }: UsagePaneProps) {
           <Card>
             <SettingsToggleRow
               searchId="floatingHud"
-              description="A small always-on-top readout of your plan limits. It expands when you hover over it, and you can drag it anywhere on screen. It shows the same figures as this pane, so it is only as current as they are — the refresh switch above is what keeps them moving."
+              description="Always-on-top plan limits. Drag to a screen edge to dock."
               checked={hudShown}
               onChange={handleHudChange}
             />
             <ToggleRow
-              label="Show what live sessions are doing"
-              description="A small map above the bars: one blob per session that wrote in the last 90 seconds. Each dot stands for a set number of tokens a minute, from 250 up, and takes the colour of the kind of work (looking, running, changing, delegating, thinking, talking)."
+              label="Show live session map"
+              info="Appears when two or more agents are active. More dots mean faster token use; colours show the kind of work."
               checked={tokenMapShown}
               onChange={handleTokenMapChange}
             />
-            <Row
-              label="Docking"
-              description={`Drag the HUD against any edge of the screen to dock it there. A small tab stays visible; rest the pointer on it to peek the HUD in. Drag it away to undock. A docked HUD also peeks in when a session starts writing after an hour of quiet, or when spend runs hot.${islandNote}`}
-              trailing={
-                <PushButton
-                  onClick={() => handleIslandChange(!inNotch)}
-                  disabled={!hudShown || !island.available}
-                >
-                  {inNotch ? "Move out of Notch" : "Move to Notch"}
-                </PushButton>
-              }
-            />
+            {hudShown && island.available && (
+              <ToggleRow
+                label="Show in notch"
+                checked={inNotch}
+                onChange={handleIslandChange}
+              />
+            )}
           </Card>
         </SectionGroup>
       )}

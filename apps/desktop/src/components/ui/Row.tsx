@@ -8,7 +8,10 @@ import { cn } from "../../lib/cn"
  *  The label is `type-body` (13px/400), not the semibold `type-headline`: a card
  *  is a run of peer rows, so the label separates from its description by size
  *  and contrast (13px full-contrast over 11px secondary) the way a native
- *  settings pane does, instead of every row shouting its own heading. */
+ *  settings pane does, instead of every row shouting its own heading.
+ *
+ *  A row that has only a label and a control is shorter than a row that also has
+ *  a description or children. */
 export function Row({
   label,
   description,
@@ -35,7 +38,8 @@ export function Row({
     <div
       {...rootProps}
       className={cn(
-        "ui-settings-row grid min-h-[58px] grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-4 py-3",
+        "ui-settings-row grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-4",
+        description || children ? "min-h-[58px] py-3" : "min-h-[44px] py-1.5",
         dimmed && "opacity-50",
         className,
       )}

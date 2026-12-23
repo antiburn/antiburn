@@ -15,7 +15,9 @@ function renderCompletion(readTools: () => Promise<LocalToolsStatus>) {
   const session = new CloudSession(fixture.port, {
     analytics: false,
   })
-  const onOpenSettings = vi.fn<(pane: "cli") => Promise<void>>().mockResolvedValue(undefined)
+  const onOpenSettings = vi
+    .fn<(pane: "agents", control: "cliCommand") => Promise<void>>()
+    .mockResolvedValue(undefined)
   const onComplete = vi.fn()
   render(
     <CloudOnboarding
@@ -129,10 +131,10 @@ it("opens CLI settings for a confirmed missing CLI and leaves Done available", a
   expect(done).toBeEnabled()
   act(() => settings.click())
   expect(onOpenSettings).toHaveBeenCalledOnce()
-  expect(onOpenSettings).toHaveBeenCalledWith("cli")
+  expect(onOpenSettings).toHaveBeenCalledWith("agents", "cliCommand")
   await act(async () => rejectOpen(new Error("Synthetic window failure")))
   const manualSteps = screen.getByText(
-    "Settings didn't open. Choose Done, then open Settings → CLI.",
+    "Settings didn't open. Choose Done, then open Settings → Agents.",
   )
   expect(manualSteps).toBeVisible()
   expect(screen.queryByText("Synthetic window failure")).not.toBeInTheDocument()
@@ -167,7 +169,9 @@ it("shows manual repair steps and Done in the read-only Cloud Dev preview", asyn
   vi.stubGlobal("__ANTIBURN_CLOUD_DEV__", "complete-failed")
   try {
     render(<CloudDev />)
-    expect(await screen.findByText("In Settings → CLI, choose Repair.")).toBeVisible()
+    expect(
+      await screen.findByText("In Settings → Agents, under CLI, choose Repair."),
+    ).toBeVisible()
     expect(screen.getByText("CLI needs repair")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Open CLI settings" })).not.toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()

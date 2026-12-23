@@ -75,8 +75,6 @@ export interface AppSettings {
   nudgePlacement: NudgePlacement
   /** Seconds a nudge stays before dismissing itself (3–30). */
   nudgeAutoDismissSecs: number
-  /** Whether a nudge may play the notification chime. */
-  notificationSound: boolean
   /**
    * Whether Focus and Do Not Disturb suppress automated nudges. Off by
    * default: the macOS Focus check needs its own authorization prompt, so

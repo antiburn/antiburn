@@ -108,14 +108,14 @@ describe("app search palette", () => {
   it("supports arrows and Enter without invoking a setting mutation", async () => {
     const choose = vi.fn().mockResolvedValue(undefined)
     const input = open(choose)
-    fireEvent.change(input, { target: { value: "sound" } })
+    fireEvent.change(input, { target: { value: "disturb" } })
     expect(screen.getAllByRole("option")).toHaveLength(1)
     fireEvent.keyDown(input, { key: "ArrowDown" })
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }))
     expect(choose).toHaveBeenCalledOnce()
     expect(choose.mock.calls[0]![0].target).toEqual({
       kind: "setting",
-      control: "sound",
+      control: "doNotDisturb",
     })
     expect(screen.queryByRole("dialog")).toBeNull()
   })
@@ -184,7 +184,7 @@ describe("app search palette", () => {
       .mockRejectedValueOnce(new Error("unavailable"))
       .mockResolvedValueOnce(undefined)
     const input = open(choose)
-    fireEvent.change(input, { target: { value: "sound" } })
+    fireEvent.change(input, { target: { value: "disturb" } })
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }))
     expect(screen.getByRole("alert")).toHaveTextContent("Could not open")
     expect(input).toHaveFocus()
@@ -225,8 +225,8 @@ describe("app search palette", () => {
       .mockResolvedValueOnce(availableChecks)
     const input = open()
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load checks.")
-    fireEvent.change(input, { target: { value: "sound" } })
-    expect(screen.getByRole("option", { name: /Sound/ })).toBeVisible()
+    fireEvent.change(input, { target: { value: "disturb" } })
+    expect(screen.getByRole("option", { name: /Do Not Disturb/ })).toBeVisible()
     expect(screen.getByRole("alert")).toBeVisible()
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })))
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()

@@ -24,7 +24,7 @@ The debug configuration uses the bundle identifier
 `ai.antiburn.desktop`. This difference separates the app data, the local
 database, and platform privacy grants.
 
-Open **Settings → About → Data folder** to see the exact directory for the
+Open **Settings → Privacy → Data folder** to see the exact directory for the
 running build. To test with an empty data folder and keep a copy:
 
 1. Open the active data folder from Settings.
@@ -241,7 +241,7 @@ sessions, the main window's saved placement, other settings, and credentials.
 ## Wipe a local Desktop profile
 
 To erase a local Desktop profile on macOS or Linux, note its path in
-**Settings → About → Data folder** if Desktop is open. Quit both Desktop
+**Settings → Privacy → Data folder** if Desktop is open. Quit both Desktop
 profiles and stop any running `antiburn` CLI commands. Both apps and the CLI
 share a process name. Keep them closed until the script finishes. Run one of
 these commands from the checkout in a terminal with Node.js 22 or later on
@@ -307,7 +307,7 @@ deletes that folder.
 Run the normal `dev` command, then open **Settings → Notifications → Sample
 notifications**. Each button shows one notification kind with fixed sample
 values. The action skips notification gates so you can check copy, layout,
-position, timing, and sound on the real notification window. The sample row
+position and timing on the real notification window. The sample row
 uses Vite development mode and does not appear in `dev:bundle`.
 
 Use **Test notification** to check the normal reader-facing test action. Sample

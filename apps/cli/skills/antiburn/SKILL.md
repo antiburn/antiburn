@@ -22,7 +22,7 @@ find it, replace only the command name with the quoted Desktop executable path:
   If `XDG_DATA_HOME` is an absolute path, use it instead of `$HOME/.local/share`.
 - Windows PowerShell: `& "$env:APPDATA\ai.antiburn.desktop\cli\bin\antiburn-cli.exe"`
 
-If the file is missing, check **Settings > CLI > Technical details** in Desktop.
+If the file is missing, check **Settings > Agents > CLI > Technical details** in Desktop.
 Do not retry a failed query with another executable.
 
 ## Choose the source

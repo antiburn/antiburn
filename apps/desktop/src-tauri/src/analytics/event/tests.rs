@@ -2008,7 +2008,6 @@ fn settings_pane_viewed_accepts_every_settings_pane() {
         ("checks", "checks"),
         ("notifications", "notifications"),
         ("usage", "usage"),
-        ("appearance", "appearance"),
         ("privacy", "privacy"),
         ("about", "about"),
     ] {

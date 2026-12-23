@@ -12,7 +12,6 @@ import { useCallback, useRef, useState, useSyncExternalStore } from "react"
 import { Card } from "../../components/ui/Card"
 import { Disclosure } from "../../components/ui/Disclosure"
 import { PushButton } from "../../components/ui/PushButton"
-import { Pane } from "../../components/ui/Pane"
 import { writeClipboardText } from "../../lib/clipboard"
 import { createExternalStore } from "../../lib/externalStore"
 import type { LocalToolsStatus, TerminalStatus } from "../../lib/ipcPayloads"
@@ -111,7 +110,7 @@ function statusKey(state: CliInstallState | null, error: string | null) {
   return JSON.stringify([state, error])
 }
 
-/** Read the managed CLI in every build. Only supported debug builds check the debug skill. */
+/** Show the CLI card for the Agents pane. Read the managed CLI in every build. Only supported debug builds check the debug skill. */
 export function CliSection({ showDebugSkill = false }: { showDebugSkill?: boolean }) {
   const { state, error } = useSyncExternalStore(cliStore.subscribe, cliStore.getSnapshot)
   const debugSkill = useSyncExternalStore(
@@ -151,8 +150,15 @@ export function CliSection({ showDebugSkill = false }: { showDebugSkill?: boolea
   const detail = error || state?.diagnostic || result?.error
   const needsRepair = Boolean(error || state?.diagnostic || (state && !state.runtime))
   const terminal = state?.terminal
+  // A missing CLI also breaks its terminal link. Its own status already offers Repair.
+  const terminalNotice =
+    terminal &&
+    terminal.availability !== "ready" &&
+    !(terminal.availability === "link_unavailable" && !state?.runtime)
+      ? terminalMessage(terminal)
+      : null
   const skillStatus = debugSkill?.error
-    ? "Couldn’t check the debug skill. Reopen CLI settings to try again."
+    ? "Couldn’t check the debug skill. Reopen Settings to try again."
     : skillMessage(skill)
   const showRepair =
     needsRepair ||
@@ -269,202 +275,193 @@ export function CliSection({ showDebugSkill = false }: { showDebugSkill?: boolea
   }
 
   return (
-    <Pane
-      title="CLI"
-      description="Helps antiburn share check findings with your coding agents."
-    >
-      <Card>
-        <SettingsRow
-          searchId="cliCommand"
-          label={
-            <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span className="inline-flex items-baseline gap-2">
-                <span>Antiburn CLI</span>
-                {state?.runtime && (
-                  <span className="type-footnote text-label-secondary">
-                    v{state.runtime.version}
-                  </span>
-                )}
-              </span>
-              {inlineStatus && (
-                <span
-                  className="inline-flex items-center rounded-control border border-system-green/25 bg-system-green/10 px-2 type-caption font-medium! text-system-green"
-                  role="status"
-                >
-                  CLI installed
+    <Card>
+      <SettingsRow
+        searchId="cliCommand"
+        label={
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="inline-flex items-baseline gap-2">
+              <span>CLI</span>
+              {state?.runtime && (
+                <span className="type-footnote text-label-secondary">
+                  v{state.runtime.version}
                 </span>
               )}
             </span>
-          }
-          description="Managed automatically by antiburn."
-        >
-          {skillStatus && (
-            <p role="status" className="mt-2 type-footnote text-label-secondary">
-              {skillStatus}
-            </p>
-          )}
-          {terminal && (
-            <p role="status" className="mt-2 type-footnote text-label-secondary">
-              {terminalMessage(terminal)}
-            </p>
-          )}
-          {(needsRepair || !state || (showRepair && !detailsOpen)) && (
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              {(needsRepair || !state) && (
-                <p role="status" className={`type-body flex items-center gap-2 ${statusTone}`}>
-                  <StatusIcon size={14} className="shrink-0" aria-hidden="true" />
-                  {result && !result.error && state?.diagnostic
-                    ? "Installation needs attention. Open technical details for troubleshooting."
-                    : status}
-                </p>
-              )}
-              {showRepair && !detailsOpen && (
-                <PushButton
-                  className="min-w-28"
-                  disabled={busy !== null}
-                  onClick={() => {
-                    technicalDetails.current
-                      ?.querySelector<HTMLButtonElement>("button")
-                      ?.focus()
-                    void repair()
-                  }}
-                >
-                  <Wrench size={12} aria-hidden="true" /> Repair
-                </PushButton>
-              )}
-            </div>
-          )}
-          <SettingsFocusTarget ref={technicalDetails}>
-            <Disclosure
-              label="Technical details"
-              open={detailsOpen}
-              onOpenChange={setDetailsOpen}
-              className="mt-1 [&>button]:px-0 [&>div]:px-0"
-            >
-              <div className="type-footnote space-y-4">
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <PushButton
-                      className="min-w-28"
-                      disabled={busy !== null || !state?.runtime}
-                      onClick={() => void test()}
-                    >
-                      {busy === "test" ? (
-                        <LoaderCircle
-                          size={12}
-                          aria-hidden="true"
-                          className="motion-safe:animate-spin"
-                        />
-                      ) : (
-                        <Stethoscope size={12} aria-hidden="true" />
-                      )}
-                      {busy === "test" ? "Testing…" : "Test"}
-                    </PushButton>
-                    <PushButton
-                      className="min-w-28"
-                      disabled={busy !== null}
-                      onClick={() => void repair()}
-                    >
-                      {busy === "repair" ? (
-                        <LoaderCircle
-                          size={12}
-                          aria-hidden="true"
-                          className="motion-safe:animate-spin"
-                        />
-                      ) : (
-                        <Wrench size={12} aria-hidden="true" />
-                      )}
-                      {busy === "repair" ? "Repairing…" : "Repair"}
-                    </PushButton>
-                    {(busy === "test" || busy === "repair" || result) && (
-                      <p
-                        role="status"
-                        className={
-                          busy
-                            ? "text-label-secondary"
-                            : result?.error
-                              ? "text-system-orange"
-                              : "text-system-green"
-                        }
-                      >
-                        {busy
-                          ? status
-                          : result?.error
-                            ? "Couldn’t start the CLI. Try Repair."
-                            : "Test passed"}
-                      </p>
+            {inlineStatus && (
+              <span
+                className="inline-flex items-center rounded-control border border-system-green/25 bg-system-green/10 px-2 type-caption font-medium! text-system-green"
+                role="status"
+              >
+                Installed
+              </span>
+            )}
+          </span>
+        }
+      >
+        {skillStatus && (
+          <p role="status" className="mt-2 type-footnote text-label-secondary">
+            {skillStatus}
+          </p>
+        )}
+        {terminalNotice && (
+          <p role="status" className="mt-2 type-footnote text-label-secondary">
+            {terminalNotice}
+          </p>
+        )}
+        {(needsRepair || !state || (showRepair && !detailsOpen)) && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {(needsRepair || !state) && (
+              <p role="status" className={`type-body flex items-center gap-2 ${statusTone}`}>
+                <StatusIcon size={14} className="shrink-0" aria-hidden="true" />
+                {result && !result.error && state?.diagnostic
+                  ? "Installation needs attention. Open technical details for troubleshooting."
+                  : status}
+              </p>
+            )}
+            {showRepair && !detailsOpen && (
+              <PushButton
+                className="min-w-28"
+                disabled={busy !== null}
+                onClick={() => {
+                  technicalDetails.current?.querySelector<HTMLButtonElement>("button")?.focus()
+                  void repair()
+                }}
+              >
+                <Wrench size={12} aria-hidden="true" /> Repair
+              </PushButton>
+            )}
+          </div>
+        )}
+        <SettingsFocusTarget ref={technicalDetails}>
+          <Disclosure
+            label="Technical details"
+            open={detailsOpen}
+            onOpenChange={setDetailsOpen}
+            className="mt-1 [&>button]:px-0 [&>div]:px-0"
+          >
+            <div className="type-footnote space-y-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <PushButton
+                    className="min-w-28"
+                    disabled={busy !== null || !state?.runtime}
+                    onClick={() => void test()}
+                  >
+                    {busy === "test" ? (
+                      <LoaderCircle
+                        size={12}
+                        aria-hidden="true"
+                        className="motion-safe:animate-spin"
+                      />
+                    ) : (
+                      <Stethoscope size={12} aria-hidden="true" />
                     )}
-                  </div>
-                  {!busy && completion?.key === key && (
+                    {busy === "test" ? "Testing…" : "Test"}
+                  </PushButton>
+                  <PushButton
+                    className="min-w-28"
+                    disabled={busy !== null}
+                    onClick={() => void repair()}
+                  >
+                    {busy === "repair" ? (
+                      <LoaderCircle
+                        size={12}
+                        aria-hidden="true"
+                        className="motion-safe:animate-spin"
+                      />
+                    ) : (
+                      <Wrench size={12} aria-hidden="true" />
+                    )}
+                    {busy === "repair" ? "Repairing…" : "Repair"}
+                  </PushButton>
+                  {(busy === "test" || busy === "repair" || result) && (
                     <p
                       role="status"
-                      className={completion.failed ? "text-system-orange" : undefined}
+                      className={
+                        busy
+                          ? "text-label-secondary"
+                          : result?.error
+                            ? "text-system-orange"
+                            : "text-system-green"
+                      }
                     >
-                      {completion.message}
+                      {busy
+                        ? status
+                        : result?.error
+                          ? "Couldn’t start the CLI. Try Repair."
+                          : "Test passed"}
                     </p>
                   )}
-                  {result && !result.error && <p>Tests CLI startup only.</p>}
                 </div>
-                {state?.runtime && (
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-label">CLI location</p>
-                      <div className="flex items-center gap-1">
-                        <button
-                          ref={bindCopyLifetime}
-                          type="button"
-                          className="relative inline-flex size-8 shrink-0 items-center justify-center rounded-control text-label-secondary hover:bg-surface-hover hover:text-label after:absolute after:-inset-1 disabled:opacity-50"
-                          aria-label={
-                            busy === "copy" ? "Copying path…" : copied ? "Copied!" : "Copy path"
-                          }
-                          title={copied ? "Copied!" : "Copy path"}
-                          disabled={busy !== null}
-                          onClick={() => {
-                            if (state.runtime) void copyPath(state.runtime.executable)
-                          }}
-                        >
-                          {busy === "copy" ? (
-                            <LoaderCircle
-                              size={14}
-                              aria-hidden="true"
-                              className="motion-safe:animate-spin"
-                            />
-                          ) : copied ? (
-                            <Check size={14} aria-hidden="true" />
-                          ) : (
-                            <Copy size={14} aria-hidden="true" />
-                          )}
-                        </button>
-                        <span
-                          role="status"
-                          aria-live="polite"
-                          className="min-w-14 text-label-secondary"
-                        >
-                          {copied ? "Copied!" : ""}
-                        </span>
-                      </div>
-                    </div>
-                    <p className="select-text break-all font-mono">
-                      {state.runtime.executable}
-                    </p>
-                    {!busy && copyStatus?.key === key && !copied && (
-                      <p role="alert">{copyStatus.message}</p>
-                    )}
-                  </div>
+                {!busy && completion?.key === key && (
+                  <p
+                    role="status"
+                    className={completion.failed ? "text-system-orange" : undefined}
+                  >
+                    {completion.message}
+                  </p>
                 )}
-                {detail && (
-                  <div className="space-y-2">
-                    <p className="text-label">Diagnostic</p>
-                    <p role="alert" className="select-text break-words">
-                      {detail}
-                    </p>
-                  </div>
-                )}
+                {result && !result.error && <p>Tests CLI startup only.</p>}
               </div>
-            </Disclosure>
-          </SettingsFocusTarget>
-        </SettingsRow>
-      </Card>
-    </Pane>
+              {state?.runtime && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-label">CLI location</p>
+                    <div className="flex items-center gap-1">
+                      <button
+                        ref={bindCopyLifetime}
+                        type="button"
+                        className="relative inline-flex size-8 shrink-0 items-center justify-center rounded-control text-label-secondary hover:bg-surface-hover hover:text-label after:absolute after:-inset-1 disabled:opacity-50"
+                        aria-label={
+                          busy === "copy" ? "Copying path…" : copied ? "Copied!" : "Copy path"
+                        }
+                        title={copied ? "Copied!" : "Copy path"}
+                        disabled={busy !== null}
+                        onClick={() => {
+                          if (state.runtime) void copyPath(state.runtime.executable)
+                        }}
+                      >
+                        {busy === "copy" ? (
+                          <LoaderCircle
+                            size={14}
+                            aria-hidden="true"
+                            className="motion-safe:animate-spin"
+                          />
+                        ) : copied ? (
+                          <Check size={14} aria-hidden="true" />
+                        ) : (
+                          <Copy size={14} aria-hidden="true" />
+                        )}
+                      </button>
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        className="min-w-14 text-label-secondary"
+                      >
+                        {copied ? "Copied!" : ""}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="select-text break-all font-mono">{state.runtime.executable}</p>
+                  {!busy && copyStatus?.key === key && !copied && (
+                    <p role="alert">{copyStatus.message}</p>
+                  )}
+                </div>
+              )}
+              {terminal?.availability === "ready" && <p>{terminalMessage(terminal)}</p>}
+              {detail && (
+                <div className="space-y-2">
+                  <p className="text-label">Diagnostic</p>
+                  <p role="alert" className="select-text break-words">
+                    {detail}
+                  </p>
+                </div>
+              )}
+            </div>
+          </Disclosure>
+        </SettingsFocusTarget>
+      </SettingsRow>
+    </Card>
   )
 }

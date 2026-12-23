@@ -403,7 +403,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
             notify_update_available: false,
             nudge_placement: NudgePlacement::TopRight,
             nudge_auto_dismiss_secs: 25,
-            notification_sound: false,
             nudges_respect_dnd: true,
             milestones_5h: Milestones::selected([75, 90]),
             milestones_weekly: Milestones::none(),
@@ -483,12 +482,12 @@ fn retired_disk_preferences_do_not_affect_settings_or_tray_visibility() {
     }
     assert_eq!(store.settings().unwrap(), defaults);
     let (_, saved) = store
-        .update_settings(|settings| settings.notification_sound = false)
+        .update_settings(|settings| settings.nudges_respect_dnd = true)
         .unwrap();
     assert_eq!(
         saved,
         AppSettings {
-            notification_sound: false,
+            nudges_respect_dnd: true,
             ..defaults
         }
     );

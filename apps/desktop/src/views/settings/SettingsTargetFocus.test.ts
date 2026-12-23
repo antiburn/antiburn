@@ -17,10 +17,26 @@ describe("settings search focus", () => {
     expect(group).toHaveFocus()
     expect(button).not.toHaveFocus()
   })
+  it("focuses the control instead of the info button that explains it", () => {
+    const panel = document.createElement("div")
+    const row = document.createElement("div")
+    row.dataset.settingsControl = "smartChecksEnabled"
+    row.tabIndex = -1
+    row.scrollIntoView = vi.fn()
+    const info = document.createElement("button")
+    info.dataset.rowInfo = ""
+    const toggle = document.createElement("button")
+    toggle.setAttribute("role", "switch")
+    row.append(info, toggle)
+    panel.append(row)
+    document.body.append(panel)
+    new SettingsTargetFocus().attach(panel, "checks", "smartChecksEnabled", 1)()
+    expect(toggle).toHaveFocus()
+  })
   it.each(["disabled", "aria-disabled"])("focuses the row when a switch is %s", (attribute) => {
     const panel = document.createElement("div")
     const row = document.createElement("div")
-    row.dataset.settingsControl = "notificationSound"
+    row.dataset.settingsControl = "doNotDisturb"
     row.tabIndex = -1
     row.scrollIntoView = vi.fn()
     const button = document.createElement("button")
@@ -29,7 +45,7 @@ describe("settings search focus", () => {
     row.append(button)
     panel.append(row)
     document.body.append(panel)
-    new SettingsTargetFocus().attach(panel, "notifications", "notificationSound", 1)()
+    new SettingsTargetFocus().attach(panel, "notifications", "doNotDisturb", 1)()
     expect(row).toHaveFocus()
   })
   it("finds a delayed target once and does not steal focus on later renders", async () => {

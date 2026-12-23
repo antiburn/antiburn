@@ -74,7 +74,7 @@ beforeEach(() => {
 
 async function ready() {
   const rendered = render(<CliSection showDebugSkill />)
-  await screen.findByText("CLI installed")
+  await screen.findByText("Installed")
   return rendered
 }
 
@@ -94,7 +94,7 @@ function repairButton() {
 describe("CLI Settings", () => {
   it("skips the debug skill check in release builds", async () => {
     render(<CliSection />)
-    expect(await screen.findByText("CLI installed")).toBeVisible()
+    expect(await screen.findByText("Installed")).toBeVisible()
     expect(desktopLocalTools.read).not.toHaveBeenCalled()
     expect(desktopLocalTools.watch).not.toHaveBeenCalled()
     expect(screen.queryByText(/debug skill/i)).not.toBeInTheDocument()
@@ -113,7 +113,7 @@ describe("CLI Settings", () => {
     expect(testButton()).toBeDisabled()
     await waitFor(() => expect(finish).toBeDefined())
     await act(async () => finish?.(state))
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
   })
 
   it("disables actions during runtime repair", async () => {
@@ -130,7 +130,7 @@ describe("CLI Settings", () => {
     expect(testButton()).toBeDisabled()
     expect(screen.getByRole("button", { name: "Repairing…" })).toBeDisabled()
     await act(async () => finish?.(state))
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
   })
 
   it("announces unchanged repair completion without claiming integration success", async () => {
@@ -140,7 +140,7 @@ describe("CLI Settings", () => {
       "role",
       "status",
     )
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
     expect(screen.queryByText("Test passed")).not.toBeInTheDocument()
     act(() => publish?.({ ...state, diagnostic: "runtime needs attention" }))
     expect(screen.queryByText(/Repair complete/)).not.toBeInTheDocument()
@@ -241,20 +241,16 @@ describe("CLI Settings", () => {
     expect(screen.queryByText("Copied!")).not.toBeInTheDocument()
   })
 
-  it("shows user-facing purpose and version beside the runtime name", async () => {
+  it("shows the version beside the CLI name", async () => {
     await ready()
-    expect(
-      screen.getByText("Helps antiburn share check findings with your coding agents."),
-    ).toBeInTheDocument()
-    expect(screen.getByText("Managed automatically by antiburn.")).toBeInTheDocument()
-    expect(screen.getByText("v0.1.0").parentElement).toHaveTextContent("Antiburn CLI")
+    expect(screen.getByText("v0.1.0").parentElement).toHaveTextContent("CLI")
     openDetails()
     expect(screen.queryByText(/CLI version/)).not.toBeInTheDocument()
   })
 
   it("badges Installed but keeps Test passed as plain text", async () => {
     await ready()
-    const installed = screen.getByText("CLI installed")
+    const installed = screen.getByText("Installed")
     expect(installed).toHaveClass(
       "rounded-control",
       "bg-system-green/10",
@@ -269,7 +265,7 @@ describe("CLI Settings", () => {
     expect(passed.querySelector("svg")).toBeNull()
   })
 
-  it("keeps integration management out of the CLI pane", async () => {
+  it("keeps integration management out of the CLI card", async () => {
     await ready()
     expect(
       screen.queryByRole("button", { name: "Manage integrations" }),
@@ -341,13 +337,12 @@ describe("CLI Settings", () => {
     expect(result.parentElement).toContainElement(testButton())
     fireEvent.click(screen.getByRole("button", { name: "Technical details" }))
     expect(screen.queryByText("Test passed")).not.toBeInTheDocument()
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
   })
 
   it("keeps technical details and maintenance actions out of the default view", async () => {
     await ready()
-    expect(screen.getByRole("heading", { name: "CLI" })).toBeInTheDocument()
-    expect(screen.getByText("Antiburn CLI")).toBeInTheDocument()
+    expect(screen.getByText("CLI")).toBeInTheDocument()
     expect(screen.queryByText(/from your terminal/)).not.toBeInTheDocument()
     expect(screen.queryByText(/CLI version/)).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
@@ -374,7 +369,7 @@ describe("CLI Settings", () => {
     expect(repairButton()).toBeDisabled()
     await act(async () => finish?.(state.runtime!))
     expect(screen.getByText("Test passed")).toBeInTheDocument()
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
     openDetails()
     expect(screen.getByText("Tests CLI startup only.")).toBeInTheDocument()
     expect(testCliInstallation).toHaveBeenCalledOnce()
@@ -385,14 +380,14 @@ describe("CLI Settings", () => {
     await ready()
     fireEvent.click(testButton())
     expect(await screen.findByText("Couldn’t start the CLI. Try Repair.")).toBeInTheDocument()
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Technical details" }))
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(repairButton()).toBeEnabled()
     openDetails()
     expect(screen.getByRole("alert")).toHaveTextContent("CLI test timed out")
     fireEvent.click(repairButton())
-    expect(await screen.findByText("CLI installed")).toBeInTheDocument()
+    expect(await screen.findByText("Installed")).toBeInTheDocument()
     expect(screen.queryByText(/Test passed/)).not.toBeInTheDocument()
   })
 
@@ -401,7 +396,7 @@ describe("CLI Settings", () => {
     fireEvent.click(testButton())
     await screen.findByText("Test passed")
     act(() => publish?.({ ...state, runtime: { ...state.runtime!, sha256: "b".repeat(64) } }))
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
     expect(screen.queryByText(/Test passed/)).not.toBeInTheDocument()
   })
 
@@ -417,7 +412,7 @@ describe("CLI Settings", () => {
     fireEvent.click(testButton())
     act(() => publish?.({ ...state, runtime: { ...state.runtime!, sha256: "b".repeat(64) } }))
     await act(async () => fail?.(new Error("old runtime failed")))
-    expect(screen.getByText("CLI installed")).toBeInTheDocument()
+    expect(screen.getByText("Installed")).toBeInTheDocument()
     expect(screen.queryByText(/Couldn’t start/)).not.toBeInTheDocument()
   })
 
@@ -484,7 +479,7 @@ describe("CLI Settings", () => {
     openDetails()
     expect(screen.getByRole("alert")).toHaveTextContent("installation is busy")
     fireEvent.click(repairButton())
-    expect(await screen.findByText("CLI installed")).toBeInTheDocument()
+    expect(await screen.findByText("Installed")).toBeInTheDocument()
   })
 
   it("offers repair when no runtime is installed", async () => {
@@ -497,6 +492,25 @@ describe("CLI Settings", () => {
     expect(testButton()).toBeDisabled()
     expect(repairButton()).toBeEnabled()
   })
+
+  it.each([
+    { availability: "link_unavailable", notice: /Terminal link unavailable/, shown: false },
+    { availability: "link_conflict", notice: /Another command uses/, shown: true },
+    { availability: "path_missing", notice: /Terminal PATH is missing/, shown: true },
+  ] as const)(
+    "shows one repair message for a missing CLI with $availability",
+    async ({ availability, notice, shown }) => {
+      vi.mocked(getCliInstallState).mockResolvedValue({
+        ...state,
+        runtime: null,
+        terminal: { command: "antiburn", availability },
+      })
+      render(<CliSection />)
+      await screen.findByText("CLI unavailable. Try Repair.")
+      expect(screen.queryAllByText(notice)).toHaveLength(shown ? 1 : 0)
+      expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
+    },
+  )
 
   it("shows an actionable runtime summary with details on demand", async () => {
     vi.mocked(getCliInstallState).mockResolvedValue({
@@ -529,12 +543,15 @@ describe("CLI Settings", () => {
     expect(
       await screen.findByText(/Review the skill and CLI config files before using Repair/),
     ).toBeVisible()
-    expect(screen.getByText("CLI installed")).toBeVisible()
-    expect(screen.getByText("Terminal command configured: antiburn-dev")).toBeVisible()
+    expect(screen.getByText("Installed")).toBeVisible()
+    expect(screen.queryByText(/Terminal command configured/)).not.toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
     act(() => publishTools?.({ ...tools, revision: 2 }))
     expect(screen.getByText("Debug skill installed")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
+    // A working terminal command needs no action, so it stays in the details.
+    openDetails()
+    expect(screen.getByText("Terminal command configured: antiburn-dev")).toBeVisible()
   })
 
   it("keeps the skill ready when an older pending event arrives", async () => {
@@ -558,7 +575,7 @@ describe("CLI Settings", () => {
         terminal: null,
       }),
     )
-    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.getByText("Installed")).toBeVisible()
     expect(screen.queryByText(/debug skill/i)).not.toBeInTheDocument()
   })
 
@@ -661,13 +678,13 @@ describe("CLI Settings", () => {
     vi.mocked(desktopLocalTools.read).mockResolvedValue({ ...tools, terminal })
     await ready()
     expect(await screen.findByText("Debug skill installed")).toBeVisible()
-    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.getByText("Installed")).toBeVisible()
     expect(screen.getByText(/run command -v antiburn-dev/)).toBeVisible()
     expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
     act(() =>
       publish?.({ ...state, terminal: { ...terminal, availability: "link_unavailable" } }),
     )
-    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.getByText("Installed")).toBeVisible()
     expect(screen.getByText("Debug skill installed")).toBeVisible()
     expect(screen.getByText("Terminal link unavailable. Select Repair to retry.")).toBeVisible()
     expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()

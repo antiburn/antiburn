@@ -13,11 +13,11 @@ antiburn capabilities --json
 antiburn search "example migration" --source local --limit 10
 ```
 
-If the command is missing, open **Settings > CLI** and select **Repair**.
+If the command is missing, open **Settings > Agents > CLI** and select **Repair**.
 Check the [terminal link and PATH](#paths-and-ownership) if another command
 has the same name.
 
-On Windows, find the executable in **Settings > CLI > Technical details**.
+On Windows, find the executable in **Settings > Agents > CLI > Technical details**.
 Antiburn does not add a terminal link on Windows. Open PowerShell in the
 directory that contains `antiburn-cli.exe` and run:
 
@@ -56,7 +56,7 @@ Desktop reads simple PATH assignments for Zsh, Bash, and Fish in startup order.
 It starts with a clean PATH and checks which executable comes first without
 running startup scripts. For standard macOS Zsh and Bash login profiles, Desktop
 includes the PATH order from Apple's `path_helper`. If Desktop cannot verify a
-profile, Settings → CLI shows how to check the command in a new terminal.
+profile, Settings → Agents → CLI shows how to check the command in a new terminal.
 An unverified PATH does not change successful CLI or skill installation status.
 
 When Desktop first creates the link or you select **Repair**, it appends
@@ -254,7 +254,7 @@ Onboarding shows **CLI needs repair** when Desktop confirms
 that the managed executable is missing, the binary identified by its receipt
 has changed, or it lost its execute permission. A completed CLI test can also
 fail, for example if the CLI returns the wrong version. In that case **CLI
-installed** stays green. Open **Settings > CLI > Technical details** to select
+installed** stays green. Open **Settings > Agents > CLI > Technical details** to select
 **Repair**, then **Test** to check the CLI again.
 See [Cloud onboarding status](cloud/desktop-contract.md#local-tools-status).
 
@@ -278,11 +278,11 @@ has no managed command or the runtime is unavailable. There is no separate
 terminal installation or removal IPC.
 Startup emits `cli-install:state` to Settings after reconciliation.
 
-Settings → CLI shows **CLI installed** beside the verified runtime. The managed
+The CLI card in Settings → Agents shows **Installed** beside the verified runtime. The managed
 terminal command has its own status. Settings reads the debug skill status
 only in the supported macOS debug profile. An unverified PATH, conflicting
 terminal command, or skill problem does not remove
-the CLI badge. **Technical details** contains **Test**, **Repair**, the copyable
+the **Installed** badge. **Technical details** contains **Test**, **Repair**, the copyable
 location, and runtime diagnostics. Test results appear separately from the
 installation badge. If runtime repair fails, **Technical details** opens to show
 the diagnostic.

@@ -1103,18 +1103,18 @@ Notes for what isn't expressible as a token:
   Keep refresh, sync and folder actions in place during a background read.
   Disable **Sync now** and label it **Syncing..** during both automatic and
   manual syncs. Keep manual check results below the live status.
-- **CLI settings pane** — present the CLI as an internal runtime managed by antiburn.
-  Add the purpose-led pane description: “Helps antiburn share check findings with
-  your coding agents.” The card explains automatic management by antiburn.
-  Place the secondary version beside `antiburn-cli` and keep green Installed beside the runtime
+- **CLI card** — the last card in the Agents pane presents the CLI as an internal runtime
+  managed by antiburn. Show no description. Show the terminal command line only when that
+  command needs a fix.
+  Place the secondary version beside “CLI” and keep green Installed beside the runtime
   name, using compact icon-free status badges: `type-caption`, `font-medium!`,
   `rounded-control`, `px-2`, `text-system-green`, `bg-system-green/10` and
   `border-system-green/25`. Keep Test passed as plain green text without an icon. No vertical
   padding; align badges to the title centre. Reserve the title slot for Installed;
   show compact test results beside the maintenance buttons. Use body-sized warning text,
-  a state icon and `text-system-orange` below the description when recovery is needed.
+  a state icon and `text-system-orange` below the name when recovery is needed.
   Place a direct Repair action beside recovery warnings while details are collapsed.
-  Keep integration management out of the CLI pane. Use collapsed Technical details
+  Keep integration management in the agent rows. Use collapsed Technical details
   with compact spacing and content aligned to the card text.
   Technical details groups maintenance actions and startup-test
   scope separately from location and diagnostics. Version does not repeat there.
@@ -1142,15 +1142,23 @@ Notes for what isn't expressible as a token:
   links and an Agent settings action. Memories shows a file count once known; omit it
   before the first successful read and until onboarding completes. During
   onboarding, the sidebar, menus, and keyboard shortcut keep Settings disabled.
-  The completion screen can open CLI settings for a confirmed CLI problem.
+  The completion screen can open the CLI card in Agents for a confirmed CLI problem.
 - **Onboarding docking** — completed step cards share a view-transition name with their
   sidebar destination and shrink into that row. Checks and its result dock into Checks.
   Each step after Welcome has Back; Back changes the visible step without restarting
   completed work. Reduced motion applies changes immediately. On compact windows the
   closed navigation drawer provides no visible docking target.
-- **Settings pane descriptions** — the Agents, Sessions and Checks panes put one
-  `type-callout` `label-secondary` line under the `type-title-2` title that says what the pane
-  controls. Sessions stays one page, so Settings search finds every row.
+- **Settings text** — a pane starts with its title. Only Agents has a pane description, one line that
+  applies to every switch below it. A row shows its label alone when the label is clear.
+  `Row` then uses a 44px minimum height. Otherwise add one line. Keep a line about data, cost
+  or a consequence visible. Use a website link only when a decision needs more detail.
+  Give a card a heading only when the pane title does not already name its content.
+  Sessions stays one page, so Settings search finds every row.
+- **Settings row information** — `ToggleRow` can move a line that only explains a term behind
+  an information icon beside the label. The icon opens the shared `Tooltip` to the right, so it
+  does not cover the next row. The switch keeps the same text as its description for assistive
+  technology. These rows keep the 44px label-only height. Search focuses the switch, not the icon.
+  Use this treatment only for Local checks and **Show live session map**.
 - **Overview stacking** — the usage card sits at the top and Recent sessions at the bottom.
   Recent sessions has no card: its heading and rows sit on the window background. Free space
   collects between them.
@@ -1879,7 +1887,12 @@ analytics. Unknown project paths hide the control; deleted paths remain copyable
 
 ### Agent connection management
 
-Settings → Agents uses compact expandable rows. Each row aligns its disclosure,
+Settings → Agents lists only the agents that a search finds. An agent also stays in the list
+while its sessions are hidden, so its switch can show them again, or while its integration
+needs attention. One status line replaces the list during the first search and when a search
+finds nothing. Until every search completes, the line stays below the agents found so far.
+
+The list uses compact expandable rows. Each row aligns its disclosure,
 agent mark/name and a muted, noninteractive account badge on the first line.
 The badge uses surface-card fill, label-secondary ink, type-caption, rounded-control,
 6px horizontal padding and no vertical padding. Centre the badge vertically with
@@ -1895,8 +1908,7 @@ root. Completed searches with no sessions say “No sessions yet”; omit that m
 and its separator when there are no search locations. Incomplete searches say
 “Searching locations…”. Missing individual paths retain
 “Not found”. Session roots, agent app/login, or sessions establish detection.
-Always reserve a switch: undetected agents use a disabled unchecked switch with
-a transparent outlined track and dim thumb, distinct from an interactive off switch.
+Every row has an interactive visibility switch.
 
 Start with all rows collapsed; allow one expanded row. The name/chevron opens
 Session locations. Only the Integration badge opens directly to Integration.
@@ -1980,10 +1992,10 @@ shared-runtime blockers or gated setup.
 Do not add a general rescan action to the Agents header. Keep the existing
 per-integration Refresh status action, its pending spinner and synchronous guard
 against repeated presses.
-Above the card, explain: “Switch off an agent to hide its sessions and reports.
-Automatic checks continue.” The switch changes visibility, not processing. Put update errors above
-the card so they remain visible after an integration action fails. Settings CLI keeps its
-runtime controls and internal navigation to Agents. Native compatibility gates remain.
+The pane description says: “Switching an agent off hides its sessions. Checks still
+run.” The switch changes visibility, not processing. Put update errors above
+the card so they remain visible after an integration action fails. The CLI card keeps its
+runtime controls. Native compatibility gates remain.
 
 ## Promotion panel
 

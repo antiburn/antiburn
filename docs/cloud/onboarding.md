@@ -127,4 +127,4 @@ Open **Settings > Sessions** to manage sync:
 | Another window changed your folders. | Select **Reload saved folders** and review the choices again. |
 | A saved folder needs approval again. | Select **Sync folder**. For folders from an earlier prerelease, add and approve them again. |
 | Sessions did not open after setup. | Select **Open Sessions** to retry. |
-| The CLI check reports a problem. | Open **Settings > CLI** and select **Repair**. |
+| The CLI check reports a problem. | Open **Settings > Agents > CLI** and select **Repair**. |

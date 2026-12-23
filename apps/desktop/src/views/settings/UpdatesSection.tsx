@@ -14,7 +14,6 @@ import { Row } from "../../components/ui/Row"
 import { SectionGroup } from "../../components/ui/SectionGroup"
 import { StatusText } from "../../components/ui/StatusText"
 import { createExternalStore } from "../../lib/externalStore"
-import { relativeTime } from "../../lib/presentation/relativeTime"
 import {
   checkForUpdates,
   getUpdateStatus,
@@ -179,15 +178,13 @@ function CheckStatus({ state }: { state: CheckState }) {
 
 type UpdatesSnapshot = {
   state: CheckState
-  /** When the shell last checked on its own, as it reported it. */
-  lastAutomatic: string | null
   latestRevision: number
 }
 
 // Module-level: the shell's automatic-update schedule and manual actions both
 // land here regardless of how many settings windows are open to see them.
 const updateStatusStore = createExternalStore<UpdatesSnapshot>({
-  initial: { state: { kind: "idle" }, lastAutomatic: null, latestRevision: 0 },
+  initial: { state: { kind: "idle" }, latestRevision: 0 },
   subscribe: async (set) => {
     const stop = await onUpdateStatus((status) => {
       setStatus(status, set)
@@ -206,13 +203,12 @@ function setStatus(
   if (status.revision <= current.latestRevision) return
   set({
     state: stateFromEvent(status),
-    lastAutomatic: status.automatic ? status.checkedAt : current.lastAutomatic,
     latestRevision: status.revision,
   })
 }
 
 export function UpdatesSection({ settings, update, info }: UpdatesSectionProps) {
-  const { state, lastAutomatic } = useSyncExternalStore(
+  const { state } = useSyncExternalStore(
     updateStatusStore.subscribe,
     updateStatusStore.getSnapshot,
   )
@@ -321,17 +317,20 @@ export function UpdatesSection({ settings, update, info }: UpdatesSectionProps) 
   return (
     <SectionGroup title="Updates">
       <Card>
-        <SettingsRow
-          searchId="softwareUpdate"
-          description={
-            supported
-              ? undefined
-              : simulationActive
+        <SettingsRow searchId="softwareUpdate" trailing={action}>
+          {/* A build without an updater has no automatic behavior to switch, so
+              this status is also the search destination for automatic updates. */}
+          {!supported && (
+            <p
+              data-settings-control="automaticUpdates"
+              tabIndex={-1}
+              className="mt-0.5 type-footnote text-pretty text-label-secondary"
+            >
+              {simulationActive
                 ? "This local simulation does not download or modify the application."
-                : "In-app updates are unavailable in this build. Use a signed macOS or Windows release, or the Linux AppImage."
-          }
-          trailing={action}
-        >
+                : "Updates are unavailable in this build. Use a signed macOS or Windows release, or the Linux AppImage."}
+            </p>
+          )}
           <div
             className={(supported || simulationActive) && state.kind !== "idle" ? "mt-1.5" : ""}
             role="status"
@@ -359,25 +358,12 @@ export function UpdatesSection({ settings, update, info }: UpdatesSectionProps) 
             }
           />
         )}
-        {supported ? (
+        {supported && (
           <SettingsToggleRow
             searchId="automaticUpdates"
-            description={
-              lastAutomatic
-                ? `antiburn checks a moment after launch and every six hours, then downloads, verifies, installs, and restarts when an update is available; last checked ${relativeTime(lastAutomatic)}.`
-                : "antiburn checks a moment after launch and every six hours, then downloads, verifies, installs, and restarts when an update is available. Nothing about your sessions is sent."
-            }
+            description="Checks every six hours and restarts to install."
             checked={settings.autoUpdate}
             onChange={(next) => void update({ autoUpdate: next })}
-          />
-        ) : (
-          <SettingsRow
-            label="Automatic updates"
-            searchId="automaticUpdates"
-            // Not a disabled switch: there is no automatic behaviour in this
-            // build to turn on or off, so there is nothing to render a
-            // control for.
-            description="This build has no working in-app updater, so it never contacts the release feed."
           />
         )}
       </Card>

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { DEFAULT_SETTINGS, type AgentFoundCount, type ScanStatus } from "../../../../lib/ipc"
+import { AGENT_SLUGS } from "../../../../lib/presentation/agents"
 import type { AgentsStepSettings as AgentsStepSettingsComponent } from "./AgentsStepSettings"
 
 /**
@@ -92,11 +93,10 @@ describe("AgentsStepSettings coding agents", () => {
     expect(screen.queryByText("3 sessions")).not.toBeInTheDocument()
   })
 
-  it("shows its section title only when titled", () => {
-    const { rerender } = render(<AgentsStepSettings />)
+  it("names its section for assistive technology without a visible title", () => {
+    render(<AgentsStepSettings />)
     expect(screen.queryByText("Coding agents")).not.toBeInTheDocument()
-    rerender(<AgentsStepSettings titled />)
-    expect(screen.getByText("Coding agents")).toBeInTheDocument()
+    expect(screen.getByLabelText("Coding agents")).toBeInTheDocument()
   })
 
   it('shows no switch and "No sessions" for an agent with no sessions', async () => {
@@ -320,7 +320,7 @@ describe("AgentsStepSettings coding agents", () => {
 
 describe("AgentsStepSettings session locations", () => {
   it("detects an empty agent root after Sessions Rescan and return to Agents", async () => {
-    foundByAgent = [{ agent: "codex", sessions: 0, done: true }]
+    foundByAgent = AGENT_SLUGS.map((agent) => ({ agent, sessions: 0, done: true }))
     mockCommands({
       get_agent_integrations: [],
       agent_session_locations: [
@@ -328,8 +328,11 @@ describe("AgentsStepSettings session locations", () => {
       ],
     })
     const { rerender } = render(<AgentsStepSettings manageConnections />)
-    await waitFor(() => expect(screen.getByText("Searched 1 location")).toBeInTheDocument())
-    expect(screen.getByRole("switch", { name: "Show Codex sessions" })).toBeDisabled()
+    // This text needs the first location read, so the absent row is a real result.
+    expect(await screen.findByText(/^No coding agents found/)).toBeInTheDocument()
+    expect(
+      screen.queryByRole("switch", { name: "Show Codex sessions" }),
+    ).not.toBeInTheDocument()
 
     const { ScanningSection } = await import("./SessionSourcesSections")
     rerender(<ScanningSection discoveryPaused={false} />)
@@ -404,13 +407,22 @@ describe("Agents settings connections", () => {
     owned: true,
   }
 
+  // A finished scan lists every agent, so the list shows no search status.
+  beforeEach(() => {
+    foundByAgent = AGENT_SLUGS.map((agent) => ({
+      agent,
+      sessions: agent === "codex" ? 3 : 0,
+      done: true,
+    }))
+  })
+
   async function renderConnections(overrides: Record<string, unknown> = {}) {
     mockCommands({
       get_agent_integrations: [connection],
       repair_agent_integration: [connection],
       ...overrides,
     })
-    render(<AgentsStepSettings titled manageConnections />)
+    render(<AgentsStepSettings manageConnections />)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_agent_integrations"))
     await waitFor(() =>
       expect(screen.getByRole("switch", { name: "Show Codex sessions" })).toBeEnabled(),
@@ -710,19 +722,19 @@ describe("Agents settings connections", () => {
     ).toHaveLength(1)
   })
 
-  it("opens CLI settings through a neutral button without repairing it", async () => {
+  it("goes to the CLI card through a neutral button without repairing it", async () => {
     mockCommands({
       get_agent_integrations: [
         { ...connection, phase: "unavailable", reason: "managed_cli_unavailable" },
       ],
     })
     const open = vi.fn()
-    render(<AgentsStepSettings titled manageConnections onOpenCli={open} />)
+    render(<AgentsStepSettings manageConnections onOpenCli={open} />)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_agent_integrations"))
     fireEvent.click(screen.getByRole("button", { name: "Expand Codex" }))
     fireEvent.click(screen.getByRole("tab", { name: "Integration" }))
     fireEvent.click(await screen.findByRole("tab", { name: "Integration" }))
-    const button = screen.getByRole("button", { name: "Open CLI settings" })
+    const button = screen.getByRole("button", { name: "Go to CLI" })
     expect(button).not.toHaveClass("bg-accent-fill")
     fireEvent.click(button)
     expect(open).toHaveBeenCalledOnce()
