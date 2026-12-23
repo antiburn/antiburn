@@ -18,6 +18,9 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 - You can now find saved Pi and Cursor CLI subagent sessions in Desktop.
   When you sync an approved folder, Antiburn links each subagent to the
   session that started it when it can verify the connection.
+- Desktop now supports a link that opens its sign-in screen. The web
+  dashboard can use it to show you where to sign in. The link never signs
+  you in or uploads anything on its own.
 
 ### Changed
 
@@ -27,9 +30,16 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
   sessions have uploaded, how many are left and how much data remains.
 - Recent activity now reflects work that Claude Code subagents do after
   the main session goes quiet.
+- Settings is shorter and easier to scan. Theme and interface size are now
+  in **General**, the CLI is in **Agents**, and all local data controls are
+  in **Privacy**. **Agents** lists the agents Antiburn finds, plus any that
+  are off or need action.
 
 ### Fixed
 
+- Signing in with GitHub no longer fails when your browser opens a spare
+  connection to Desktop. The page you return to now says whether sign-in
+  was approved, canceled or needs another try.
 - Sync now checks beyond the first 512 session stores. If Desktop cannot
   verify access to a store, it shows that the check is incomplete.
 - Burn checks show the last result while a session changes. They now
@@ -52,6 +62,8 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 - On macOS, Desktop no longer checks free disk space, shows it in the menu
   bar, or sends low disk space warnings. Desktop still reports failed saves.
+- Settings no longer has **Sound** or **Show every skill and MCP**. Sound
+  only played with the test notification, and the other had no effect.
 
 ## [0.14.0] - 2026-12-15
 
