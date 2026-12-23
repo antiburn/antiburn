@@ -20,8 +20,10 @@ If your build has no sync support, select **Done** to open Sessions.
 ## Sign in
 
 1. Select **Sign in with GitHub** during setup or in **Settings > Sessions**.
-2. In your browser, sign in with GitHub if prompted. Open **What Desktop can do**
-   on that page to see the device name and permissions.
+2. In your browser, sign in with GitHub if prompted. If a sign-in or setup page
+   appears, you can open **What Desktop can do** to see the device name and
+   permissions. If you are already signed in, the browser may return to the
+   desktop app without showing a page.
 3. Verify your work email if prompted. Accept a workspace invitation if you
    want to join that team now, or skip it.
 4. Return to the desktop app and wait for it to confirm sign-in. Signing in
