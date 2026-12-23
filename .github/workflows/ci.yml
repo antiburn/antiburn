@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    # Do not add `edited`. GitHub sends it for each title or description change. That
+    # run cancels validation, or hides its result if it does not run all the checks.
+    types: [opened, synchronize, reopened]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -13,9 +15,8 @@ permissions:
   contents: read
 
 # Engine releases need evidence for the exact main push.
-# An edit to a title or description has its own group, so it cannot cancel validation.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.sha || github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || 'pr' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -26,8 +27,6 @@ env:
 jobs:
   classify:
     name: Select validation checks
-    # GitHub also sends `edited` for a new target branch. Only that edit needs validation.
-    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -87,7 +86,7 @@ jobs:
   repository:
     name: Repository validation
     needs: classify
-    if: ${{ !cancelled() && needs.classify.result != 'skipped' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out the repository
@@ -239,8 +238,8 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Tests do not need data to survive a power failure, and the disk flushes take
-      # about half of the Windows test time. Never set this flag for a release build.
+      # See docs/ci-release-efficiency.md. Set this for the full job, because Cargo
+      # compiles SQLite again when the value changes between steps.
       - name: Skip SQLite disk flushes in Windows tests
         if: runner.os == 'Windows'
         run: echo "LIBSQLITE3_FLAGS=-DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
@@ -438,10 +437,8 @@ jobs:
     with:
       layout: ${{ needs.classify.outputs.run_layout == 'true' }}
 
-  # GitHub accepts a skipped required check. After a title or description edit,
-  # this job must run with a different name, or it hides the validation result.
   ci-required:
-    name: ${{ needs.classify.result == 'skipped' && 'Skip validation for a text edit' || 'Finalise validation' }}
+    name: Finalise validation
     if: always()
     needs:
       - classify
@@ -455,7 +452,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Require every selected check to pass
-        if: needs.classify.result != 'skipped'
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |

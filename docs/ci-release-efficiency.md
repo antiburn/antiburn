@@ -11,9 +11,11 @@ For a pull request, Validate compares the target branch SHA from the event with
 the checked-out merge commit. For `main`, it looks for the newest successful
 Validate push in the current commit's ancestry. A canceled or failed push cannot
 be the base. Each main SHA has its own concurrency group. A new pull request
-run replaces the previous run for that pull request. A new target branch starts
-validation again. An edit to only the title or description does not start checks
-or cancel them, and it does not report a **Finalise validation** result.
+run replaces the previous run for that pull request.
+
+An edit to the title, description or target branch does not start or cancel
+checks. After you change the target branch, close and reopen the pull request to
+validate it against the new target.
 
 The [classifier](../scripts/classify-ci-changes.mjs) reads both paths of a
 move. It runs all checks when it cannot find a base, read the diff or identify
@@ -110,7 +112,9 @@ optimizes the vendored SQLite library in these builds, because Desktop tests
 spend most of their time in SQLite. The Cargo cache does not keep this library,
 so each backend job that uses SQLite compiles it. Windows validation also builds
 SQLite with `SQLITE_NO_SYNC`, because disk flushes are slow on the Windows
-runners. Linux and macOS validation and all release builds keep the flushes.
+runners and tests do not need data to survive a power failure. Linux and macOS
+validation keep the flushes. A release build must keep them to protect user data.
+The classifier tests reject this flag in all other workflows and in Cargo files.
 If a cache is corrupt, delete the affected key and rerun the job.
 
 [Application Release](../.github/workflows/release-app.yml) calls

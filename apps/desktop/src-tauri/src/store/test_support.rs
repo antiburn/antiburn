@@ -27,11 +27,12 @@ pub(crate) mod migrated_template {
     use std::sync::OnceLock;
     use std::time::Duration;
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, ensure};
     use rusqlite::backup::Backup;
     use rusqlite::{Connection, OpenFlags};
 
     use crate::store::Store;
+    use crate::store::schema::PROVIDER_ACCOUNT_ROLLOUT_KEY;
 
     /// Copy the template into `connection` if its database has no content.
     ///
@@ -59,11 +60,11 @@ pub(crate) mod migrated_template {
         let template = Connection::open_with_flags(template, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         copy(&template, &mut connection)?;
         // A migration records the time at which it creates the database.
-        connection.execute(
-            "UPDATE setting SET value = CAST(strftime('%s', 'now') AS TEXT)
-              WHERE key = 'internal:providerAccountRolloutV1'",
-            [],
+        let updated = connection.execute(
+            "UPDATE setting SET value = CAST(strftime('%s', 'now') AS TEXT) WHERE key = ?1",
+            [PROVIDER_ACCOUNT_ROLLOUT_KEY],
         )?;
+        ensure!(updated == 1, "the template has no creation time");
         Ok(connection)
     }
 

@@ -2,15 +2,14 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use crate::store::Store;
+use crate::store::schema::PROVIDER_ACCOUNT_ROLLOUT_KEY;
 use crate::store::test_support::migrated_template;
-
-const CREATED_AT_KEY: &str = "internal:providerAccountRolloutV1";
 
 fn assert_created_now(connection: &Connection) {
     let created_at: i64 = connection
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1",
-            [CREATED_AT_KEY],
+            [PROVIDER_ACCOUNT_ROLLOUT_KEY],
             |row| row.get(0),
         )
         .unwrap();
@@ -47,7 +46,7 @@ fn contents(store: &Store) -> Vec<(String, Vec<Vec<Value>>)> {
             panic!("a table name is text");
         };
         let filter = if table == "setting" {
-            format!("WHERE key <> '{CREATED_AT_KEY}'")
+            format!("WHERE key <> '{PROVIDER_ACCOUNT_ROLLOUT_KEY}'")
         } else {
             String::new()
         };
@@ -83,7 +82,7 @@ fn a_copy_of_an_old_template_gets_the_current_creation_time() {
     let old = migrated_template::load_if_new(Connection::open(&template).unwrap()).unwrap();
     old.execute(
         "UPDATE setting SET value = '1' WHERE key = ?1",
-        [CREATED_AT_KEY],
+        [PROVIDER_ACCOUNT_ROLLOUT_KEY],
     )
     .unwrap();
     drop(old);

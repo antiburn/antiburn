@@ -440,52 +440,34 @@ test("only publishing a release triggers the tap workflow", () => {
   });
 });
 
-test("only a new target branch makes a pull request edit run validation", () => {
+test("a pull request edit cannot replace a validation result", () => {
+  const file = new URL("../.github/workflows/ci.yml", import.meta.url);
+  const { on, jobs } = parse(readFileSync(file, "utf8"));
+  // GitHub reads the required check from the newest run of this workflow.
+  assert.deepEqual(on.pull_request, {
+    types: ["opened", "synchronize", "reopened"],
+  });
+  assert.equal(jobs["ci-required"].name, "Finalise validation");
+  assert.equal(jobs["ci-required"].if, "always()");
+});
+
+test("only Windows validation builds SQLite without disk flushes", () => {
+  // A release build with this flag can corrupt user data after a power failure.
+  const files = execFileSync(
+    "git",
+    ["grep", "-l", "SQLITE_NO_SYNC", "--", ".github", "*.toml", "scripts/*.sh"],
+    { cwd: new URL("..", import.meta.url), encoding: "utf8" },
+  );
+  assert.deepEqual(files.trim().split("\n"), [".github/workflows/ci.yml"]);
   const file = new URL("../.github/workflows/ci.yml", import.meta.url);
   const workflow = parse(readFileSync(file, "utf8"));
-  // These GitHub expressions are valid JavaScript after null-safe lookups.
-  const evaluate = (expression, context) =>
-    new Function(
-      ...Object.keys(context),
-      `return ${expression.replace(/^\$\{\{|\}\}$/g, "").replaceAll(".", "?.")}`,
-    )(...Object.values(context));
-  const plan = (event_name, event, run_id) => {
-    const github = { event_name, event, run_id, ref: "ref", sha: "sha" };
-    const { classify, repository, "ci-required": required } = workflow.jobs;
-    const validates = Boolean(evaluate(classify.if, { github }));
-    const needs = { classify: { result: validates ? "success" : "skipped" } };
-    assert.equal(
-      evaluate(repository.if, { needs, cancelled: () => false }),
-      validates,
-    );
-    assert.equal(evaluate(required.steps[0].if, { needs }), validates);
-    assert.equal(required.if, "always()");
-    return {
-      validates,
-      group: workflow.concurrency.group.replace(/\$\{\{.*?\}\}/g, (value) =>
-        evaluate(value, { github }),
-      ),
-      required: evaluate(required.name, { needs }) === "Finalise validation",
-    };
-  };
-
-  const pr = { validates: true, group: "ci-pull_request-ref-pr", required: true };
-  for (const action of ["opened", "synchronize", "reopened"])
-    assert.deepEqual(plan("pull_request", { action }, 1), pr);
-  const target = { base: { ref: { from: "main" }, sha: { from: "sha" } } };
-  assert.deepEqual(plan("pull_request", { action: "edited", changes: target }, 2), pr);
-  for (const changes of [{ title: { from: "old" } }, { body: { from: "" } }, {}])
-    assert.deepEqual(plan("pull_request", { action: "edited", changes }, 3), {
-      validates: false,
-      group: "ci-pull_request-ref-3",
-      required: false,
-    });
-  for (const event of ["push", "schedule", "workflow_dispatch"])
-    assert.deepEqual(plan(event, {}, 4), {
-      validates: true,
-      group: `ci-${event}-ref-sha`,
-      required: true,
-    });
+  assert.ok(!("workflow_call" in workflow.on));
+  const uses = Object.entries(workflow.jobs).flatMap(([job, { steps = [] }]) =>
+    steps
+      .filter((step) => JSON.stringify(step).includes("SQLITE_NO_SYNC"))
+      .map((step) => [job, step.if]),
+  );
+  assert.deepEqual(uses, [["desktop-backend", "runner.os == 'Windows'"]]);
 });
 
 test("reset, release and tooling checks follow their own inputs", () => {

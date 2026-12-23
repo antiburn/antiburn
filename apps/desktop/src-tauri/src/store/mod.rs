@@ -3733,9 +3733,8 @@ impl Store {
         }
         let rollout: i64 = tx
             .query_row(
-                "SELECT value FROM setting
-                  WHERE key = 'internal:providerAccountRolloutV1'",
-                [],
+                "SELECT value FROM setting WHERE key = ?1",
+                [schema::PROVIDER_ACCOUNT_ROLLOUT_KEY],
                 |row| row.get::<_, String>(0),
             )?
             .parse()
