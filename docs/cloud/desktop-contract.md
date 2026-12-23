@@ -303,6 +303,10 @@ Desktop is ready. A link opens only its own screen, not the main window too.
 | Debug bundle | `antiburn-debug` |
 | Memory probe | None |
 
+The `antiburn` scheme and the `sign-in` route are a permanent public format. Other
+apps and websites can depend on them. Do not rename or remove them, and do not
+change what the link does. The debug scheme is for development only.
+
 The operating system reads the scheme from an installed app, or from an app
 bundle on macOS. An unbundled `pnpm dev` run and an AppImage without desktop
 integration do not register it. Open **Settings > Sessions** in those builds. A
