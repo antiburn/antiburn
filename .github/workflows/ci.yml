@@ -239,6 +239,12 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Tests do not need data to survive a power failure, and the disk flushes take
+      # about half of the Windows test time. Never set this flag for a release build.
+      - name: Skip SQLite disk flushes in Windows tests
+        if: runner.os == 'Windows'
+        run: echo "LIBSQLITE3_FLAGS=-DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
+
       - name: Use Canonical Ubuntu package archive
         if: runner.os == 'Linux' && matrix.desktop
         run: |

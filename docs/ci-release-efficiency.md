@@ -108,7 +108,9 @@ can restore it. Validate skips debug information for development and test
 builds. Debug assertions and overflow checks stay enabled. The root manifest
 optimizes the vendored SQLite library in these builds, because Desktop tests
 spend most of their time in SQLite. The Cargo cache does not keep this library,
-so each backend job that uses SQLite compiles it.
+so each backend job that uses SQLite compiles it. Windows validation also builds
+SQLite with `SQLITE_NO_SYNC`, because disk flushes are slow on the Windows
+runners. Linux and macOS validation and all release builds keep the flushes.
 If a cache is corrupt, delete the affected key and rerun the job.
 
 [Application Release](../.github/workflows/release-app.yml) calls
