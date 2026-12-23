@@ -64,7 +64,7 @@ function CloudHandoff({
           {offlineTitle
             ? "Go back to use Antiburn locally."
             : authEnabled
-              ? "Sign in with GitHub and approve this device in your browser. Signing in does not start session uploads."
+              ? "Sign in with GitHub in your browser. Antiburn connects when you finish. Signing in does not start session uploads."
               : "You can use Antiburn locally without uploading sessions."}
         </p>
         {children}

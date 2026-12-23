@@ -1,6 +1,6 @@
 # Desktop sign-in and sync contract
 
-Desktop needs both a browser-approved device connection and a saved folder
+Desktop needs both a device connection from browser sign-in and a saved folder
 approval before it can upload sessions. Installing, upgrading, or signing in
 does not approve uploads. To set up sync, see [Choose where to keep your
 sessions](onboarding.md).
@@ -108,7 +108,7 @@ The build feature does not grant access. The service still controls sign-in.
 Capture and upload require the current service capabilities and explicit
 ongoing content consent.
 
-## Browser approval
+## Browser sign-in
 
 The connection opens in the system browser. It uses S256 PKCE and a random
 32-byte state. Before browser launch, the client binds an ephemeral port on
@@ -121,19 +121,33 @@ duplicate Host headers, absolute request targets, encoded path variants,
 fragments, unknown query fields, and duplicate query keys. Reads and header size
 are bounded. Both state and issuer must match the pending transaction.
 
+A browser can open a connection before it has a request. The listener closes an
+idle connection without a reply, so the browser cannot show an old reply for a
+later request.
+
 Attempts expire after ten minutes. Cancellation, logout, another connection
 attempt, and a process restart invalidate the old attempt. A restarted process
 does not restore an ephemeral listener or reuse its verifier.
 An OS missing-launcher error before browser handoff clears only that attempt and
 permits retry. Other opener errors do not prove that handoff failed.
-After an abandoned approval, start a new sign-in. A missing callback cannot
+After an abandoned attempt, start a new sign-in. A missing callback cannot
 prove that the service revoked a grant. Check active devices in web settings.
 
-The user signs in through the browser. The browser may require work email
-verification and show matching workspace invitations before approval. It must
-show the account, permitted actions, and device before approval. The approved
-scope covers the first-party device connection only. It does not grant general
-API-client or third-party authorization.
+For a new connection, signing in through the browser approves the device. The
+browser may first require work email verification and show matching workspace
+invitations. The user must complete any required step. The sign-in and setup
+pages show the device and permitted actions in a collapsed
+**What Desktop can do** note. When the browser is already signed in and no steps
+are needed, it returns to Desktop without showing a page. If setup cannot
+continue, the user can select **Cancel device setup** to return to Desktop
+without connecting.
+
+An access update still needs a choice in the browser. The page shows the
+account, new actions, and device, then asks the user to select **Update access**
+or **Don't allow**.
+
+The approved scope covers the first-party device connection only. It does not
+grant general API-client or third-party authorization.
 Token responses bind opaque credentials to an account grant, user,
 fixed grant deadline, scope, resource, and issuer. The session
 response supplies those same bindings, a nullable display name, a nullable
@@ -182,9 +196,9 @@ no update prompt.
 Desktop asks the same account to approve the union of its existing actions and
 all required actions. This preserves existing actions, including unknown ones.
 If that scope exceeds the service limit, Desktop stops before opening approval.
-The CLI uses this same connection. It does not start browser approval.
-An access update cannot overlap
-another browser approval. Once the approval expires, a new attempt can start.
+The CLI uses this same connection. It does not start browser sign-in.
+An access update cannot overlap a sign-in or another access update. Once the
+pending attempt expires, a new attempt can start.
 You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
 replacement. Desktop stores both refresh proofs in one credential record during
@@ -213,7 +227,7 @@ Device authentication requests use the configured API origin:
 
 Desktop uses the short OS hostname as `device_name`. It omits the domain suffix
 and falls back to `Antiburn Desktop` if the name is unavailable or unsuitable.
-The label is sent when starting browser approval and is saved for that
+The label is sent when starting browser sign-in and is saved for that
 connection. A rename does not change labels on existing connections.
 
 Token, session, workspace list, and logout requests send no cookies or Origin
@@ -265,8 +279,8 @@ workspace or upload availability check failure. It keeps unsaved choices
 during a disconnect and resumes editing only when the same grant returns.
 Saves still require a fresh authority check.
 
-One account approval covers Personal and current or future Teams where the
-account can upload. Approval does not turn on uploads or approve a folder. Each
+One device connection covers Personal and current or future Teams where the
+account can upload. Connecting does not turn on uploads or approve a folder. Each
 capture names its exact workspace and sends the saved membership generation for
 Team or `null` for Personal. A missing or stale Team permission does not fall
 back to Personal. An old workspace grant does not become an account grant.
@@ -275,11 +289,22 @@ grant it belongs to.
 
 ### Return to Desktop
 
-The loopback page reports approval, denial, or an invalid return link. When it
-receives a valid approval, it asks the user to return to Desktop. Desktop
-confirms sign-in only after it exchanges the approval code, verifies the
-connection, and saves the refresh credential in the OS credential store. Desktop uses
-the workspace list, not the browser return, to determine eligible destinations.
+The loopback page reports only the browser step. It shows an approved sign-in,
+a cancelled request, or a return link that does not match the pending attempt.
+It reports a cancelled request after **Cancel device setup** or **Don't allow**.
+For an access update, the page names the access update instead of sign-in.
+When it receives a valid authorization code, it says that Desktop is signing the
+user in or saving the new access. It asks the user to return to the app.
+The user does not select anything else.
+A link that does not match leaves the attempt pending. The page asks the user to
+cancel the attempt in the app, then start again.
+The page never says that the device is connected or that access changed.
+An approved result runs one fixed script, allowed by its hash, for decoration.
+The script does not read the page address. Other results allow no script.
+Desktop confirms sign-in only after it exchanges the code, verifies the
+connection, and saves the refresh credential in the OS credential store.
+Desktop uses the workspace list, not the browser return, to determine eligible
+destinations.
 
 ## Credential and logout safety
 
@@ -377,8 +402,8 @@ If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.
 
 When the account requires sign-in again, the main window shows **Sign in**
-beside **Settings**. Select **Sign in** to start GitHub approval in your browser.
-Select **Cancel sign-in** to stop waiting. After approval, the sidebar briefly
+beside **Settings**. Select **Sign in** to sign in with GitHub in your browser.
+Select **Cancel sign-in** to stop waiting. After sign-in, the sidebar briefly
 shows **Signed in**. If sign-in fails, Desktop opens
 **Settings > Sessions** for recovery. Temporary reconnects do not show this button.
 Desktop logs can identify the failed refresh step, the type of failure,
@@ -430,7 +455,7 @@ closes the grant. A workspace denial alone does not revoke the account.
 Settings and the CLI distinguish temporary unavailability from a requirement
 to sign in again.
 
-Sign-out stops local access, approval callbacks, new uploads and CLI token
+Sign-out stops local access, browser callbacks, new uploads and CLI token
 requests. Desktop commits a new signed-out generation before removing local
 proof. If both the state write and credential removal fail, Desktop reports a
 storage failure. A credential that remains in storage cannot restore access

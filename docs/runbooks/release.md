@@ -475,8 +475,9 @@ work, but it does not replace these signed-artifact checks.
       profiles and synthetic sessions. Test a clean install and an upgrade
       with local sessions. Confirm that Sessions works offline and the
       installed CLI accepts `workspaces --help`. Reconnect, open
-      **Settings > Sessions**, select **Sign in with GitHub** and approve
-      the device in the browser. Check for session uploads before and after
+      **Settings > Sessions**, select **Sign in with GitHub** and finish
+      in the browser. Confirm that Desktop connects without a separate
+      approval step. Check for session uploads before and after
       sign-in. Expect none. Choose a folder and a personal or team workspace.
       Confirm sync. Check that the synthetic session appears in that workspace
       and that an unrelated folder stays local. With Desktop running, use

@@ -23,7 +23,7 @@ const statusMessages: Record<CloudSnapshot["status"], string> = {
   idle: "",
   opening: "Opening your browser…",
   waiting: "Complete sign-in in your browser, then return here.",
-  returned: "Approval received. Checking your sign-in…",
+  returned: "Sign-in approved. Signing you in…",
   signed_in: "Your account is verified.",
   signed_out: "You’re signed out on this device.",
   cancelled: "Sign-in cancelled.",

@@ -27,9 +27,9 @@ and [debugging](#debugging).
 ## Use a cloud workspace
 
 To [read workspace sessions with the CLI](../cli/README.md#list-search-and-read-cloud-sessions),
-sign in with GitHub in **Settings > Sessions**, approve the device in your
-browser, and keep Antiburn open. Installing, upgrading, signing in, or
-joining a workspace does not approve uploads.
+sign in with GitHub in **Settings > Sessions** and keep Antiburn open.
+Installing, upgrading, signing in, or joining a workspace does not approve
+uploads.
 
 **Folder approval selects whole sessions.** A matching session can contain
 prompts, private thinking, tool results, secrets, and file text from outside

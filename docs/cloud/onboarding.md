@@ -20,11 +20,15 @@ If your build has no sync support, select **Done** to open Sessions.
 ## Sign in
 
 1. Select **Sign in with GitHub** during setup or in **Settings > Sessions**.
-2. In your browser, verify your work email if prompted. Accept a workspace
-   invitation if you want to join that team now, or skip it.
-3. Check the account, device, and requested permissions. Approve the device,
-   then return to the desktop app and wait for it to confirm sign-in.
-4. To set up uploads, select **Continue to folders** during setup or
+2. In your browser, sign in with GitHub if prompted. If a sign-in or setup page
+   appears, you can open **What Desktop can do** to see the device name and
+   permissions. If you are already signed in, the browser may return to the
+   desktop app without showing a page.
+3. Verify your work email if prompted. Accept a workspace invitation if you
+   want to join that team now, or skip it.
+4. Return to the desktop app and wait for it to confirm sign-in. Signing in
+   connects the device.
+5. To set up uploads, select **Continue to folders** during setup or
    **Choose a folder** in Settings.
 
 To [read workspace sessions from the CLI](desktop-contract.md#read-sessions-from-the-cli),
@@ -119,10 +123,10 @@ Open **Settings > Sessions** to manage sync:
 | Problem | What to do |
 | --- | --- |
 | You verified your email in another browser. | Return to the original setup tab and select **Check verification**. |
-| You closed the browser, denied access, or the link expired. | If the app is still waiting, select **Cancel sign-in**. Select **Sign in with GitHub** again. Links expire after 10 minutes. |
+| You closed the browser, cancelled device setup, or the link expired. | If the app is still waiting, select **Cancel sign-in**. Select **Sign in with GitHub** again. Links expire after 10 minutes. |
 | Antiburn cannot verify your personal workspace. | Select **Check again**. If the workspace list fails to load during setup, retry **Continue to folders**. |
 | A team workspace is missing. | Accept the invitation in your browser. In **Settings > Sessions**, select **Refresh workspaces**. This updates the list without changing your folders. |
-| Antiburn needs more device permissions. | During setup, use **Back** until you can select **Use locally for now**. In **Settings > Sessions**, select **Update device access** and approve the request in your browser. |
+| Antiburn needs more device permissions. | During setup, use **Back** until you can select **Use locally for now**. In **Settings > Sessions**, select **Update device access**, then select **Update access** in your browser. |
 | macOS blocks a folder. | Select **Resolve access**. If macOS denied access, allow it in **System Settings > Privacy & Security > Files and Folders**, then check again. You can skip that folder and sync others. |
 | Another window changed your folders. | Select **Reload saved folders** and review the choices again. |
 | A saved folder needs approval again. | Select **Sync folder**. For folders from an earlier prerelease, add and approve them again. |

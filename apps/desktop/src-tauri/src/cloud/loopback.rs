@@ -66,10 +66,19 @@ impl Listener {
             };
             match accepted {
                 Ok((mut stream, peer)) if peer.ip().is_loopback() => {
+                    // A browser can open a connection before it has a request.
+                    // A reply on an idle connection can appear as the reply to a later request.
+                    let mut first = [0u8; 1];
+                    if !matches!(
+                        timeout(Duration::from_millis(250), stream.peek(&mut first)).await,
+                        Ok(Ok(count)) if count > 0
+                    ) {
+                        continue;
+                    }
                     let result = request(&mut stream).await.and_then(|(target, host)| {
                         validate_callback(&target, &host, config, attempt, super::now())
                     });
-                    let response = page::response(result.as_ref());
+                    let response = page::response(result.as_ref(), attempt.upgrade.is_some());
                     // A browser response failure must not repeat a valid callback.
                     let _ = timeout(
                         Duration::from_millis(250),
@@ -194,7 +203,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(reply.contains("<h1>Device access denied</h1>"));
+        assert!(reply.contains(">Device not connected</h1>"));
         assert!(!reply.contains("synthetic-state"));
         assert!(!reply.contains("<a "));
         assert!(matches!(task.await.unwrap(), Some(Callback::Cancelled)));
@@ -242,9 +251,17 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
-            assert!(reply.contains("<h1>Device approval received</h1>"));
-            assert!(reply.contains("Your approval reached Antiburn Desktop."));
-            assert!(reply.contains("Return to the app to check your connection."));
+            let (heading, detail) = if access_update {
+                (
+                    "Access update approved",
+                    "Antiburn Desktop is saving the new access.",
+                )
+            } else {
+                ("Sign-in approved", "Antiburn Desktop is signing you in.")
+            };
+            assert!(reply.contains(&format!(">{heading}</h1>")));
+            assert!(reply.contains(detail));
+            assert!(reply.contains("You can close this tab and return to the app."));
             assert!(!reply.contains("<a "));
             assert!(!reply.contains("synthetic-code"));
             assert!(!reply.contains("synthetic-state"));
@@ -302,6 +319,53 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn cloud_async_loopback_closes_an_idle_connection_without_a_reply() {
+        let (listener, attempt) = pending_listener().await;
+        let address = attempt
+            .callback
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/cloud/callback")
+            .unwrap()
+            .to_owned();
+        let target = format!(
+            "/cloud/callback?state={}&iss=https%3A%2F%2Fapi.example&code=synthetic-code",
+            attempt.state
+        );
+        let task = tokio::spawn(async move {
+            listener
+                .wait(
+                    &Config::parse("https://api.example", "https://api.example").unwrap(),
+                    &attempt,
+                    || true,
+                )
+                .await
+        });
+        let mut idle = TcpStream::connect(&address).await.unwrap();
+        let mut reply = String::new();
+        timeout(Duration::from_secs(2), idle.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, "");
+
+        // The attempt still accepts a valid callback on a later connection.
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), stream.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.contains(">Sign-in approved</h1>"));
+        assert!(
+            matches!(task.await.unwrap(), Some(Callback::Code(code)) if code == "synthetic-code")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn cloud_async_loopback_bounds_a_stalled_header_and_still_cancels() {
         let (listener, attempt) = pending_listener().await;
         let address = attempt
@@ -330,7 +394,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(reply.starts_with("HTTP/1.1 400"));
-        assert!(reply.contains("<h1>Could not finish sign-in</h1>"));
+        assert!(reply.contains(">Could not finish sign-in</h1>"));
         assert!(!reply.contains("<a "));
         active.store(false, Ordering::Release);
         assert!(
