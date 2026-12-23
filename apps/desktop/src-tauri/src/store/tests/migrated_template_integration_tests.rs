@@ -6,6 +6,18 @@ use crate::store::test_support::migrated_template;
 
 const CREATED_AT_KEY: &str = "internal:providerAccountRolloutV1";
 
+fn assert_created_now(connection: &Connection) {
+    let created_at: i64 = connection
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1",
+            [CREATED_AT_KEY],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    assert!((now - 60..=now).contains(&created_at), "{created_at}");
+}
+
 /// The schema and every row, without the creation time.
 fn contents(store: &Store) -> Vec<(String, Vec<Vec<Value>>)> {
     let connection = store.lock();
@@ -18,15 +30,7 @@ fn contents(store: &Store) -> Vec<(String, Vec<Vec<Value>>)> {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    let created_at: i64 = connection
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1",
-            [CREATED_AT_KEY],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    assert!((now - 60..=now).contains(&created_at), "{created_at}");
+    assert_created_now(&connection);
 
     let mut contents = vec![
         (
@@ -70,6 +74,23 @@ fn a_store_from_the_template_matches_a_store_from_the_migrations() {
     assert_eq!(contents(&in_memory), expected);
     let on_disk = Store::open(directory.path()).unwrap();
     assert_eq!(contents(&on_disk), expected);
+}
+
+#[test]
+fn a_copy_of_an_old_template_gets_the_current_creation_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let template = directory.path().join("old-template.sqlite3");
+    let old = migrated_template::load_if_new(Connection::open(&template).unwrap()).unwrap();
+    old.execute(
+        "UPDATE setting SET value = '1' WHERE key = ?1",
+        [CREATED_AT_KEY],
+    )
+    .unwrap();
+    drop(old);
+
+    let copy = migrated_template::load(&template, Connection::open_in_memory().unwrap()).unwrap();
+
+    assert_created_now(&copy);
 }
 
 #[test]

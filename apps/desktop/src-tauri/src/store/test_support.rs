@@ -37,24 +37,27 @@ pub(crate) mod migrated_template {
     ///
     /// A database that already has a schema or a version stays unchanged, so
     /// migration tests still run the migrations that they need.
-    pub(crate) fn load_if_new(mut connection: Connection) -> Result<Connection> {
+    pub(crate) fn load_if_new(connection: Connection) -> Result<Connection> {
         let is_new: bool = connection.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)
                 AND (SELECT user_version FROM pragma_user_version) = 0",
             [],
             |row| row.get(0),
         )?;
-        if !is_new {
-            return Ok(connection);
+        if is_new {
+            load(path(), connection)
+        } else {
+            Ok(connection)
         }
+    }
+
+    /// Replace the content of `connection` with the database at `template`,
+    /// and set its creation time to the current time.
+    pub(crate) fn load(template: &Path, mut connection: Connection) -> Result<Connection> {
         // `Store::from_connection` sets the product value after this copy.
         connection.pragma_update(None, "synchronous", "OFF")?;
-        let template = Connection::open_with_flags(path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Backup::new(&template, &mut connection)?.run_to_completion(
-            i32::MAX,
-            Duration::from_millis(10),
-            None,
-        )?;
+        let template = Connection::open_with_flags(template, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        copy(&template, &mut connection)?;
         // A migration records the time at which it creates the database.
         connection.execute(
             "UPDATE setting SET value = CAST(strftime('%s', 'now') AS TEXT)
@@ -62,6 +65,11 @@ pub(crate) mod migrated_template {
             [],
         )?;
         Ok(connection)
+    }
+
+    fn copy(source: &Connection, destination: &mut Connection) -> Result<()> {
+        let backup = Backup::new(source, destination)?;
+        Ok(backup.run_to_completion(i32::MAX, Duration::from_millis(10), None)?)
     }
 
     fn path() -> &'static Path {
@@ -84,12 +92,9 @@ pub(crate) mod migrated_template {
 
         let directory = tempfile::tempdir_in(executable.parent().context("no test directory")?)?;
         let partial = directory.path().join("template.sqlite3");
-        Store::from_connection(Connection::open_in_memory()?, PathBuf::new())?
-            .lock()
-            .execute(
-                "VACUUM INTO ?1",
-                [partial.to_str().context("the test path is not UTF-8")?],
-            )?;
+        let migrated = Store::from_connection(Connection::open_in_memory()?, PathBuf::new())?;
+        // The connection closes here. Windows cannot rename an open file.
+        copy(&migrated.lock(), &mut Connection::open(&partial)?)?;
         // Several test processes can create the template at the same time.
         // Windows refuses to replace a file that another process has open. That
         // file is then a current template from a different process.
