@@ -150,7 +150,7 @@ test.describe("interface-scale smoke", () => {
     page,
   }, testInfo) => {
     await openFixture(page, "settings", { scale: 125, theme: "dark" })
-    await selectNavigationItem(page, "settings", "Appearance")
+    await selectNavigationItem(page, "settings", "General")
     const control = page.getByRole("combobox", { name: "Interface size" })
     await expect(control).toBeVisible()
     await control.selectOption("150")
@@ -190,7 +190,7 @@ test.describe("interface-scale integrated chrome", () => {
       page.evaluate(() => {
         const emit = window.__ANTIBURN_VISUAL_EMIT__
         if (!emit) throw new Error("Fixture event bridge is unavailable")
-        emit("settings:pane", "appearance#interfaceSize")
+        emit("settings:pane", "general#interfaceSize")
       })
     await requestTarget()
     const control = page.getByRole("combobox", { name: "Interface size" })
@@ -216,18 +216,22 @@ test.describe("interface-scale integrated chrome", () => {
     await openFixture(page, "settings", { scale: 150, theme: "dark" })
     await selectNavigationItem(page, "settings", "Sessions")
 
-    const retention = page.locator('[data-settings-control="retention"]')
     const explanation = page.getByText(
       "Learn how to upload sessions to a personal or team workspace.",
     )
     const workspaceLink = page.getByRole("button", { name: "About workspaces" })
-    await expect(retention).toBeVisible()
-    await retention.scrollIntoViewIfNeeded()
     await expect(workspaceLink).toBeVisible()
-    await expect(page.getByText("Older sessions", { exact: true })).toHaveCount(0)
     const copy = await explanation.boundingBox()
     const action = await workspaceLink.boundingBox()
     expect(action!.y).toBeGreaterThanOrEqual(copy!.y + copy!.height)
+    await expectNoHorizontalOverflow(page)
+    await expectControlsReachable(page)
+
+    await selectNavigationItem(page, "settings", "Privacy")
+    const retention = page.locator('[data-settings-control="retention"]')
+    await expect(retention).toBeVisible()
+    await retention.scrollIntoViewIfNeeded()
+    await expect(page.getByText("Older sessions", { exact: true })).toHaveCount(0)
     await expectNoHorizontalOverflow(page)
     await expectControlsReachable(page)
     await capture(page, "session-retention-150-dark", testInfo)
@@ -268,7 +272,7 @@ test.describe("interface-scale integrated chrome", () => {
         await expect
           .poll(() => page.evaluate(() => window.__ANTIBURN_VISUAL_SETTINGS_CALLS__))
           .toEqual([
-            { command: "open_settings_window", args: { pane: "appearance#interfaceSize" } },
+            { command: "open_settings_window", args: { pane: "general#interfaceSize" } },
           ])
       })
     }
@@ -450,7 +454,7 @@ test.describe("interface-scale keyboard", () => {
   })
   test("settings controls stay reachable with reduced motion", async ({ page }, testInfo) => {
     await openFixture(page, "settings", { scale: 200, theme: "dark" })
-    await selectNavigationItem(page, "settings", "Appearance")
+    await selectNavigationItem(page, "settings", "General")
     const control = page.getByRole("combobox", { name: "Interface size" })
     await control.scrollIntoViewIfNeeded()
     await control.focus()
@@ -567,7 +571,7 @@ test.describe("interface-scale error recovery", () => {
     page,
   }, testInfo) => {
     await openFixture(page, "settings", { scale: 200, theme: "dark", fault: "scale-save" })
-    await selectNavigationItem(page, "settings", "Appearance")
+    await selectNavigationItem(page, "settings", "General")
     const control = page.getByRole("combobox", { name: "Interface size" })
     await control.selectOption("150")
     const alert = page.getByRole("alert")
@@ -630,7 +634,7 @@ test.describe("interface-scale matrix", () => {
                 }
               }
               if (surface === "settings")
-                await selectNavigationItem(page, "settings", "Appearance")
+                await selectNavigationItem(page, "settings", "General")
               await expectNoHorizontalOverflow(page)
               await expectControlsReachable(page)
               await capture(page, `${surface}-${layout.name}-${scale}-${theme}`, testInfo)
@@ -668,7 +672,7 @@ test.describe("interface-scale matrix", () => {
         "settings",
         "loading",
         async (page) => {
-          await selectNavigationItem(page, "settings", "Appearance")
+          await selectNavigationItem(page, "settings", "General")
           await expect(page.getByRole("combobox", { name: "Interface size" })).toBeDisabled()
         },
       ],

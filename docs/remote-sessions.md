@@ -20,7 +20,7 @@ one. To search a team workspace, add `--workspace` followed by its ID from
 `workspaces`. See [CLI examples](../apps/cli/README.md#list-search-and-read-cloud-sessions).
 
 In PowerShell, run these commands from the directory that contains
-`antiburn-cli.exe`. Find the path in **Settings > CLI > Technical details**.
+`antiburn-cli.exe`. Find the path in **Settings > Agents > CLI > Technical details**.
 
 ```powershell
 .\antiburn-cli.exe workspaces --json

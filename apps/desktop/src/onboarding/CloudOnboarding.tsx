@@ -31,7 +31,7 @@ export interface CloudOnboardingProps {
   onBack: () => void
   onComplete: () => void
   /** Open CLI settings on request. Read-only previews omit this action. */
-  onOpenSettings?: (pane: "cli") => Promise<void>
+  onOpenSettings?: (pane: "agents", control: "cliCommand") => Promise<void>
   busy?: boolean
   error?: string | null | undefined
   visible?: boolean

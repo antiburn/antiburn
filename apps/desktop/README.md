@@ -222,7 +222,7 @@ Read [`design.md`](design.md) before any styling work. Component code uses the
 semantic Tailwind utilities it defines (`bg-surface`, `text-label`,
 `type-body`, …) rather than raw values.
 
-Interface size is configured in Settings → Appearance or through View → Zoom In,
+Interface size is configured in Settings → General or through View → Zoom In,
 Zoom Out, and Actual Size. It applies across app windows independently of OS display
 scaling. The preset contract lives in `interface-scale.json`; native window owners
 apply it before reveal. See the [scaling QA runbook](../../docs/runbooks/interface-scale-qa.md)
@@ -610,10 +610,10 @@ The `dev` command and the macOS `dev:bundle` command build the host CLI payload.
 Their `:cli` aliases do the same work. The debug app stages it automatically.
 On macOS, it also installs `antiburn-debug` in `~/.agents/skills` and
 `~/.claude/skills`. The macOS release app installs `antiburn` in both locations.
-Settings → CLI → Technical details → Repair retries setup.
+Settings → Agents → CLI → Technical details → Repair retries setup.
 
 Distribution builds package and automatically stage a durable per-user `antiburn-cli`.
-Settings → CLI reports runtime status and offers Test, Repair, and a copyable
+The CLI card in Settings → Agents reports runtime status and offers Test, Repair, and a copyable
 location under Technical details. On macOS and Linux, Desktop installs `antiburn`
 for distribution builds and `antiburn-dev` for debug builds. It appends
 `~/.local/bin` to supported shell profiles when needed. See the

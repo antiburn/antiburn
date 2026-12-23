@@ -79,7 +79,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notifyUpdateAvailable: true,
   nudgePlacement: "menuBar",
   nudgeAutoDismissSecs: 10,
-  notificationSound: true,
   nudgesRespectDnd: false,
   milestones5h: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
   milestonesWeekly: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],

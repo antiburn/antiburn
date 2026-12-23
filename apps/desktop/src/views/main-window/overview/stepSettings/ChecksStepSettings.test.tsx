@@ -166,7 +166,7 @@ it("keeps one configuration card and useful file access while checks are off", a
   expect(screen.getByRole("switch", { name: "Run checks" })).not.toBeChecked()
   expect(
     screen.getByText(
-      "Each check file defines which session data the check sends to your provider.",
+      "Each check file defines which private session content goes to your provider.",
     ),
   ).toBeVisible()
   await waitFor(() =>
@@ -377,9 +377,6 @@ it("allows enabling after the first Add even when availability.configured stays 
   expect(setChecksEnabled).not.toHaveBeenCalled()
   fireEvent.click(run)
   await waitFor(() => expect(run).toBeChecked())
-  expect(
-    screen.queryByText("Add and select a connection before running checks."),
-  ).not.toBeInTheDocument()
   expect(setChecksEnabled).toHaveBeenCalledExactlyOnceWith(true)
 })
 
@@ -399,9 +396,6 @@ it("allows pausing enabled checks during pending recovery but blocks enabling ag
   render(<ChecksStepSettings />)
   const run = screen.getByRole("switch", { name: "Run checks" })
   await waitFor(() => expect(run).toBeChecked())
-  expect(
-    screen.queryByText("Add and select a connection before running checks."),
-  ).not.toBeInTheDocument()
   expect(run).toBeEnabled()
   fireEvent.click(run)
   await waitFor(() => expect(run).not.toBeChecked())

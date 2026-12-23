@@ -6,11 +6,9 @@ import {
   Info,
   ListChecks,
   MessagesSquare,
-  Palette,
   ShieldCheck,
   SlidersHorizontal,
   Gauge,
-  SquareTerminal,
 } from "lucide-react"
 import { useState, useSyncExternalStore, type ReactNode } from "react"
 
@@ -24,7 +22,6 @@ import { isMacOS } from "../lib/platform"
 import { useViewportWidth } from "../lib/viewport"
 import { SETTINGS_PANES, isSettingsPane, type SettingsPane } from "../lib/settingsPanes"
 import { AboutPane } from "./settings/AboutPane"
-import { AppearancePane } from "./settings/AppearancePane"
 import { CliSection } from "./settings/CliSection"
 import { GeneralPane } from "./settings/GeneralPane"
 import { AgentsStepSettings } from "./main-window/overview/stepSettings/AgentsStepSettings"
@@ -66,8 +63,6 @@ const PANE_ICONS: Record<SettingsPane, LucideIcon> = {
   checks: ListChecks,
   notifications: Bell,
   usage: Gauge,
-  appearance: Palette,
-  cli: SquareTerminal,
   privacy: ShieldCheck,
   about: Info,
 }
@@ -85,38 +80,39 @@ export function SettingsView() {
   const [targetFocus] = useState(() => new SettingsTargetFocus())
   const paneRenderers: Record<SettingsPane, () => ReactNode> = {
     general: () => <GeneralPane {...controller} />,
-    cli: () => <CliSection showDebugSkill={info?.debugSkillSupported === true} />,
     agents: () => (
       <Pane
         title="Agents"
-        description="The coding agents antiburn scans for sessions to report on."
+        description="Switching an agent off hides its sessions. Checks still run."
       >
-        <AgentsStepSettings titled manageConnections onOpenCli={() => session.setPane("cli")} />
+        <AgentsStepSettings
+          manageConnections
+          onOpenCli={() => session.openControl("cliCommand")}
+        />
+        <CliSection showDebugSkill={info?.debugSkillSupported === true} />
       </Pane>
     ),
     sessions: () => (
-      <Pane
-        title="Sessions"
-        description="Where antiburn looks for sessions, how far back it reads, and how long it keeps data."
-      >
+      <Pane title="Sessions">
         <SessionsStepSettings sharedCloudSession={session.cloudFolders} />
       </Pane>
     ),
     checks: () => (
-      <Pane
-        title="Checks"
-        description="antiburn checks each session for anti-patterns in the context window, caching, and unused tools or skills."
-      >
+      <Pane title="Checks">
         <ChecksStepSettings control={control} targetRevision={targetRevision} />
       </Pane>
     ),
-    appearance: () => <AppearancePane {...controller} />,
     privacy: () => (
       <PrivacyPane {...controller} info={info} cloudSession={session.cloudFolders} />
     ),
-    notifications: () => <NotificationsPane {...controller} />,
+    notifications: () => (
+      <NotificationsPane
+        {...controller}
+        onOpenPlanLimits={() => session.openControl("planLimits")}
+      />
+    ),
     usage: () => <UsagePane {...controller} />,
-    about: () => <AboutPane {...controller} info={info} onOpenPane={session.setPane} />,
+    about: () => <AboutPane {...controller} info={info} />,
   }
 
   // Command-W closes the window when no application menu owns the shortcut.

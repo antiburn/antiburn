@@ -181,13 +181,8 @@ export class ProviderSettingsSession {
   private createdDraftIds = new Set<string>()
   private legacyKeyRemovalProfiles: Record<string, Connection> | null = null
   private readonly onSelectionChange: ((selected: boolean) => void) | undefined
-  private readonly onPendingChange: ((pending: boolean) => void) | undefined
-  constructor(
-    onSelectionChange?: ((selected: boolean) => void) | undefined,
-    onPendingChange?: ((pending: boolean) => void) | undefined,
-  ) {
+  constructor(onSelectionChange?: ((selected: boolean) => void) | undefined) {
     this.onSelectionChange = onSelectionChange
-    this.onPendingChange = onPendingChange
   }
   private listeners = new Set<() => void>()
   private generation = 0
@@ -256,7 +251,6 @@ export class ProviderSettingsSession {
           !this.state.saved.pendingOperation,
         ),
       )
-    if ("saved" in update) this.onPendingChange?.(Boolean(this.state.saved?.pendingOperation))
   }
   private validate(saved: ProviderSettings) {
     if (

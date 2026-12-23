@@ -1053,8 +1053,6 @@ pub struct AppSettings {
     /// Seconds a nudge stays before dismissing itself. Clamped to
     /// [`MIN_NUDGE_AUTO_DISMISS_SECS`]..=[`MAX_NUDGE_AUTO_DISMISS_SECS`].
     pub nudge_auto_dismiss_secs: u32,
-    /// Whether a nudge may play the notification chime.
-    pub notification_sound: bool,
     /// Whether Focus and Do Not Disturb suppress automated nudges.
     ///
     /// Off by default: the OS Focus-status check needs its own macOS
@@ -1144,7 +1142,6 @@ impl Default for AppSettings {
             notify_update_available: true,
             nudge_placement: NudgePlacement::default(),
             nudge_auto_dismiss_secs: DEFAULT_NUDGE_AUTO_DISMISS_SECS,
-            notification_sound: true,
             // Off: honoring Focus needs a macOS authorization prompt, and
             // that prompt should follow a choice the reader made.
             nudges_respect_dnd: false,

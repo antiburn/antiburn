@@ -141,7 +141,6 @@ export function ChecksStepSettings({
     !hasCurrentCheckUsage(usage, loadState.refreshing, usageStale)
   const [busy, setBusy] = useState(false)
   const [hasSelectedConnection, setHasSelectedConnection] = useState<boolean | null>(null)
-  const [hasPendingConnectionOperation, setHasPendingConnectionOperation] = useState(false)
   const pending = useRef(new Set<BurnCheckDetectorId>())
   const [pendingChecks, setPendingChecks] = useState<ReadonlySet<BurnCheckDetectorId>>(
     new Set(),
@@ -201,7 +200,7 @@ export function ChecksStepSettings({
       <SettingsToggleRow
         key={id}
         searchId={CHECK_SEARCH_IDS[id]}
-        description={definition.description}
+        info={definition.description}
         checked={enabledById.get(id) === true}
         disabled={pendingChecks.has(id)}
         aria-busy={pendingChecks.has(id)}
@@ -234,17 +233,12 @@ export function ChecksStepSettings({
           <div>
             <SettingsToggleRow
               searchId="smartChecksEnabled"
-              description="Each check file defines which session data the check sends to your provider."
+              description="Each check file defines which private session content goes to your provider."
               checked={state.yamlEnabled}
               disabled={busy || (!state.yamlEnabled && !hasSelectedConnection)}
               aria-busy={busy}
               onChange={(enabled) => void toggleChecks(enabled)}
             />
-            {hasSelectedConnection === false && !hasPendingConnectionOperation && (
-              <p className="px-4 pb-3 type-footnote text-label-secondary">
-                Add and select a connection before running checks.
-              </p>
-            )}
             {[...new Set([error, state.error])].map(
               (message) =>
                 message && (
@@ -263,7 +257,6 @@ export function ChecksStepSettings({
             targetRevision={targetRevision}
             legacyKeySaved={state.savedKey}
             onSelectionChange={setHasSelectedConnection}
-            onPendingChange={setHasPendingConnectionOperation}
           />
           <CheckFilesSettings control={control} targetRevision={targetRevision} />
           <CheckModelUsage

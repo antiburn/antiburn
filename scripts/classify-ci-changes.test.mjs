@@ -332,7 +332,7 @@ test("native contracts run for the patched libraries and WSL inputs", () => {
 
 test("the full run enables only the normal Cloud and analytics features", () => {
   const full = planOutputs(null, members);
-  assert.equal(members.size, 14);
+  assert.equal(members.size, 13);
   assert.deepEqual(
     matrix(full).map((row) => row.name),
     ["linux", "linux-arm64", "windows", "macos"],

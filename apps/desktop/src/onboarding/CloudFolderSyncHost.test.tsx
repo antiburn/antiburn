@@ -743,7 +743,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 2)()
   expect(upload).toHaveFocus()
   expect(upload).toBeChecked()
-  expect(screen.getByText("Choose folders to sync.")).toBeVisible()
+  expect(screen.queryByText("Choose folders to sync.")).not.toBeInTheDocument()
   const catalogReads = folderSync.read.mock.calls.length
   publishStatus({
     syncing: true,

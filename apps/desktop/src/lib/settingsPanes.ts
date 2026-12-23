@@ -14,13 +14,25 @@ export const SETTINGS_PANES = [
   { id: "checks", label: "Checks" },
   { id: "notifications", label: "Notifications" },
   { id: "usage", label: "Usage" },
-  { id: "appearance", label: "Appearance" },
-  { id: "cli", label: "CLI" },
   { id: "privacy", label: "Privacy" },
   { id: "about", label: "About" },
 ] as const
 
 export type SettingsPane = (typeof SETTINGS_PANES)[number]["id"]
+
+/** Panes that merged into another pane. Saved and external requests can still name them. */
+const RETIRED_PANES: Readonly<Record<string, SettingsPane>> = {
+  appearance: "general",
+  cli: "agents",
+}
+
+/** Read a requested pane and send a retired pane to the pane that holds its contents. */
+export function resolveSettingsPane(value: unknown): SettingsPane | null {
+  if (isSettingsPane(value)) return value
+  return typeof value === "string" && Object.hasOwn(RETIRED_PANES, value)
+    ? RETIRED_PANES[value]!
+    : null
+}
 
 export function settingsPaneLabel(id: SettingsPane): string {
   return SETTINGS_PANES.find((pane) => pane.id === id)!.label

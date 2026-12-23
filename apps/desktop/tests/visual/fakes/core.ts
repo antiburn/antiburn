@@ -90,7 +90,6 @@ const settings = {
   notifyUpdateAvailable: true,
   nudgePlacement: "menuBar",
   nudgeAutoDismissSecs: 10,
-  notificationSound: true,
   nudgesRespectDnd: false,
   milestones5h: [50, 75, 90],
   milestonesWeekly: [50, 75, 90],

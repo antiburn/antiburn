@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import type * as HudIsland from "../../lib/hudIsland"
 import type * as Ipc from "../../lib/ipc"
 import type {
   AppSettings,
@@ -9,6 +10,7 @@ import type {
   LiveUsageSummaryPayload,
   LiveUsageWindowPayload,
 } from "../../lib/ipc"
+import { HUD_ISLAND_OFF } from "../../lib/hudIsland"
 import { UsagePane } from "./UsagePane"
 
 const getLiveUsage = vi.hoisted(() => vi.fn())
@@ -50,6 +52,17 @@ vi.mock("../../lib/overlayWindow", async (importOriginal) => {
     hideOverlayWindow,
     setFloatingHudEnabled,
   }
+})
+
+const hudIsland = vi.hoisted(() => ({
+  isHudIslandAvailable: vi.fn(async () => false),
+  getHudIslandState: vi.fn(),
+  setHudIsland: vi.fn(),
+  onHudIslandState: vi.fn(async () => () => {}),
+}))
+vi.mock("../../lib/hudIsland", async () => {
+  const actual = await vi.importActual<typeof HudIsland>("../../lib/hudIsland")
+  return { ...actual, ...hudIsland }
 })
 
 vi.mock("../../lib/ipc", async () => {
@@ -103,18 +116,10 @@ describe("UsagePane", () => {
     // at all *and* it lets milestone notifications fire.
     pane()
     const row = screen.getByText("Keep my plan limits current").closest("div")!
-    expect(row).toHaveTextContent(/every five minutes in the background/i)
-    expect(row).toHaveTextContent(/more often while visible/i)
-    expect(row).toHaveTextContent(/that.s your own connection, made as you/i)
-    expect(row).toHaveTextContent(/no antiburn server is involved/i)
-    expect(row).toHaveTextContent(/milestone notifications/i)
-  })
-
-  it("says what happens with the switch off, rather than leaving it implied", async () => {
-    pane()
-    expect(screen.getByText("With this off").closest("div")).toHaveTextContent(
-      /makes none of these requests and shows no plan limits/i,
+    expect(row).toHaveTextContent(
+      /asks providers directly, using your coding tools.? sign-ins/i,
     )
+    expect(row).toHaveTextContent(/turning this off hides limits and stops milestone alerts/i)
   })
 
   it("keeps asking while on screen and stops when it leaves", async () => {
@@ -753,6 +758,39 @@ describe("UsagePane — floating HUD", () => {
     setFloatingHudEnabled.mockClear()
     openOverlayWindow.mockClear()
     hideOverlayWindow.mockClear()
+    hudIsland.isHudIslandAvailable.mockReset().mockResolvedValue(false)
+    hudIsland.getHudIslandState.mockReset().mockResolvedValue(HUD_ISLAND_OFF)
+    hudIsland.setHudIsland.mockReset().mockResolvedValue({})
+  })
+
+  it("shows the notch switch only while the HUD is on and a notch is available", async () => {
+    hudVisibility.visible = true
+    hudIsland.isHudIslandAvailable.mockResolvedValue(true)
+    pane()
+    expect(await screen.findByRole("switch", { name: "Show in notch" })).not.toBeChecked()
+
+    act(() => emitHudVisibility(false))
+
+    expect(screen.queryByRole("switch", { name: "Show in notch" })).not.toBeInTheDocument()
+  })
+
+  it("omits the notch switch on a display without a notch", async () => {
+    hudVisibility.visible = true
+    pane()
+    await act(async () => {})
+    expect(hudIsland.isHudIslandAvailable).toHaveBeenCalled()
+    expect(screen.queryByRole("switch", { name: "Show in notch" })).not.toBeInTheDocument()
+  })
+
+  it("moves the HUD into the notch and shows the state that the shell reports", async () => {
+    hudVisibility.visible = true
+    hudIsland.isHudIslandAvailable.mockResolvedValue(true)
+    pane()
+    const toggle = await screen.findByRole("switch", { name: "Show in notch" })
+    hudIsland.getHudIslandState.mockResolvedValue({ ...HUD_ISLAND_OFF, island: "collapsed" })
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).toBeChecked())
+    expect(hudIsland.setHudIsland).toHaveBeenCalledExactlyOnceWith(true)
   })
 
   it("offers the HUD only on macOS", () => {

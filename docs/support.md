@@ -277,7 +277,7 @@ for a live reading.
 
 ## What Antiburn stores
 
-Open **Settings > About** to find the local data folder. Antiburn can store:
+Open **Settings > Privacy** to find the local data folder. Antiburn can store:
 
 - Session identifiers, locations, links between sessions, messages, tool
   activity, and file content recorded in transcripts.
@@ -301,7 +301,7 @@ them into its own local store, but it never modifies or deletes the source files
 Antiburn removes its saved sessions and analysis more than 30 days past their
 last activity. This starts on the first launch after updating. If the original
 transcript is already gone, this can remove the only saved history of a session.
-**Settings > Sessions** explains the local limit. Changing a folder's
+**Settings > Privacy** shows the local limit. Changing a folder's
 workspace does not move or delete sessions you already uploaded.
 
 **The local store gives unused space back.** Removed data leaves free space inside the

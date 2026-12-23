@@ -541,8 +541,8 @@ fn finish_startup(
     // automatic check can see whether there is anything to check with.
     install_updater(app);
 
-    // The notification window's manager and the chime player. The
-    // webview itself is created only when policy delivers a nudge.
+    // The notification window's manager. The webview itself is created
+    // only when policy delivers a nudge.
     nudges::init(app)?;
     // Request Focus authorization only when the saved preferences permit it.
     notifications::maybe_initialize_authorization(app);

@@ -2,8 +2,8 @@
 //!
 //! [`crate::notifications`] decides *whether* something is worth saying;
 //! the `antiburn-nudge` crate owns the window mechanics; this module is the
-//! seam between them: it applies the presentation preferences (placement,
-//! auto-dismiss, the chime) and routes a clicked CTA back into the app.
+//! seam between them: it applies the presentation preferences (placement and
+//! auto-dismiss) and routes a clicked CTA back into the app.
 //! Nothing here decides policy — every gating question stays in
 //! `notifications.rs`, which is what keeps "what may interrupt a reader"
 //! reviewable in one file.
@@ -15,7 +15,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::store::{NudgePlacement as PlacementPref, Store};
 
-/// Build the manager and the chime player, once, at setup.
+/// Build the manager once, at setup.
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let action_app = app.clone();
     let placement_app = app.clone();
@@ -34,7 +34,6 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     .on_key_released(move || crate::popover::refocus_after_nudge(&refocus_app))
     .on_unexpected_key_lost(move || crate::popover::cancel_nudge_key_handoff(&lost_app));
     app.manage(manager);
-    app.manage(antiburn_sound::SoundPlayer::new());
     Ok(())
 }
 
@@ -50,37 +49,20 @@ pub fn dismiss(app: &AppHandle) {
 /// Deliver a nudge the policy layer already approved.
 ///
 /// Applies the reader's auto-dismiss preference to every nudge (the builder's
-/// own timeout is a fallback for an unreadable store), plays the chime when
-/// the sound preference and the kind's own mapping both say so, then hands
-/// the window the payload. Sound goes first: the audio thread returns
-/// immediately, while showing marshals to the main thread.
+/// own timeout is a fallback for an unreadable store), then hands the window
+/// the payload. Every nudge is silent.
 pub fn deliver(app: &AppHandle, mut nudge: Nudge) {
     let settings = app
         .try_state::<Store>()
         .map(|store| store.settings_snapshot());
 
-    if let Some(settings) = &settings {
+    if let Some(settings) = settings {
         nudge.timeout_ms = Some(settings.nudge_auto_dismiss_secs.saturating_mul(1000));
-    }
-
-    let sound_allowed = settings
-        .as_ref()
-        .is_none_or(|settings| settings.notification_sound);
-    if sound_allowed
-        && sound_for(nudge.kind)
-        && let Some(player) = app.try_state::<antiburn_sound::SoundPlayer>()
-    {
-        player.play();
     }
 
     if let Some(manager) = app.try_state::<NudgeManager>() {
         manager.show(nudge);
     }
-}
-
-/// Only the test nudge plays the chime so users can preview the sound.
-fn sound_for(kind: NudgeKind) -> bool {
-    kind == NudgeKind::Test
 }
 
 /// Where the window appears, read fresh at reveal time so a placement change

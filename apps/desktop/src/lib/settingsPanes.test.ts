@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { isSettingsPane } from "./settingsPanes"
+import { isSettingsPane, resolveSettingsPane } from "./settingsPanes"
 
 describe("isSettingsPane", () => {
   it("recognizes every registered pane", () => {
@@ -11,8 +11,6 @@ describe("isSettingsPane", () => {
       "checks",
       "notifications",
       "usage",
-      "appearance",
-      "cli",
       "privacy",
       "about",
     ]) {
@@ -25,6 +23,16 @@ describe("isSettingsPane", () => {
     expect(isSettingsPane("reports")).toBe(false)
     expect(isSettingsPane(undefined)).toBe(false)
     expect(isSettingsPane(7)).toBe(false)
+  })
+
+  it("opens the pane that now holds a retired pane's settings", () => {
+    expect(isSettingsPane("appearance")).toBe(false)
+    expect(isSettingsPane("cli")).toBe(false)
+    expect(resolveSettingsPane("appearance")).toBe("general")
+    expect(resolveSettingsPane("cli")).toBe("agents")
+    expect(resolveSettingsPane("usage")).toBe("usage")
+    expect(resolveSettingsPane("sources")).toBeNull()
+    expect(resolveSettingsPane("constructor")).toBeNull()
   })
 
   it("rejects the retired Sources pane, split into Agents and Sessions", () => {

@@ -2,7 +2,7 @@ import { Check, CircleAlert } from "lucide-react"
 import { useState, type ReactNode } from "react"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 
-type OpenSettings = (pane: "cli") => Promise<void>
+type OpenSettings = (pane: "agents", control: "cliCommand") => Promise<void>
 
 function CliRepairGuidance({
   onOpenSettings,
@@ -15,13 +15,13 @@ function CliRepairGuidance({
   const step = expandDetails
     ? "expand Technical details, then choose Repair."
     : "choose Repair."
-  if (!onOpenSettings) return <>In Settings → CLI, {step}</>
+  if (!onOpenSettings) return <>In Settings → Agents, under CLI, {step}</>
 
   const openCliSettings = async () => {
     if (settingsStatus === "opening") return
     setSettingsStatus("opening")
     try {
-      await onOpenSettings("cli")
+      await onOpenSettings("agents", "cliCommand")
       setSettingsStatus("idle")
     } catch {
       setSettingsStatus("failed")
@@ -42,7 +42,7 @@ function CliRepairGuidance({
       {step}
       {settingsStatus === "failed" && (
         <span className="block">
-          Settings didn't open. Choose Done, then open Settings → CLI.
+          Settings didn't open. Choose Done, then open Settings → Agents.
         </span>
       )}
     </>

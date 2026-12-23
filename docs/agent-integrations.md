@@ -174,11 +174,12 @@ the narrower automatic-installation support claim.
 
 ## Connection management
 
-Settings → Agents uses one expanded agent row at a time. The name and chevron
+Settings → Agents lists the agents that a search finds, plus any agent whose sessions are
+hidden or whose integration needs attention. It uses one expanded agent row at a time. The name and chevron
 open Session locations by default. Integration is the second tab for supported
 agents. Its row badge opens that tab directly and has a contextual tooltip.
 Visibility switches hide sessions and reports; session processing and automatic checks continue.
-Integration offers a status refresh action when setup is supported. Visibility switches remain independent. Rows show the name and a muted account badge on the first line. Desktop-app detection adds “Desktop” before the existing login text; it does not establish a desktop sign-in. No Terminal source is inferred. The second line groups “Searched X locations” and session counts; incomplete discovery says “Searching locations…”. The Integration badge sits directly before the visibility switch, centred across both lines. Desktop-app detection stays in the row badge without a repeated expanded label. Detection still determines switch availability.
+Integration offers a status refresh action when setup is supported. Visibility switches remain independent. Rows show the name and a muted account badge on the first line. Desktop-app detection adds “Desktop” before the existing login text; it does not establish a desktop sign-in. No Terminal source is inferred. The second line groups “Searched X locations” and session counts; incomplete discovery says “Searching locations…”. The Integration badge sits directly before the visibility switch, centred across both lines. Desktop-app detection stays in the row badge without a repeated expanded label. An agent that is not found has no row.
 
 Only approval, restart/reload and changed-configuration states show an amber
 Integration/warning badge in the inventory. Clicking it opens Integration directly.
@@ -200,9 +201,9 @@ focus to Integration if a status transition replaces the initiating control.
 The public Claude usage plugin remains separate. Native compatibility gates stay
 closed until acceptance passes.
 
-Settings → CLI owns the shared runtime, its startup test, and repair.
-Settings → Agents owns integration status and maintenance. An unavailable
-runtime links back to CLI settings. Repair refreshes connection status
+The CLI card in Settings → Agents owns the shared runtime, its startup test, and
+repair. The agent rows own integration status and maintenance. An unavailable
+runtime links to the CLI card. Repair refreshes connection status
 through the runtime state event; user-removed integrations stay removed. Removing
 a connection does not remove the shared runtime.
 

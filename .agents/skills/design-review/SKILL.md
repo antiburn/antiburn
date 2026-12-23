@@ -58,7 +58,7 @@ its reason in Checked scope and limits.
 | Window | Size | Surfaces to capture |
 |---|---|---|
 | Tray popover | 380 wide; 700 tall, 780 on Usage | `activity`, `session`, `usage` (`lib/popoverHeight.ts`) |
-| Settings | 960 × 680, fixed | 7 panes: General, Privacy, Notifications, Usage, Sources, Appearance, About |
+| Settings | 960 × 680, fixed | 8 panes: General, Agents, Sessions, Checks, Notifications, Usage, Privacy, About |
 | Notification | 344 wide, always on top | resting and expanded (the card expands on hover) |
 
 **The theme pass.** Repeat the surface that carries the most colour in each of
@@ -72,7 +72,7 @@ these four conditions:
 The selected surface needs all four theme checks. If a check cannot run, record
 the surface, theme, and reason in Checked scope and limits.
 
-Switch light and dark from the app's own Appearance pane. Switch reduced
+Switch light and dark from **Theme** in the General pane. Switch reduced
 transparency and reduced motion in the operating system's accessibility
 settings. In the browser path, emulate the media features from the developer
 tools instead.

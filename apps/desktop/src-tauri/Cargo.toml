@@ -64,9 +64,6 @@ antiburn-hud = { path = "crates/hud" }
 antiburn-main-window = { path = "crates/main-window" }
 # Reusable anchored companion window mechanism. The shell owns targets and IPC policy.
 antiburn-anchored-window = { path = "crates/anchored-window" }
-# The notification chime uses samples synthesized in-process. It has no audio
-# assets or decoders.
-antiburn-sound = { path = "crates/sound" }
 # Installs the process subscriber and writes local diagnostic files. The shell
 # owns its lifetime and selects the bundle-specific directory.
 antiburn-trace = { path = "crates/trace" }

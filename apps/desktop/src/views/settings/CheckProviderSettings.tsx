@@ -35,17 +35,13 @@ export function CheckProviderSettings({
   targetRevision,
   legacyKeySaved = false,
   onSelectionChange,
-  onPendingChange,
 }: {
   control?: string | null | undefined
   targetRevision?: number | undefined
   legacyKeySaved?: boolean
   onSelectionChange?: ((selected: boolean) => void) | undefined
-  onPendingChange?: ((pending: boolean) => void) | undefined
 }) {
-  const [session] = useState(
-    () => new ProviderSettingsSession(onSelectionChange, onPendingChange),
-  )
+  const [session] = useState(() => new ProviderSettingsSession(onSelectionChange))
   const addId = useId()
   const retryId = useId()
   const state = useSyncExternalStore(

@@ -23,6 +23,27 @@ describe("ToggleRow", () => {
     ).toBeInTheDocument()
   })
 
+  it("opens an explanation from an info button and keeps it on the switch", async () => {
+    render(
+      <ToggleRow
+        label="Scan on launch"
+        info="Looks for new sessions when the app starts."
+        checked={false}
+        onChange={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByRole("switch", { name: "Scan on launch" })).toHaveAccessibleDescription(
+      "Looks for new sessions when the app starts.",
+    )
+    // A screen reader that reads the row must not read the explanation twice.
+    expect(screen.getByText("Looks for new sessions when the app starts.")).not.toBeVisible()
+    fireEvent.focus(screen.getByRole("button", { name: "About Scan on launch" }))
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Looks for new sessions when the app starts.",
+    )
+  })
+
   it("reports the next state on toggle", () => {
     const onChange = vi.fn()
     render(<ToggleRow label="Scan on launch" checked={false} onChange={onChange} />)
