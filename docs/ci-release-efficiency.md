@@ -103,7 +103,9 @@ TRAY_ICON_RUN_NATIVE_TEST=1 cargo test --locked --test macos_highlight_override
 Only full workspace runs on `main` save the Cargo dependency cache. Each
 platform has its own key, which includes the root manifest. Pull requests
 can restore it. Validate skips debug information for development and test
-builds. Debug assertions and overflow checks stay enabled.
+builds. Debug assertions and overflow checks stay enabled. The root manifest
+optimizes the vendored SQLite library in these builds, because Desktop tests
+spend most of their time in SQLite. CI compiles this library in each run.
 If a cache is corrupt, delete the affected key and rerun the job.
 
 [Application Release](../.github/workflows/release-app.yml) calls

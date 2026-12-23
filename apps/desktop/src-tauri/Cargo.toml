@@ -253,6 +253,8 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 md-5 = "0.11"
+# Test stores start from a copy of one migrated database.
+rusqlite = { version = "0.32.1", features = ["backup"] }
 tauri = { version = "2", features = ["test"] }
 # This dev-dependency resolves the engine counters for test builds only.
 # Release runtime builds exclude it.

@@ -18,6 +18,7 @@ mod claim_fence_tests;
 mod coverage_tests;
 mod evidence_backlog_integration_tests;
 mod evidence_tests;
+mod migrated_template_integration_tests;
 mod persisted_badges_integration_tests;
 mod reader_tests;
 mod reconcile_tests;

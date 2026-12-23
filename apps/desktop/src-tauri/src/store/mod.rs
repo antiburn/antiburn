@@ -636,13 +636,17 @@ impl Store {
         let path = database_path(data_dir);
         let connection = Connection::open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
+        #[cfg(test)]
+        let connection = test_support::migrated_template::load_if_new(connection)?;
         Store::from_connection(connection, data_dir.to_path_buf())
     }
 
     /// An in-memory database, for tests.
     #[cfg(test)]
     pub fn open_in_memory(state_dir: &Path) -> Result<Store> {
-        Store::from_connection(Connection::open_in_memory()?, state_dir.to_path_buf())
+        let connection =
+            test_support::migrated_template::load_if_new(Connection::open_in_memory()?)?;
+        Store::from_connection(connection, state_dir.to_path_buf())
     }
 
     /// A [`Store`] whose connection is a fresh [`open_read_only`] WAL reader,
