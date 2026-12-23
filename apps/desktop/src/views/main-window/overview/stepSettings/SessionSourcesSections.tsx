@@ -1,5 +1,5 @@
 import { RefreshCw } from "lucide-react"
-import { useCallback, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore } from "react"
 
 import { MiddleTruncatedPath } from "../../../../components/presentation/MiddleTruncatedPath"
 import { Card } from "../../../../components/ui/Card"
@@ -24,16 +24,12 @@ export function MonitoringSection({
   update,
 }: Pick<AppSettingsController, "settings" | "update">) {
   return (
-    <SectionGroup title="Monitoring">
-      <Card>
-        <SettingsToggleRow
-          searchId="monitoring"
-          description="This option allows antiburn to read your session files in the background while you work. If you turn it off then they will only be read while the app or menu bar dropdown are open."
-          checked={!settings.discoveryPaused}
-          onChange={(next) => void update({ discoveryPaused: !next })}
-        />
-      </Card>
-    </SectionGroup>
+    <SettingsToggleRow
+      searchId="monitoring"
+      description="When off, sessions update only while antiburn is open."
+      checked={!settings.discoveryPaused}
+      onChange={(next) => void update({ discoveryPaused: !next })}
+    />
   )
 }
 
@@ -53,27 +49,22 @@ export function ScanningSection({ discoveryPaused }: { discoveryPaused: boolean 
   const recentStatus = scanStatusLabel(scanStatus, discoveryPaused)
 
   return (
-    <SectionGroup title="Scanning">
-      <Card>
-        <SettingsRow
-          searchId="sourceScanning"
-          trailing={
-            <PushButton
-              className="gap-1.5"
-              disabled={running}
-              onClick={() => void handleRescan()}
-            >
-              <RefreshCw size={12} aria-hidden="true" />
-              {running ? "Scanning…" : "Rescan"}
-            </PushButton>
-          }
-        >
-          <ScanRowText status={recentStatus}>
-            Antiburn scans for sessions active in the last 30 days.
-          </ScanRowText>
-        </SettingsRow>
-      </Card>
-    </SectionGroup>
+    <SettingsRow
+      searchId="sourceScanning"
+      trailing={
+        <span className="flex items-center gap-3">
+          <span className="type-footnote text-label-secondary">{recentStatus}</span>
+          <PushButton
+            className="gap-1.5"
+            disabled={running}
+            onClick={() => void handleRescan()}
+          >
+            <RefreshCw size={12} aria-hidden="true" />
+            {running ? "Scanning…" : "Rescan"}
+          </PushButton>
+        </span>
+      }
+    />
   )
 }
 
@@ -172,14 +163,5 @@ export function SavedScanSettings({
         )}
       </Card>
     </SectionGroup>
-  )
-}
-
-function ScanRowText({ children, status }: { children: ReactNode; status: string }) {
-  return (
-    <div className="mt-0.5 flex justify-between gap-x-2 type-footnote text-pretty text-label-secondary">
-      <span>{children}</span>
-      <span className="shrink-0">{status}</span>
-    </div>
   )
 }

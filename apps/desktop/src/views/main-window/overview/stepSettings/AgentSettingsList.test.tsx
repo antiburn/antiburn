@@ -46,6 +46,12 @@ const rows: AgentSettingsRow[] = [
     connection: undefined,
   },
 ]
+/** An agent with no sessions is listed when one of its folders exists. */
+const cursorFound: AgentSettingsRow = {
+  ...rows[1]!,
+  locations: [{ path: "~/.cursor", found: true }],
+}
+const detectedRows = [rows[0]!, cursorFound]
 function setup(overrides: Partial<Parameters<typeof AgentSettingsList>[0]> = {}) {
   const change = vi.fn()
   render(
@@ -61,8 +67,66 @@ function setup(overrides: Partial<Parameters<typeof AgentSettingsList>[0]> = {})
 }
 
 describe("expanded Agents rows", () => {
+  it("lists only agents that antiburn finds, plus any that are off or need attention", () => {
+    const missing = { ...rows[1]!, searched: true, connection: undefined }
+    setup({
+      rows: [
+        rows[0]!,
+        missing,
+        { ...missing, slug: "opencode", enabled: false },
+        {
+          ...missing,
+          slug: "pi",
+          connection: {
+            ...status,
+            vendor: "pi",
+            phase: "reload_required",
+            reason: "reload_required",
+          },
+        },
+      ],
+    })
+    expect(screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Show Codex sessions",
+      "Show OpenCode sessions",
+      "Show Pi sessions",
+    ])
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+  })
+  it("keeps a row that the reader switches on when antiburn does not find the agent", () => {
+    const off = { ...rows[1]!, searched: true, enabled: false }
+    const { rerender } = render(
+      <AgentSettingsList
+        rows={[off]}
+        busy={false}
+        onOpenCli={vi.fn()}
+        onEnabledChange={vi.fn()}
+      />,
+    )
+    const toggle = screen.getByRole("switch", { name: "Show Cursor sessions" })
+    toggle.focus()
+    fireEvent.click(toggle)
+    rerender(
+      <AgentSettingsList
+        rows={[{ ...off, enabled: true }]}
+        busy={false}
+        onOpenCli={vi.fn()}
+        onEnabledChange={vi.fn()}
+      />,
+    )
+    expect(toggle).toBeChecked()
+    expect(toggle).toHaveFocus()
+  })
+  it.each([
+    [[], false, "No coding agents found. New ones appear here automatically."],
+    [[], true, "Searching for agents…"],
+    [[rows[0]!], true, "Searching for more agents…"],
+  ] as const)("states the search result when agents are missing", (found, busy, message) => {
+    setup({ rows: [...found, { ...rows[1]!, searched: !busy, connection: undefined }] })
+    expect(screen.getByRole("status")).toHaveTextContent(message)
+  })
   it("starts collapsed and permits only one expanded row", () => {
-    setup()
+    setup({ rows: [rows[0]!, { ...rows[1]!, enabled: false }] })
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Expand Codex" }))
     expect(screen.getAllByRole("tab").map((el) => el.textContent)).toEqual([
@@ -103,7 +167,7 @@ describe("expanded Agents rows", () => {
     },
   )
   it("omits the status slot when an unavailable integration has no icon", () => {
-    setup({ rows: [rows[1]!] })
+    setup({ rows: [cursorFound] })
     fireEvent.click(screen.getByRole("button", { name: "Expand Cursor" }))
     const tab = screen.getByRole("tab", { name: "Integration" })
     expect(tab.querySelector("span")).toBeNull()
@@ -113,7 +177,7 @@ describe("expanded Agents rows", () => {
   })
 
   it("retains closing content for motion but removes it from keyboard and accessibility access", () => {
-    setup()
+    setup({ rows: detectedRows })
     fireEvent.click(screen.getByRole("button", { name: "Expand Codex" }))
     const tab = screen.getByRole("tab", { name: "Session locations" })
     const collapse = tab.closest(".agent-settings-collapse")!
@@ -173,12 +237,12 @@ describe("expanded Agents rows", () => {
   })
 
   it("shows empty-session guidance only when search locations exist", () => {
-    setup({ rows: [{ ...rows[1]!, locations: [{ path: "~/.cursor", found: false }] }] })
+    setup({ rows: [cursorFound] })
     expect(screen.getByText("No sessions yet")).toBeInTheDocument()
     expect(screen.queryByText("Not found")).not.toBeInTheDocument()
   })
   it("omits empty-session guidance and its separator without search locations", () => {
-    setup({ rows: [rows[1]!] })
+    setup({ rows: [{ ...rows[1]!, enabled: false }] })
     expect(screen.queryByText("No sessions yet")).not.toBeInTheDocument()
     expect(screen.queryByText("·")).not.toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Expand Cursor" })).toHaveAccessibleDescription(
@@ -226,21 +290,11 @@ describe("expanded Agents rows", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Show Codex sessions" }))
     expect(change).toHaveBeenCalledWith("codex", false)
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument()
-    expect(screen.getByText("Searched 0 locations")).toBeInTheDocument()
     expect(screen.getByText("3 sessions")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Expand Codex" })).toHaveAccessibleDescription(
       "Signed in · Searched 1 location · 3 sessions",
     )
     expect(screen.queryByText("Not found")).not.toBeInTheDocument()
-    const unavailable = screen.getByRole("switch", { name: "Show Cursor sessions" })
-    expect(unavailable).toBeDisabled()
-    expect(unavailable).not.toBeChecked()
-    expect(unavailable).toHaveAccessibleDescription(
-      "Unavailable until Antiburn detects this agent.",
-    )
-    fireEvent.click(unavailable)
-    expect(change).toHaveBeenCalledTimes(1)
-    expect(screen.getByText("Searching…")).toBeInTheDocument()
   })
   it.each(["account", "location"])(
     "enables a detected empty agent from %s evidence",
@@ -277,23 +331,33 @@ describe("expanded Agents rows", () => {
         },
       ],
     })
-    expect(screen.getByText("Searched 1 location")).toBeInTheDocument()
-    expect(screen.getByRole("switch", { name: "Show Cursor sessions" })).toBeDisabled()
+    expect(
+      screen.queryByRole("switch", { name: "Show Cursor sessions" }),
+    ).not.toBeInTheDocument()
   })
   it("keeps an incomplete scan distinct from a completed empty scan", () => {
-    setup({ rows: [{ ...rows[0]!, sessions: 0, searched: false }] })
+    setup({
+      rows: [
+        {
+          ...rows[0]!,
+          sessions: 0,
+          searched: false,
+          locations: [{ path: "~/.codex", found: true }],
+        },
+      ],
+    })
     expect(screen.getByText("Searching…")).toBeInTheDocument()
     expect(screen.queryByText(/Searched \d+ locations?/)).not.toBeInTheDocument()
     expect(screen.getByRole("switch", { name: "Show Codex sessions" })).toBeEnabled()
   })
   it("offers discovery without Integration for unsupported agents", () => {
-    setup()
+    setup({ rows: [{ ...rows[2]!, locations: [{ path: "~/.gemini", found: true }] }] })
     fireEvent.click(screen.getByRole("button", { name: "Expand Antigravity" }))
     expect(screen.getByRole("tab", { name: "Session locations" })).toBeInTheDocument()
     expect(screen.queryByRole("tab", { name: "Integration" })).not.toBeInTheDocument()
   })
   it("omits missing technical metadata and labels the method accurately", () => {
-    setup()
+    setup({ rows: detectedRows })
     fireEvent.click(screen.getByRole("button", { name: "Expand Codex" }))
     fireEvent.click(screen.getByRole("tab", { name: "Integration" }))
     expect(screen.getByText("Hooks")).toBeInTheDocument()
@@ -318,7 +382,7 @@ describe("integration badge semantics", () => {
       />,
     )
     expect(
-      screen.getByText(/Repair it in CLI settings. This status updates automatically./),
+      screen.getByText(/Repair it in the CLI card below. This status updates automatically./),
     ).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Refresh status" })).not.toBeInTheDocument()
   })

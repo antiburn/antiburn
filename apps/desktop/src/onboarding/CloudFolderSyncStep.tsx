@@ -1975,7 +1975,9 @@ export function CloudFolderSyncStep({
             {settings ? (
               <div>
                 <h2 className="type-body text-label">Folders to sync</h2>
-                <p className="type-footnote text-label-secondary">Choose folders to sync.</p>
+                {rows.length === 0 && (
+                  <p className="type-footnote text-label-secondary">Choose folders to sync.</p>
+                )}
               </div>
             ) : (
               <p className="type-onboarding-body text-onboarding-muted">

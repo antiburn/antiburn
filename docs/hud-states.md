@@ -55,8 +55,8 @@ stateDiagram-v2
 
 ### The token map
 
-The map is experimental and off by default. The "Show what live sessions are
-doing" switch in Settings turns it on.
+The map is experimental and off by default. The "Show live session map"
+switch in Settings turns it on.
 
 A fixed square above the bars answers "what are my agents doing right now". It
 draws one blob per session that wrote tokens in the last 5 minutes. Each full
@@ -87,8 +87,8 @@ The detail window follows the pointer. Over the meter it lists each session
 with its rate, its top mode, and its frame colour, followed by a mode legend.
 Over one agent box it shows that session alone: title, agent, rate, the mode
 split as an LED row, each sub-agent on a line, and the dot value. Moving
-between boxes swaps the card at once while it is open. Settings → Usage → "Show what live sessions
-are doing" turns the map off. Reduced motion stops the pulse.
+between boxes swaps the card at once while it is open. Settings → Usage → "Show live
+session map" turns the map off. Reduced motion stops the pulse.
 
 ### Transition details
 
@@ -152,8 +152,8 @@ There is no setting and no dock control; the drop is the gesture.
 On a Mac with a notch, the HUD can sit in it. The island is a pure black
 panel the width of the notch plus a 30 logical px wing either side, and it
 belongs to the built-in display. Drag the HUD onto the notch and drop it
-there, or press "Move to Notch" on the Docking row in Settings › Usage. Drag
-it out, or press the same button again, to leave. It is a third placement beside floating and edge docking, and the
+there, or turn on "Show in notch" in Settings › Usage. The switch shows only while
+the HUD is on and a notch is available. Drag it out, or turn the switch off, to leave. It is a third placement beside floating and edge docking, and the
 crate stores it with the dock state.
 
 - **Collapsed.** The island is the notch row alone, so the notch covers all

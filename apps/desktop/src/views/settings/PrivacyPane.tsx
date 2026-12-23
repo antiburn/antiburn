@@ -1,8 +1,9 @@
+import { byteLabel } from "../../lib/presentation/scanStatusCopy"
 import { pluralize } from "../../lib/presentation/text"
 import { Row } from "../../components/ui/Row"
 import { SettingsRow, SettingsToggleRow } from "./SettingsSearchRows"
 import { confirm, save } from "@tauri-apps/plugin-dialog"
-import { useCallback, useState, useSyncExternalStore } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore } from "react"
 import type { CloudSession } from "../../onboarding/CloudSession"
 
 import { Card } from "../../components/ui/Card"
@@ -16,21 +17,32 @@ import {
   clearLocalIndex,
   openAnalyticsDocumentation,
   openPrivacyGuide,
+  revealSource,
   type AppInfo,
 } from "../../lib/ipc"
 import type { AppSettingsController } from "./useAppSettings"
 
+/** Open a guide in the browser. Only the latest attempt can report a failure. */
 function PrivacyLink({ label, open }: { label: string; open: () => Promise<void> }) {
   const [failed, setFailed] = useState(false)
+  const latestAttempt = useRef(0)
+
+  async function handleOpen() {
+    const attempt = ++latestAttempt.current
+    setFailed(false)
+    try {
+      await open()
+    } catch {
+      if (attempt === latestAttempt.current) setFailed(true)
+    }
+  }
+
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       <button
         type="button"
         className="type-body inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 text-label-secondary underline-offset-2 hover:text-label hover:underline"
-        onClick={() => {
-          setFailed(false)
-          void open().catch(() => setFailed(true))
-        }}
+        onClick={() => void handleOpen()}
       >
         {label}
         <ArrowUpRight size={13} aria-hidden="true" />
@@ -142,14 +154,6 @@ export function PrivacyPane({
 
   return (
     <Pane title="Privacy">
-      <div className="space-y-2 px-1">
-        <p className="type-body text-pretty text-label-secondary">
-          Antiburn analyzes sessions on this device.{" "}
-          {info?.cloudEnabled && "You choose which folders sync with Antiburn Cloud. "}
-          Optional model-based checks can send private session content to your chosen provider.
-        </p>
-        <PrivacyLink label="Learn more about privacy" open={openPrivacyGuide} />
-      </div>
       {analyticsSupported ? (
         <SectionGroup
           title="Analytics"
@@ -194,13 +198,16 @@ export function PrivacyPane({
         </SectionGroup>
       ) : null}
 
-      <SectionGroup title="Local data">
+      <SectionGroup
+        title="Local data"
+        trailing={<PrivacyLink label="Learn more about privacy" open={openPrivacyGuide} />}
+      >
         <Card>
           {!analyticsSupported && retryAccount && (
             <Row label="Could not check your account." trailing={retryAccount} />
           )}
-          <Row
-            label="Session retention"
+          <SettingsRow
+            searchId="retention"
             trailing={
               <span className="flex flex-wrap justify-end gap-x-4">
                 {showCloudRetention && (
@@ -209,7 +216,32 @@ export function PrivacyPane({
                 <StatusText className="font-semibold!">Local · 30 days</StatusText>
               </span>
             }
-            description={`${showCloudRetention ? "Antiburn Cloud stores unlimited synced sessions. " : ""}Local retention starts at each session’s last activity. Original transcripts stay on disk.`}
+            description="Local retention starts at each session’s last activity. Original transcripts stay on disk."
+          />
+          <SettingsRow
+            searchId="indexedSessions"
+            trailing={
+              <span className="type-body tabular-nums text-label-secondary">
+                {info
+                  ? `${info.indexedSessions} ${pluralize(info.indexedSessions, "session", "sessions")} · ${byteLabel(info.databaseBytes)}`
+                  : "—"}
+              </span>
+            }
+          />
+          <SettingsRow
+            searchId="dataFolder"
+            description={info?.dataDir ?? "Unavailable outside the antiburn app."}
+            trailing={
+              <PushButton
+                ariaLabel="Reveal data folder"
+                onClick={() => {
+                  if (info?.dataDir) void revealSource(info.dataDir)
+                }}
+                disabled={!info?.dataDir}
+              >
+                Reveal
+              </PushButton>
+            }
           />
           <SettingsRow
             searchId="clearIndex"
@@ -244,7 +276,7 @@ export function PrivacyPane({
 
           <SettingsRow
             searchId="diagnostics"
-            description="Save a report for troubleshooting. Review it before sharing."
+            description="Review it before sharing."
             trailing={
               <PushButton
                 onClick={() => void handleDiagnosticsExport()}

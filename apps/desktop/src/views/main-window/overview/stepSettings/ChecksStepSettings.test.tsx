@@ -166,7 +166,7 @@ it("keeps one configuration card and useful file access while checks are off", a
   expect(screen.getByRole("switch", { name: "Run checks" })).not.toBeChecked()
   expect(
     screen.getByText(
-      "Each check file defines which session data the check sends to your provider.",
+      "Each check file defines which private session content goes to your provider.",
     ),
   ).toBeVisible()
   await waitFor(() =>

@@ -103,18 +103,10 @@ describe("UsagePane", () => {
     // at all *and* it lets milestone notifications fire.
     pane()
     const row = screen.getByText("Keep my plan limits current").closest("div")!
-    expect(row).toHaveTextContent(/every five minutes in the background/i)
-    expect(row).toHaveTextContent(/more often while visible/i)
-    expect(row).toHaveTextContent(/that.s your own connection, made as you/i)
-    expect(row).toHaveTextContent(/no antiburn server is involved/i)
-    expect(row).toHaveTextContent(/milestone notifications/i)
-  })
-
-  it("says what happens with the switch off, rather than leaving it implied", async () => {
-    pane()
-    expect(screen.getByText("With this off").closest("div")).toHaveTextContent(
-      /makes none of these requests and shows no plan limits/i,
+    expect(row).toHaveTextContent(
+      /asks providers directly, using your coding tools.? sign-ins/i,
     )
+    expect(row).toHaveTextContent(/turning this off hides limits and stops milestone alerts/i)
   })
 
   it("keeps asking while on screen and stops when it leaves", async () => {

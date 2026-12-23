@@ -24,7 +24,7 @@ antiburn capabilities --json
 antiburn search --source local --limit 5
 ```
 
-On Windows, find the executable in **Settings > CLI > Technical details**.
+On Windows, find the executable in **Settings > Agents > CLI > Technical details**.
 Open PowerShell in that directory and use `.\antiburn-cli.exe` in place of
 `antiburn` throughout this guide:
 
@@ -33,7 +33,7 @@ Open PowerShell in that directory and use `.\antiburn-cli.exe` in place of
 .\antiburn-cli.exe search --source local --limit 5
 ```
 
-If the command is missing, select **Repair** in **Settings > CLI** and
+If the command is missing, select **Repair** in **Settings > Agents > CLI** and
 check the [installation paths](../../docs/cli-installation.md#paths-and-ownership).
 `capabilities` checks the executable without reading your profile or database.
 

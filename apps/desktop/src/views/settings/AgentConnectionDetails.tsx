@@ -59,7 +59,7 @@ function integrationDescription(status: IntegrationStatus, name = "your agent"):
   if (status.reason === "compatible_node_22_required")
     return "Antiburn needs Node.js 22 or later. Install it, then reopen Antiburn."
   if (status.reason === "managed_cli_unavailable")
-    return "Antiburn’s internal runtime is unavailable. Repair it in CLI settings. This status updates automatically."
+    return "Antiburn’s internal runtime is unavailable. Repair it in the CLI card below. This status updates automatically."
   if (status.phase === "unavailable" && status.reason === "setup_not_registered")
     return `Antiburn integration hasn’t been set up for ${name}. Reopen Antiburn to retry automatic setup.`
   switch (status.phase) {
@@ -222,7 +222,7 @@ export function AgentConnectionDetails({
           </p>
         ) : null}
         {status.reason === "managed_cli_unavailable" && (
-          <PushButton onClick={onOpenCli}>Open CLI settings</PushButton>
+          <PushButton onClick={onOpenCli}>Go to CLI</PushButton>
         )}
         {(canRefresh || canRepair) && (
           <div

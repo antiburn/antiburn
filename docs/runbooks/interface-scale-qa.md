@@ -73,9 +73,9 @@ open and dismiss navigation, scroll to lower controls, change and reset the
 scale, and return from detail with Back. Check focus restoration, including a
 repeated external request for the same session.
 
-The targeted journeys cover the nine current Settings panes: General, Agents,
-Sessions, Checks, Notifications, Usage, Appearance, Privacy, and About. At 200%
-in both themes, these journeys generate 18 pane captures. Update this inventory when the
+The targeted journeys cover the eight current Settings panes: General, Agents,
+Sessions, Checks, Notifications, Usage, Privacy, and About. At 200%
+in both themes, these journeys generate 16 pane captures. Update this inventory when the
 navigation changes; historical capture counts are not current coverage.
 
 ## Native desktop release checks

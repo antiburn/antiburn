@@ -47,7 +47,8 @@ export class SettingsTargetFocus {
       const field = row.hasAttribute("data-settings-focus-self")
         ? null
         : focusScope.querySelector<HTMLElement>(
-            "button:not(:disabled):not([aria-disabled=true]), input:not(:disabled):not([aria-disabled=true]), select:not(:disabled):not([aria-disabled=true]), [role=switch]:not(:disabled):not([aria-disabled=true])",
+            // An info button explains the control. It is not the control.
+            "button:not(:disabled):not([aria-disabled=true]):not([data-row-info]), input:not(:disabled):not([aria-disabled=true]), select:not(:disabled):not([aria-disabled=true]), [role=switch]:not(:disabled):not([aria-disabled=true])",
           )
       const target = field ?? row
       target.focus({ preventScroll: true })

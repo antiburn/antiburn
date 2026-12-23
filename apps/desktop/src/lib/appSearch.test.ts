@@ -168,9 +168,9 @@ describe("static app search", () => {
   })
   it("prioritizes exact labels and resolves aliases without duplicate results", () => {
     expect(searchApp("Limits")[0]?.target).toEqual({ kind: "view", section: "quota" })
-    expect(searchApp("Sound")[0]?.target).toEqual({
+    expect(searchApp("Theme")[0]?.target).toEqual({
       kind: "setting",
-      control: "sound",
+      control: "theme",
     })
     expect(searchApp("telemetry")[0]?.target).toEqual({
       kind: "setting",
@@ -185,7 +185,7 @@ describe("static app search", () => {
       kind: "check",
       check: "unusedSkills",
     })
-    expect(searchApp("  SOuNd  ")[0]?.label).toBe("Sound")
+    expect(searchApp("  tHeMe  ")[0]?.label).toBe("Theme")
   })
   it("groups and bounds matches, with no session-data group in PR1", () => {
     for (const query of ["", "settings", "session", "check"]) {
@@ -263,12 +263,21 @@ describe("static app search", () => {
     expect(parseSettingsSearchRequest("privacy")).toEqual({ pane: "privacy", control: null })
     for (const invalid of [
       "other",
-      "general#theme",
+      "usage#theme",
       "privacy#unknown",
       "privacy#analytics#extra",
       "privacy#__proto__",
     ])
       expect(parseSettingsSearchRequest(invalid)).toBeNull()
+  })
+  it("keeps links to retired panes working", () => {
+    for (const [request, target] of [
+      ["appearance", { pane: "general", control: null }],
+      ["appearance#theme", { pane: "general", control: "theme" }],
+      ["appearance#allResources", { pane: "general", control: null }],
+      ["cli#cliCommand", { pane: "agents", control: "cliCommand" }],
+    ] as const)
+      expect(parseSettingsSearchRequest(request)).toEqual(target)
   })
   it("opens the Agents, Sessions, and Checks controls in their Settings panes", () => {
     for (const [control, pane] of [
@@ -286,7 +295,7 @@ describe("static app search", () => {
     }
     const groups = groupAppResults("session retention", "macos")
     expect(groups.map((group) => group.label)).toEqual(["Best match"])
-    expect(groups[0]!.results[0]!.detail).toBe("Settings · Sessions")
+    expect(groups[0]!.results[0]!.detail).toBe("Settings · Privacy")
   })
 })
 

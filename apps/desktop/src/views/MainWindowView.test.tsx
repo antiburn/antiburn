@@ -256,9 +256,9 @@ describe("MainWindowView", () => {
     render(<MainWindowView />)
     fireEvent.keyDown(document, { key: "k", metaKey: isMacOS(), ctrlKey: !isMacOS() })
     expect(noteInteraction).toHaveBeenCalledWith({ kind: "appSearchOpened" })
-    fireEvent.change(screen.getByRole("combobox"), { target: { value: "sound" } })
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "theme" } })
     await act(async () => fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" }))
-    expect(openSettingsWindow).toHaveBeenCalledWith("notifications", "sound")
+    expect(openSettingsWindow).toHaveBeenCalledWith("general", "theme")
     expect(noteInteraction).toHaveBeenCalledWith({
       kind: "appSearchResultOpened",
       category: "setting",
@@ -288,7 +288,7 @@ describe("MainWindowView", () => {
     fireEvent.keyDown(document, { key: "k", metaKey: isMacOS(), ctrlKey: !isMacOS() })
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "session retention" } })
     await act(async () => fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" }))
-    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "retention")
+    expect(openSettingsWindow).toHaveBeenCalledWith("privacy", "retention")
     expect(screen.getByRole("tabpanel", { name: "Sessions" })).toBeVisible()
     expect(noteInteraction).toHaveBeenCalledWith({
       kind: "appSearchResultOpened",
@@ -329,7 +329,7 @@ describe("MainWindowView", () => {
     vi.mocked(openSettingsWindow).mockRejectedValueOnce(new Error("unavailable"))
     render(<MainWindowView />)
     fireEvent.keyDown(document, { key: "k", metaKey: isMacOS(), ctrlKey: !isMacOS() })
-    fireEvent.change(screen.getByRole("combobox"), { target: { value: "sound" } })
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "theme" } })
     await act(async () => fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" }))
     expect(screen.getByRole("alert")).toHaveTextContent("Could not open")
     expect(noteInteraction).not.toHaveBeenCalledWith({

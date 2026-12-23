@@ -1,12 +1,19 @@
 import type { Platform } from "./platform"
-import { isSettingsPane, type SettingsPane } from "./settingsPanes"
+import { resolveSettingsPane, type SettingsPane } from "./settingsPanes"
 
 /** Stable targets keep navigation independent of translated or edited labels. */
 export const SETTINGS_SEARCH_TARGETS = {
   cliCommand: {
-    pane: "cli",
-    label: "Antiburn CLI",
-    aliases: ["CLI", "antiburn-cli", "internal runtime", "test CLI", "repair CLI"],
+    pane: "agents",
+    label: "CLI",
+    aliases: [
+      "Antiburn CLI",
+      "command line tool",
+      "antiburn-cli",
+      "internal runtime",
+      "test CLI",
+      "repair CLI",
+    ],
   },
   trayIcon: {
     pane: "general",
@@ -79,12 +86,12 @@ export const SETTINGS_SEARCH_TARGETS = {
     aliases: ["days", "recent sessions", "date range"],
   },
   indexedSessions: {
-    pane: "sessions",
+    pane: "privacy",
     label: "Indexed sessions",
     aliases: ["storage", "database size"],
   },
   retention: {
-    pane: "sessions",
+    pane: "privacy",
     label: "Session retention",
     aliases: [
       "retention",
@@ -221,17 +228,12 @@ export const SETTINGS_SEARCH_TARGETS = {
     ],
   },
   theme: {
-    pane: "appearance",
-    label: "Appearance",
-    aliases: ["theme", "light", "dark", "system"],
-  },
-  allResources: {
-    pane: "appearance",
-    label: "Show every skill and MCP",
-    aliases: ["tools", "unused resources"],
+    pane: "general",
+    label: "Theme",
+    aliases: ["appearance", "light", "dark", "system"],
   },
   interfaceSize: {
-    pane: "appearance",
+    pane: "general",
     label: "Interface size",
     aliases: ["zoom", "scaling", "text size"],
   },
@@ -267,7 +269,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     label: "Notify me",
     aliases: ["alerts", "notifications"],
   },
-  sound: { pane: "notifications", label: "Sound", aliases: ["audio", "mute"] },
   doNotDisturb: { pane: "notifications", label: "Respect Do Not Disturb", aliases: ["focus"] },
   autoDismiss: {
     pane: "notifications",
@@ -291,8 +292,8 @@ export const SETTINGS_SEARCH_TARGETS = {
   },
   notificationPosition: {
     pane: "notifications",
-    label: "Position",
-    aliases: ["notification placement"],
+    label: "Notification position",
+    aliases: ["position", "notification placement"],
     platform: "macos",
   },
   usageMeters: {
@@ -313,11 +314,6 @@ export const SETTINGS_SEARCH_TARGETS = {
   pricingCatalog: { pane: "about", label: "Pricing catalog", aliases: ["prices"] },
   localDatabase: { pane: "about", label: "Local database", aliases: ["schema"] },
   license: { pane: "about", label: "Licence", aliases: ["license"] },
-  privacyPolicy: {
-    pane: "about",
-    label: "Privacy and data handling",
-    aliases: ["privacy policy"],
-  },
   legalNotices: { pane: "about", label: "Legal notices", aliases: ["legal"] },
   thirdParty: {
     pane: "about",
@@ -325,7 +321,7 @@ export const SETTINGS_SEARCH_TARGETS = {
     aliases: ["open source", "dependencies", "notices"],
   },
   dataFolder: {
-    pane: "about",
+    pane: "privacy",
     label: "Data folder",
     aliases: ["application data", "storage location"],
   },
@@ -352,12 +348,15 @@ export function parseSettingsSearchRequest(
   request: string | null,
 ): SettingsSearchRequest | null {
   if (!request) return null
-  const [pane, control, extra] = request.split("#")
-  if (!isSettingsPane(pane) || extra !== undefined) return null
+  const [requested, control, extra] = request.split("#")
+  const pane = resolveSettingsPane(requested)
+  if (!pane || extra !== undefined) return null
   if (!control) return { pane, control: null }
-  if (!Object.hasOwn(SETTINGS_SEARCH_TARGETS, control)) return null
+  // A retired pane still opens when its requested control no longer exists.
+  const fallback = pane === requested ? null : { pane, control: null }
+  if (!Object.hasOwn(SETTINGS_SEARCH_TARGETS, control)) return fallback
   const id = control as SettingsControlId
-  return SETTINGS_SEARCH_TARGETS[id].pane === pane ? { pane, control: id } : null
+  return SETTINGS_SEARCH_TARGETS[id].pane === pane ? { pane, control: id } : fallback
 }
 
 export function settingsControlLabel(control: SettingsControlId, platform: Platform): string {

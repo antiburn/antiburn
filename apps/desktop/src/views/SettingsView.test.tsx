@@ -184,6 +184,32 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
   })
 }
 
+/** About shows these values in one line of text, so they have no row label. */
+const TEXT_LINE_LABELS: Record<string, [RegExp, string]> = {
+  pricingCatalog: [/^models\.dev pricing /, "Pricing catalog"],
+  localDatabase: [/^Database v/, "Local database"],
+}
+
+/** Read the label that a search destination shows, without its info button. */
+function settingsRowLabel(row: HTMLElement): string | null | undefined {
+  const line = TEXT_LINE_LABELS[row.dataset.settingsControl!]
+  if (line) {
+    expect(row.textContent).toMatch(line[0])
+    return line[1]
+  }
+  const named =
+    row.getAttribute("aria-label") ??
+    row.querySelector(":scope > button[aria-expanded]")?.getAttribute("aria-label")
+  if (named) return named
+  const label = row
+    .querySelector(
+      ":scope > label, :scope > p, :scope > span, :scope > button[aria-expanded] > span, :scope > div > h2, :scope > div > h3, :scope > div > button[aria-expanded] > span",
+    )
+    ?.cloneNode(true) as HTMLElement | undefined
+  label?.querySelectorAll("[data-row-info], .sr-only").forEach((element) => element.remove())
+  return label?.textContent
+}
+
 describe("SettingsView", () => {
   beforeEach(() => {
     invoke.mockReset()
@@ -201,7 +227,6 @@ describe("SettingsView", () => {
   it("persists a theme choice and applies it to the document immediately", async () => {
     render(<SettingsView />)
 
-    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }))
     fireEvent.click(await screen.findByRole("radio", { name: "Dark" }))
 
     await waitFor(() =>
@@ -218,7 +243,6 @@ describe("SettingsView", () => {
     mockCommands({ get_settings: { ...SETTINGS, theme: "dark" } })
     render(<SettingsView />)
 
-    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }))
     await waitFor(() => expect(document.documentElement.dataset["theme"]).toBe("dark"))
 
     fireEvent.click(await screen.findByRole("radio", { name: "System" }))
@@ -226,11 +250,10 @@ describe("SettingsView", () => {
     await waitFor(() => expect(document.documentElement.dataset["theme"]).toBeUndefined())
   })
 
-  it("persists the launch-at-login preference and describes the applied behavior", async () => {
+  it("persists the launch-at-login preference", async () => {
     render(<SettingsView />)
 
     const toggle = await screen.findByRole("switch", { name: "Start at login" })
-    expect(screen.getByText("Starts antiburn automatically at login.")).toBeInTheDocument()
 
     fireEvent.click(toggle)
 
@@ -258,8 +281,6 @@ describe("SettingsView", () => {
   it("shows cross-platform tray presence without a Dock control", async () => {
     render(<SettingsView />)
 
-    expect(await screen.findByRole("heading", { name: "Application" })).toBeVisible()
-    expect(screen.queryByRole("heading", { name: "Startup" })).toBeNull()
     const tray = await screen.findByRole("switch", { name: "Show system tray icon" })
     expect(tray).toBeChecked()
     expect(
@@ -297,9 +318,6 @@ describe("SettingsView", () => {
 
     const menuBar = await screen.findByRole("switch", { name: "Show in menubar" })
     const dock = screen.getByRole("switch", { name: "Show in Dock" })
-    expect(
-      screen.getByText("Keep antiburn in the menu bar when the main window is closed"),
-    ).toBeVisible()
     expect(menuBar).toBeChecked()
     expect(dock).toBeChecked()
 
@@ -371,9 +389,7 @@ describe("SettingsView", () => {
     // The button exists as soon as the pane renders, but stays disabled until
     // `app_info` resolves; wait for the settled state rather than racing it.
     await waitFor(() => expect(button).toBeDisabled())
-    expect(
-      screen.getByText(/in-app updates are unavailable in this build/i),
-    ).toBeInTheDocument()
+    expect(screen.getByText(/updates are unavailable in this build/i)).toBeInTheDocument()
 
     fireEvent.click(button)
     expect(invoke).not.toHaveBeenCalledWith("check_for_updates")
@@ -383,13 +399,12 @@ describe("SettingsView", () => {
     render(<SettingsView />)
 
     fireEvent.click(screen.getByRole("tab", { name: "About" }))
-    await screen.findByText(/in-app updates are unavailable in this build/i)
+    await screen.findByText(/updates are unavailable in this build/i)
 
     // Not a disabled switch over a preference nothing reads — no switch.
     expect(
       screen.queryByRole("switch", { name: "Install updates automatically" }),
     ).not.toBeInTheDocument()
-    expect(screen.getByText(/never contacts the release feed/i)).toBeInTheDocument()
   })
 
   it("runs the complete updater simulation in a debug build", async () => {
@@ -452,9 +467,10 @@ describe("SettingsView", () => {
     const toggle = await screen.findByRole("switch", {
       name: "Install updates automatically",
     })
-    // The copy describes the complete scheduled update path.
-    expect(screen.getByText(/every six hours/i)).toBeInTheDocument()
-    expect(screen.getByText(/downloads, verifies, installs, and restarts/i)).toBeInTheDocument()
+    // The reader learns that the app restarts without a prompt.
+    expect(
+      screen.getByText("Checks every six hours and restarts to install."),
+    ).toBeInTheDocument()
 
     fireEvent.click(toggle)
     await waitFor(() =>
@@ -480,8 +496,6 @@ describe("SettingsView", () => {
     )
 
     expect(await screen.findByText("Version 0.2.0 is available")).toBeInTheDocument()
-    // The switch says when the scheduled update path last ran.
-    expect(screen.getByText(/last checked/i)).toBeInTheDocument()
   })
 
   it("loads an automatic result that arrived before About mounted", async () => {
@@ -741,12 +755,8 @@ describe("SettingsView", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
     expect(await screen.findByText("Cloud · Unlimited")).toBeVisible()
     expect(screen.getByText("Local · 30 days")).toBeVisible()
-    expect(screen.getByText(/Antiburn Cloud stores unlimited synced sessions\./)).toBeVisible()
     emit("cloud:changed", signedOut)
     expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
-    expect(
-      screen.queryByText(/Antiburn Cloud stores unlimited synced sessions/),
-    ).not.toBeInTheDocument()
     expect(screen.getByText("Local · 30 days")).toBeVisible()
   })
 
@@ -767,7 +777,6 @@ describe("SettingsView", () => {
     expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
     emit("cloud:changed", { ...offline, analyticsRequired: true })
     expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
-    expect(screen.getByText(/Antiburn Cloud stores unlimited synced sessions/)).toBeVisible()
     emit("cloud:changed", { ...offline, status: "reauth_required", analyticsRequired: false })
     expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
     expect(screen.getByText("Local · 30 days")).toBeVisible()
@@ -939,13 +948,25 @@ describe("SettingsView", () => {
     ).toBeInTheDocument()
   })
 
-  it("shows where the local database lives", async () => {
+  it("shows and reveals the data folder in Privacy", async () => {
+    render(<SettingsView />)
+
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+
+    expect(await screen.findByText(INFO.dataDir)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Reveal data folder" }))
+    expect(invoke).toHaveBeenCalledWith("reveal_source", { path: INFO.dataDir })
+  })
+
+  it("names the pricing and database versions in About", async () => {
     render(<SettingsView />)
 
     fireEvent.click(screen.getByRole("tab", { name: "About" }))
 
-    expect(await screen.findByText(INFO.dataDir)).toBeInTheDocument()
-    expect(screen.getByText(INFO.pricingCatalogVersion)).toBeInTheDocument()
+    expect(
+      await screen.findByText(`models.dev pricing ${INFO.pricingCatalogVersion}`),
+    ).toBeInTheDocument()
+    expect(screen.getByText(`Database v${INFO.schemaVersion}`)).toBeInTheDocument()
   })
 
   it("states the licence in About without sending anyone to a browser", async () => {
@@ -954,7 +975,6 @@ describe("SettingsView", () => {
     fireEvent.click(screen.getByRole("tab", { name: "About" }))
 
     expect(await screen.findByText("MIT")).toBeInTheDocument()
-    expect(screen.getByText(/free software under the MIT License/)).toBeInTheDocument()
     // This repository is not public yet, so About carries no external link at
     // all rather than links that would open a browser at a 404.
     expect(document.querySelectorAll("a")).toHaveLength(0)
@@ -1038,23 +1058,6 @@ describe("SettingsView", () => {
     expect(screen.queryByRole("heading", { name: "Licence text" })).not.toBeInTheDocument()
   })
 
-  it("links About to the privacy pane instead of a support URL", async () => {
-    render(<SettingsView />)
-
-    fireEvent.click(screen.getByRole("tab", { name: "About" }))
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Open privacy and data handling" }),
-    )
-
-    expect(
-      await screen.findByRole("button", { name: "Learn more about privacy" }),
-    ).toBeInTheDocument()
-    expect(screen.getByRole("tab", { name: "Privacy" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    )
-  })
-
   it("opens About on a masthead that names the build", async () => {
     render(<SettingsView />)
 
@@ -1098,14 +1101,16 @@ describe("SettingsView", () => {
     HTMLElement.prototype.scrollIntoView = vi.fn()
     render(<SettingsView />)
     await screen.findByRole("switch", { name: "Start at login" })
-    emit("settings:pane", "notifications#sound")
-    const sound = await screen.findByRole("switch", { name: "Sound" })
-    await waitFor(() => expect(sound).toHaveFocus())
-    expect(sound).toHaveAttribute("aria-checked", "true")
+    emit("settings:pane", "notifications#doNotDisturb")
+    const focus = await screen.findByRole("switch", { name: "Respect Do Not Disturb" })
+    await waitFor(() => expect(focus).toHaveFocus())
+    expect(focus).toHaveAttribute("aria-checked", "false")
     expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
     fireEvent.click(screen.getByRole("tab", { name: "General" }))
-    emit("settings:pane", "notifications#sound")
-    await waitFor(() => expect(screen.getByRole("switch", { name: "Sound" })).toHaveFocus())
+    emit("settings:pane", "notifications#doNotDisturb")
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Respect Do Not Disturb" })).toHaveFocus(),
+    )
     expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
   })
 
@@ -1146,11 +1151,7 @@ describe("SettingsView", () => {
         )
         expect(matches, control).toHaveLength(1)
         const match = matches[0]!
-        const visibleLabel =
-          row.querySelector(":scope > button[aria-expanded]")?.getAttribute("aria-label") ??
-          row.querySelector(
-            ":scope > label, :scope > p, :scope > span, :scope > div > h2, :scope > div > h3, :scope > div > button[aria-expanded] > span",
-          )?.textContent
+        const visibleLabel = settingsRowLabel(row)
         expect(match.label, control).toBe(visibleLabel)
         expect(searchApp(visibleLabel!, os).some(({ id }) => id === match.id)).toBe(true)
       }
@@ -1175,11 +1176,7 @@ describe("SettingsView", () => {
         const row = container.querySelector<HTMLElement>(
           `[data-settings-control="${control}"]`,
         )!
-        const visibleLabel =
-          row.querySelector(":scope > button[aria-expanded]")?.getAttribute("aria-label") ??
-          row.querySelector(
-            ":scope > label, :scope > p, :scope > span, :scope > div > h2, :scope > div > h3, :scope > div > button[aria-expanded] > span",
-          )?.textContent
+        const visibleLabel = settingsRowLabel(row)
         const match = catalog.find(
           ({ target }) => target.kind === "setting" && target.control === control,
         )!
@@ -1331,20 +1328,23 @@ describe("SettingsView — window chrome", () => {
     expect(closeWindow).not.toHaveBeenCalled()
   })
 
-  it("keeps CLI in its own release-visible pane and routes search to Details", async () => {
+  it("shows the CLI in Agents and routes search and old links to Details", async () => {
     render(<SettingsView />)
     await screen.findByRole("switch", { name: "Start at login" })
-    expect(screen.queryByText("Antiburn CLI")).not.toBeInTheDocument()
+    expect(screen.queryByText("CLI")).not.toBeInTheDocument()
     expect(INFO.debugBuild).toBe(false)
-    fireEvent.click(screen.getByRole("tab", { name: "CLI" }))
-    expect(await screen.findByRole("heading", { name: "CLI" })).toBeInTheDocument()
-    expect(screen.getByText("Antiburn CLI")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("tab", { name: "Agents" }))
+    expect(await screen.findByRole("heading", { name: "Agents" })).toBeInTheDocument()
+    expect(screen.getByText("CLI")).toBeInTheDocument()
     expect(screen.queryByRole("switch", { name: "Start at login" })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole("tab", { name: "General" }))
-    emit("settings:pane", "cli#cliCommand")
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Technical details" })).toHaveFocus(),
-    )
+    for (const request of ["agents#cliCommand", "cli#cliCommand"]) {
+      fireEvent.click(screen.getByRole("tab", { name: "General" }))
+      emit("settings:pane", request)
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Technical details" })).toHaveFocus(),
+      )
+    }
+    expect(screen.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true")
     expect(invoke).not.toHaveBeenCalledWith("test_cli_installation")
     expect(invoke).not.toHaveBeenCalledWith("repair_cli_installation")
   })
@@ -1377,7 +1377,7 @@ describe("SettingsView — window chrome", () => {
         },
       })
       render(<SettingsView />)
-      await screen.findByText("CLI installed")
+      await screen.findByText("Installed")
       if (supported) {
         expect(await screen.findByText("Debug skill installed")).toBeVisible()
       } else {
@@ -1397,8 +1397,6 @@ describe("SettingsView — window chrome", () => {
       "Checks",
       "Notifications",
       "Usage",
-      "Appearance",
-      "CLI",
       "Privacy",
       "About",
     ])
@@ -1434,6 +1432,11 @@ describe("SettingsView — notifications", () => {
       screen.getByText(/before automatic updates and when usage reaches a milestone/i),
     ).toBeInTheDocument()
     expect(screen.queryByText(/disk space/i)).not.toBeInTheDocument()
+    const row = screen.getByRole("button", { name: /^5-hour milestones/ })
+    expect(row).toHaveAttribute("aria-expanded", "false")
+    expect(row).toHaveTextContent(`${SETTINGS.milestones5h.join(", ")}%`)
+    fireEvent.click(row)
+    fireEvent.click(screen.getByRole("button", { name: /^Weekly milestones/ }))
     const fiveHour = screen.getByRole("group", {
       name: "Five-hour milestone thresholds",
     })
@@ -1449,10 +1452,35 @@ describe("SettingsView — notifications", () => {
     expect(
       screen.getByRole("group", { name: "Weekly milestone thresholds" }),
     ).toBeInTheDocument()
-    // The milestone rows state when live refresh permits notifications.
+  })
+
+  it("links to plan limits while milestone alerts cannot fire", async () => {
+    HTMLElement.prototype.scrollIntoView = vi.fn()
+    mockCommands({ get_settings: { ...SETTINGS, liveUsageEnabled: false } })
+    render(<SettingsView />)
+
+    fireEvent.click(screen.getByRole("tab", { name: "Notifications" }))
     expect(
-      screen.getByText(/fire only while Settings → Usage is set to refresh/i),
-    ).toBeInTheDocument()
+      await screen.findByText("Milestone alerts need plan limits, which are off."),
+    ).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "Open Usage" }))
+
+    expect(screen.getByRole("tab", { name: "Usage" })).toHaveAttribute("aria-selected", "true")
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Keep my plan limits current" })).toHaveFocus(),
+    )
+  })
+
+  it("omits the plan limits link while milestone alerts can fire", async () => {
+    mockCommands({
+      get_settings: { ...SETTINGS, liveUsageEnabled: true, liveUsageStarted: true },
+    })
+    render(<SettingsView />)
+
+    fireEvent.click(screen.getByRole("tab", { name: "Notifications" }))
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Open Usage" })).not.toBeInTheDocument(),
+    )
   })
 
   it("shows a test notification through the shell", async () => {
@@ -1481,6 +1509,7 @@ describe("SettingsView — notifications", () => {
     render(<SettingsView />)
 
     fireEvent.click(screen.getByRole("tab", { name: "Notifications" }))
+    fireEvent.click(await screen.findByRole("button", { name: /^5-hour milestones/ }))
     const group = await screen.findByRole("group", {
       name: "Five-hour milestone thresholds",
     })
@@ -1504,6 +1533,7 @@ describe("SettingsView — notifications", () => {
     render(<SettingsView />)
 
     fireEvent.click(screen.getByRole("tab", { name: "Notifications" }))
+    fireEvent.click(await screen.findByRole("button", { name: /^Weekly milestones/ }))
     const group = await screen.findByRole("group", {
       name: "Weekly milestone thresholds",
     })

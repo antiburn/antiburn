@@ -2,6 +2,7 @@ import { Check, ChevronRight, Circle, TriangleAlert } from "lucide-react"
 import { useId, useRef, useState, type KeyboardEvent } from "react"
 
 import { Tooltip } from "../../../../components/presentation/Tooltip"
+import { Card } from "../../../../components/ui/Card"
 import { ToggleSwitch } from "../../../../components/ui/ToggleSwitch"
 import { renderAgentIcon } from "../../../../lib/agentIcon"
 import type { IntegrationStatus } from "../../../../lib/agentIntegrationsIpc"
@@ -30,6 +31,29 @@ export interface AgentSettingsRow {
   connection: IntegrationStatus | undefined
 }
 
+/** Whether antiburn has evidence that this agent is on the computer. */
+function isDetected(row: AgentSettingsRow): boolean {
+  return (
+    row.sessions > 0 || row.status.found || row.locations.some((location) => location.found)
+  )
+}
+
+/** Keep an agent reachable while it is off or its integration needs an action. */
+function isListed(row: AgentSettingsRow): boolean {
+  return (
+    isDetected(row) ||
+    !row.enabled ||
+    (row.connection !== undefined &&
+      integrationBadge(row.connection, agentListName(row.slug))?.tone === "attention")
+  )
+}
+
+/**
+ * List the agents that antiburn finds, and the agents that need an action.
+ *
+ * A row that the reader changes stays until the list unmounts, so the switch
+ * keeps focus when the agent no longer qualifies.
+ */
 export function AgentSettingsList({
   rows,
   busy,
@@ -42,26 +66,48 @@ export function AgentSettingsList({
   onEnabledChange: (slug: string, enabled: boolean) => void
 }) {
   const [expanded, setExpanded] = useState<{ slug: string; tab: AgentTab } | null>(null)
+  const [changed, setChanged] = useState<ReadonlySet<string>>(new Set())
+  const listed = rows.filter((row) => isListed(row) || changed.has(row.slug))
+  const searching = rows.some((row) => !row.searched && !listed.includes(row))
   return (
-    <div className="agent-settings-list divide-y divide-separator">
-      {rows.map((row) => (
-        <AgentRow
-          key={row.slug}
-          row={row}
-          expanded={expanded?.slug === row.slug}
-          tab={expanded?.slug === row.slug ? expanded.tab : undefined}
-          busy={busy}
-          onOpenCli={onOpenCli}
-          onToggle={() =>
-            setExpanded(
-              expanded?.slug === row.slug ? null : { slug: row.slug, tab: "locations" },
-            )
-          }
-          onTab={(tab) => setExpanded({ slug: row.slug, tab })}
-          onEnabledChange={(enabled) => onEnabledChange(row.slug, enabled)}
-        />
-      ))}
-    </div>
+    <>
+      <Card>
+        <div className="agent-settings-list divide-y divide-separator">
+          {listed.map((row) => (
+            <AgentRow
+              key={row.slug}
+              row={row}
+              expanded={expanded?.slug === row.slug}
+              tab={expanded?.slug === row.slug ? expanded.tab : undefined}
+              busy={busy}
+              onOpenCli={onOpenCli}
+              onToggle={() =>
+                setExpanded(
+                  expanded?.slug === row.slug ? null : { slug: row.slug, tab: "locations" },
+                )
+              }
+              onTab={(tab) => setExpanded({ slug: row.slug, tab })}
+              onEnabledChange={(enabled) => {
+                setChanged(new Set(changed).add(row.slug))
+                onEnabledChange(row.slug, enabled)
+              }}
+            />
+          ))}
+          {listed.length === 0 && (
+            <p role="status" className="px-4 py-3 type-footnote text-label-secondary">
+              {searching
+                ? "Searching for agents…"
+                : "No coding agents found. New ones appear here automatically."}
+            </p>
+          )}
+        </div>
+      </Card>
+      {searching && listed.length > 0 && (
+        <p role="status" className="px-4 type-footnote text-label-secondary">
+          Searching for more agents…
+        </p>
+      )}
+    </>
   )
 }
 
@@ -95,8 +141,6 @@ function AgentRow({
   const locationSummary = row.searched
     ? `Searched ${row.locations.length} ${pluralize(row.locations.length, "location", "locations")}`
     : "Searching locations…"
-  const detected =
-    row.sessions > 0 || row.status.found || row.locations.some((location) => location.found)
   const accountLabel = row.accountLabel ?? row.status.note
   const accountSummary = [row.desktopAppLabel && "Desktop", accountLabel]
     .filter(Boolean)
@@ -206,19 +250,10 @@ function AgentRow({
           </span>
           <span className="agent-settings-switch flex justify-end">
             <ToggleSwitch
-              checked={detected && row.enabled}
-              disabled={!detected}
+              checked={row.enabled}
               onCheckedChange={onEnabledChange}
               aria-label={`Show ${name} sessions`}
-              aria-describedby={!detected ? `${id}-unavailable` : undefined}
             />
-            {!detected && (
-              <span id={`${id}-unavailable`} className="sr-only">
-                {row.searched
-                  ? "Unavailable until Antiburn detects this agent."
-                  : "Searching for this agent."}
-              </span>
-            )}
           </span>
         </div>
       </div>

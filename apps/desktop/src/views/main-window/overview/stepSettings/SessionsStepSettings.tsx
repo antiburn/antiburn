@@ -10,9 +10,7 @@ import { RangeSlider } from "../../../../components/ui/RangeSlider"
 import { SectionGroup } from "../../../../components/ui/SectionGroup"
 import { PushButton } from "../../../../components/ui/PushButton"
 import { appInfoStore } from "../../../../lib/appInfoStore"
-import { openCloudWaitlist, openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
-import { byteLabel } from "../../../../lib/presentation/scanStatusCopy"
-import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sessionRetentionCopy"
+import { openCloudWaitlist, openFolderAccessSettings } from "../../../../lib/ipc"
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
@@ -20,8 +18,8 @@ import { MonitoringSection, SavedScanSettings, ScanningSection } from "./Session
 import { SourcesSession } from "./SourcesSession"
 
 /**
- * The Sessions step's settings: folder access, where antiburn scans,
- * monitoring, the activity window, and local session retention.
+ * The Sessions pane's settings: folder access, session uploads, monitoring,
+ * the activity window, and scans.
  */
 
 /** Narrowest and widest activity-list windows, mirroring the store's clamp. */
@@ -38,57 +36,30 @@ function RecentDaysSection({
   update,
 }: Pick<AppSettingsController, "settings" | "update">) {
   return (
-    <SectionGroup title="Activity">
-      <Card>
-        <SettingsRow
-          searchId="recentDays"
-          description={`Sessions and the popover show activity from the last ${dayLabel(
-            settings.activityWindowDays,
-          )}. Active sessions are always included. See Session retention for how long Antiburn keeps them.`}
-          trailing={
-            <span className="type-body tabular-nums text-label-secondary">
-              {dayLabel(settings.activityWindowDays)}
-            </span>
-          }
-        >
-          <RangeSlider
-            className="mt-2 w-full"
-            value={settings.activityWindowDays}
-            min={MIN_DAYS}
-            max={MAX_DAYS}
-            ariaLabel="Days of activity to show"
-            ariaValueText={dayLabel(settings.activityWindowDays)}
-            onChange={(days) => void update({ activityWindowDays: days })}
-          />
-        </SettingsRow>
-      </Card>
-    </SectionGroup>
+    <SettingsRow
+      searchId="recentDays"
+      description="Active sessions are always included."
+      trailing={
+        <span className="type-body tabular-nums text-label-secondary">
+          {dayLabel(settings.activityWindowDays)}
+        </span>
+      }
+    >
+      <RangeSlider
+        className="mt-2 w-full"
+        value={settings.activityWindowDays}
+        min={MIN_DAYS}
+        max={MAX_DAYS}
+        ariaLabel="Days of activity to show"
+        ariaValueText={dayLabel(settings.activityWindowDays)}
+        onChange={(days) => void update({ activityWindowDays: days })}
+      />
+    </SettingsRow>
   )
 }
 
-/** The "Indexed sessions" row. */
-function IndexedSessionsSection({ info }: { info: AppInfo | null }) {
-  return (
-    <SectionGroup title="Local storage">
-      <Card>
-        <SettingsRow
-          searchId="indexedSessions"
-          description="What's currently stored in the sqlite db. Your agents' own files are never touched."
-          trailing={
-            <span className="type-body tabular-nums text-label-secondary">
-              {info
-                ? `${info.indexedSessions} sessions · ${byteLabel(info.databaseBytes)}`
-                : "—"}
-            </span>
-          }
-        />
-      </Card>
-    </SectionGroup>
-  )
-}
-
-/** Show the local retention policy and the workspace link. */
-function RetentionSection() {
+/** Link to workspaces from a build that cannot upload sessions. */
+function WorkspacesSection() {
   const [openFailed, setOpenFailed] = useState(false)
   const openingWaitlist = useRef(false)
 
@@ -106,32 +77,29 @@ function RetentionSection() {
   }
 
   return (
-    <SectionGroup title="Local data">
-      <Card>
-        <SettingsRow searchId="retention" description={SESSION_RETENTION_DESCRIPTION} />
-        <div className="@container px-4 py-2">
-          <div className="flex flex-col items-start gap-x-3 gap-y-1 @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:justify-between">
-            <p className="min-w-0 type-footnote text-pretty text-label-secondary">
-              Learn how to upload sessions to a personal or team workspace.
-            </p>
-            <div className="flex min-h-10 shrink-0 items-center">
-              <PushButton
-                className="relative after:absolute after:inset-x-0 after:top-1/2 after:h-10 after:-translate-y-1/2"
-                trailingIcon={ArrowUpRight}
-                onClick={() => void handleOpenWaitlist()}
-              >
-                About workspaces
-              </PushButton>
-            </div>
+    <Card>
+      <div className="@container px-4 py-2">
+        <div className="flex flex-col items-start gap-x-3 gap-y-1 @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:justify-between">
+          <p className="min-w-0 type-footnote text-pretty text-label-secondary">
+            Learn how to upload sessions to a personal or team workspace.
+          </p>
+          <div className="flex min-h-10 shrink-0 items-center">
+            <PushButton
+              className="relative after:absolute after:inset-x-0 after:top-1/2 after:h-10 after:-translate-y-1/2"
+              trailingIcon={ArrowUpRight}
+              onClick={() => void handleOpenWaitlist()}
+            >
+              About workspaces
+            </PushButton>
           </div>
-          {openFailed && (
-            <p role="alert" className="mt-1 type-footnote text-label-secondary">
-              Couldn’t open your browser. Try again.
-            </p>
-          )}
         </div>
-      </Card>
-    </SectionGroup>
+        {openFailed && (
+          <p role="alert" className="mt-1 type-footnote text-label-secondary">
+            Couldn’t open your browser. Try again.
+          </p>
+        )}
+      </div>
+    </Card>
   )
 }
 
@@ -175,12 +143,13 @@ export function SessionsStepSettings({
         />
       ) : null}
       {info?.cloudEnabled && <CloudSection sharedSession={sharedCloudSession} />}
-      <MonitoringSection settings={settings} update={update} />
-      <RecentDaysSection settings={settings} update={update} />
-      <RetentionSection />
-      <ScanningSection discoveryPaused={settings.discoveryPaused} />
+      <Card>
+        <MonitoringSection settings={settings} update={update} />
+        <RecentDaysSection settings={settings} update={update} />
+        <ScanningSection discoveryPaused={settings.discoveryPaused} />
+      </Card>
       <SavedScanSettings local={local} sources={session} />
-      <IndexedSessionsSection info={info} />
+      {info?.cloudEnabled === false && <WorkspacesSection />}
     </>
   )
 }

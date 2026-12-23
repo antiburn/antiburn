@@ -12,7 +12,11 @@ import {
 } from "../../lib/ipc"
 import { type SettingsPane } from "../../lib/settingsPanes"
 
-import { parseSettingsSearchRequest } from "../../lib/settingsSearchTargets"
+import {
+  parseSettingsSearchRequest,
+  SETTINGS_SEARCH_TARGETS,
+  type SettingsControlId,
+} from "../../lib/settingsSearchTargets"
 import { CloudSession, cloudSettingsSessionOptions } from "../../onboarding/CloudSession"
 
 export type SettingsWindowSnapshot = {
@@ -71,6 +75,14 @@ export class SettingsWindowSession {
     this.paneResolved = true
     this.update({ control: null })
     this.selectVisiblePane(pane)
+  }
+
+  /** Open the pane that holds a control, then move focus to the control. */
+  openControl = (control: SettingsControlId): void => {
+    this.paneEventRevision += 1
+    this.paneResolved = true
+    this.update({ control, targetRevision: this.paneEventRevision })
+    this.selectVisiblePane(SETTINGS_SEARCH_TARGETS[control].pane)
   }
 
   private start = async (): Promise<void> => {

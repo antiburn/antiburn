@@ -31,7 +31,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(sync).toBeDisabled()
     await expect(status).toBeVisible()
     await expect(folders.getByRole("heading", { name: "Folders to sync" })).toBeVisible()
-    await expect(folders.getByText("Choose folders to sync.")).toBeVisible()
+    await expect(folders.getByText("Choose folders to sync.")).toHaveCount(0)
     await expect(folders.getByRole("button", { name: "Add folder" })).toBeEnabled()
     await expect(folders.getByText(/Only supported Codex logs/)).toHaveCount(0)
     const [toggleBounds, syncBounds, statusBounds] = await Promise.all([

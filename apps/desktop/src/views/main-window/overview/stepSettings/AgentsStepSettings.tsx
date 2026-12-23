@@ -38,7 +38,6 @@ import { SettingsSectionGroup } from "../../../settings/SettingsSearchRows"
 import { useAppSettings } from "../../../settings/useAppSettings"
 import { AgentSettingsList } from "./AgentSettingsList"
 
-/** `titled` shows the section title. The first-run step card already names it. */
 const vendors: Record<string, IntegrationVendor> = {
   "claude-code": "claude",
   codex: "codex",
@@ -51,11 +50,9 @@ function inactiveSubscription() {
 }
 
 export function AgentsStepSettings({
-  titled = false,
   manageConnections = false,
   onOpenCli,
 }: {
-  titled?: boolean
   manageConnections?: boolean
   onOpenCli?: () => void
 }) {
@@ -114,45 +111,37 @@ export function AgentsStepSettings({
   )
 
   return (
-    <SettingsSectionGroup hideTitle={!titled} searchId="sourceAgents">
-      {manageConnections && (
-        <p className="type-footnote text-label-secondary text-pretty">
-          Switch off an agent to hide its sessions and reports. Automatic checks continue.
-        </p>
-      )}
+    <SettingsSectionGroup hideTitle searchId="sourceAgents">
       {manageConnections && connections.error && (
         <p className="type-footnote text-system-red-text" role="alert">
           {connections.error}
         </p>
       )}
-      <Card>
-        {!manageConnections && (
+      {manageConnections ? (
+        <AgentSettingsList
+          rows={agentRows.map((slug) => ({
+            slug,
+            accountLabel: agentLoginLabel(meterForAgent(slug, liveMeters)),
+            desktopAppLabel: meterForAgent(slug, liveMeters)?.desktopAppLabel,
+            connection: connections.statuses.find((entry) => entry.vendor === vendors[slug]),
+            sessions: sessionsByAgent.get(slug) ?? 0,
+            status: agentStatus(
+              sessionsByAgent.get(slug) ?? 0,
+              meterForAgent(slug, liveMeters),
+            ),
+            searched: searchedAgents.has(slug),
+            locations: locationsByAgent.get(slug) ?? [],
+            enabled: !disabledAgents.includes(slug),
+          }))}
+          busy={connections.busy}
+          onOpenCli={onOpenCli ?? (() => undefined)}
+          onEnabledChange={setAgentEnabled}
+        />
+      ) : (
+        <Card>
           <ToggleListIntro>
             Switching off an agent hides its sessions from the list and reports.
           </ToggleListIntro>
-        )}
-
-        {manageConnections ? (
-          <AgentSettingsList
-            rows={agentRows.map((slug) => ({
-              slug,
-              accountLabel: agentLoginLabel(meterForAgent(slug, liveMeters)),
-              desktopAppLabel: meterForAgent(slug, liveMeters)?.desktopAppLabel,
-              connection: connections.statuses.find((entry) => entry.vendor === vendors[slug]),
-              sessions: sessionsByAgent.get(slug) ?? 0,
-              status: agentStatus(
-                sessionsByAgent.get(slug) ?? 0,
-                meterForAgent(slug, liveMeters),
-              ),
-              searched: searchedAgents.has(slug),
-              locations: locationsByAgent.get(slug) ?? [],
-              enabled: !disabledAgents.includes(slug),
-            }))}
-            busy={connections.busy}
-            onOpenCli={onOpenCli ?? (() => undefined)}
-            onEnabledChange={setAgentEnabled}
-          />
-        ) : (
           <ToggleList>
             {agentRows.map((slug) => (
               <AgentRow
@@ -170,8 +159,8 @@ export function AgentsStepSettings({
               />
             ))}
           </ToggleList>
-        )}
-      </Card>
+        </Card>
+      )}
     </SettingsSectionGroup>
   )
 }

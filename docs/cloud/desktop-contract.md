@@ -847,7 +847,7 @@ A green **CLI installed** means Desktop verified the installed executable.
 A separate skill conflict or terminal PATH issue does not remove that check.
 When Desktop cannot verify the status, the green **Ready to continue** means
 the user can finish onboarding. It makes no claim about the installation.
-Only a confirmed CLI problem points to **Repair** in **Settings > CLI**.
+Only a confirmed CLI problem points to **Repair** in **Settings > Agents > CLI**.
 Tool status does not block **Done**, folder discovery, or upload consent.
 
 ## Validation

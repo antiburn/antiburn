@@ -24,7 +24,7 @@ The debug configuration uses the bundle identifier
 `ai.antiburn.desktop`. This difference separates the app data, the local
 database, and platform privacy grants.
 
-Open **Settings → About → Data folder** to see the exact directory for the
+Open **Settings → Privacy → Data folder** to see the exact directory for the
 running build. To test with an empty data folder and keep a copy:
 
 1. Open the active data folder from Settings.
@@ -241,7 +241,7 @@ sessions, the main window's saved placement, other settings, and credentials.
 ## Wipe a local Desktop profile
 
 To erase a local Desktop profile on macOS or Linux, note its path in
-**Settings → About → Data folder** if Desktop is open. Quit both Desktop
+**Settings → Privacy → Data folder** if Desktop is open. Quit both Desktop
 profiles and stop any running `antiburn` CLI commands. Both apps and the CLI
 share a process name. Keep them closed until the script finishes. Run one of
 these commands from the checkout in a terminal with Node.js 22 or later on
