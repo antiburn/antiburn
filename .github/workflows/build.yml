@@ -134,7 +134,6 @@ jobs:
             build-essential \
             desktop-file-utils \
             file \
-            libasound2-dev \
             libayatana-appindicator3-dev \
             libgtk-3-dev \
             librsvg2-dev \

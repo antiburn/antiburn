@@ -31,8 +31,8 @@
 //!
 //! Delivery goes to antiburn's own notification window (the `antiburn-nudge`
 //! crate, via [`crate::nudges`]): the decisions above are ordinary functions
-//! over settings and state, and presentation — placement, auto-dismiss, the
-//! chime — is applied at the seam, never decided here.
+//! over settings and state, and presentation — placement and
+//! auto-dismiss — is applied at the seam, never decided here.
 //!
 //! antiburn builds each notification on this machine and sends it to a local
 //! webview. The copy never includes session content.
@@ -320,8 +320,8 @@ fn usage_milestone_tone(content: &crate::provider_usage::live::MilestoneContent)
 pub fn test_message() -> NotificationCopy {
     NotificationCopy::new(
         "antiburn notifications are working",
-        "This sample uses your current position and timing settings.",
-        "The notification sound also follows your current choice.",
+        "This is a sample.",
+        "It uses your current position and timing settings.",
     )
 }
 

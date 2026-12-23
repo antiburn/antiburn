@@ -307,7 +307,7 @@ deletes that folder.
 Run the normal `dev` command, then open **Settings → Notifications → Sample
 notifications**. Each button shows one notification kind with fixed sample
 values. The action skips notification gates so you can check copy, layout,
-position, timing, and sound on the real notification window. The sample row
+position and timing on the real notification window. The sample row
 uses Vite development mode and does not appear in `dev:bundle`.
 
 Use **Test notification** to check the normal reader-facing test action. Sample

@@ -217,10 +217,6 @@ pub(super) fn read_settings(connection: &Connection) -> Result<AppSettings> {
             .get("nudgeAutoDismissSecs")
             .and_then(|value| value.parse().ok())
             .unwrap_or(defaults.nudge_auto_dismiss_secs),
-        notification_sound: stored
-            .get("notificationSound")
-            .map(|value| value == "true")
-            .unwrap_or(defaults.notification_sound),
         nudges_respect_dnd: stored
             .get("nudgesRespectDnd")
             .map(|value| value == "true")
@@ -339,10 +335,6 @@ fn write_settings(transaction: &rusqlite::Transaction<'_>, settings: &AppSetting
     put.execute(params![
         "nudgeAutoDismissSecs",
         settings.nudge_auto_dismiss_secs.to_string()
-    ])?;
-    put.execute(params![
-        "notificationSound",
-        bool_text(settings.notification_sound)
     ])?;
     put.execute(params![
         "nudgesRespectDnd",
